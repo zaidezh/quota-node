@@ -88,7 +88,7 @@ export const MeshTransferPage: React.FC<{
     default_proxy?: string;
     anchor_lease_sec?: number;
   }) => Promise<void>;
-  onUpsertLink: (link: MeshLinkItem) => Promise<void>;
+  onUpsertLink: (link: MeshLinkItem) => Promise<boolean>;
   onDeleteLink: (id: string) => Promise<void>;
 }> = ({ telemetry, t, onUpdateNodeConfig, onUpsertLink, onDeleteLink }) => {
   const { node, links, codec } = telemetry;
@@ -193,7 +193,7 @@ export const MeshTransferPage: React.FC<{
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID().slice(0, 8)
         : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    await onUpsertLink({
+    const created = await onUpsertLink({
       id: `link-${uid}`,
       peer_name: newPeer.trim(),
       transport: newTransport,
@@ -208,6 +208,7 @@ export const MeshTransferPage: React.FC<{
       monthly_cap_mb: Math.max(0, Number(newCapMb) || 0),
       coalesce_ms: newProfile === "eco" ? 800 : newProfile === "low_bw" ? 300 : 0,
     });
+    if (!created) return;
     setNewPeer("");
     setNewEndpoint("");
     setNewRemoteCmd("");

@@ -19,7 +19,7 @@ use crate::state::{ActiveFlight, LinkLiveStats, NodeState};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -134,9 +134,9 @@ pub async fn run_mesh_supervisor(
                     let mut g = st.write().await;
                     let now_u = now_unix();
                     let self_id = g.config.node_id.clone();
-                    let (oid, _) = g.interner.intern_node(&self_id);
+                    let oid = g.local_id;
                     let mut edges = Vec::new();
-                    for lk in &g.config.links {
+                    for lk in g.config.links.iter().take(crate::codec::MAX_WIRE_DIGESTS) {
                         let st_opt = g.link_stats.get(&lk.id);
                         let age = st_opt
                             .map(|s| {
@@ -368,8 +368,7 @@ async fn run_udp_listener(
                 // P1-17: Acknowledge ONLY Heartbeats with matching echo_seq so RTT never reads stale data ACKs!
                 let ack_env = {
                     let mut g = st.write().await;
-                    let self_id = g.config.node_id.clone();
-                    let (oid, _) = g.interner.intern_node(&self_id);
+                    let oid = g.local_id;
                     let seq = g.next_seq();
                     let inc = g.incarnation;
                     MeshEnvelope {
@@ -426,8 +425,8 @@ pub async fn handle_inbound_envelope(
             .map(|l| topic_allowed(&l.recv_topics, &env.payload))
             .unwrap_or(true);
 
-        if allowed {
-            let fresh = g.ingest_remote_envelope(env, now_u);
+        let fresh = allowed && g.ingest_remote_envelope(env, now_u);
+        if fresh {
             let relay_enabled = g
                 .config
                 .links
@@ -435,8 +434,7 @@ pub async fn handle_inbound_envelope(
                 .find(|l| l.id == source_link_id)
                 .map(|l| l.relay_forward)
                 .unwrap_or(true);
-            if fresh
-                && env.ttl > 1
+            if env.ttl > 1
                 && relay_enabled
                 && !matches!(
                     env.payload,
@@ -463,22 +461,24 @@ pub async fn handle_inbound_envelope(
         if ls.peer_name.is_empty() {
             ls.peer_name = env.origin_name.clone();
         }
-        ls.online = true;
-        ls.last_seen_unix = now_u;
         if count_packet {
             ls.rx_packets += 1;
         }
         ls.rx_wire_bytes += wire_bytes;
-        if let WirePayload::FlightDelta { ref flights } = env.payload {
-            ls.active_flights = flights.len();
-            let mut models: Vec<_> = flights.iter().map(|f| f.2.as_str()).collect();
-            models.sort_unstable();
-            models.dedup();
-            ls.models = models.join(", ");
-        } else if let WirePayload::Heartbeat { active_flights, .. } = env.payload {
-            ls.active_flights = active_flights as usize;
-            if active_flights == 0 {
-                ls.models.clear();
+        if fresh {
+            ls.online = true;
+            ls.last_seen_unix = now_u;
+            if let WirePayload::FlightDelta { ref flights } = env.payload {
+                ls.active_flights = flights.len();
+                let mut models: Vec<_> = flights.iter().map(|f| f.2.as_str()).collect();
+                models.sort_unstable();
+                models.dedup();
+                ls.models = models.join(", ");
+            } else if let WirePayload::Heartbeat { active_flights, .. } = env.payload {
+                ls.active_flights = active_flights as usize;
+                if active_flights == 0 {
+                    ls.models.clear();
+                }
             }
         }
         update_monthly_budget(ls, boot_u, now_u, header_overhead);
@@ -513,6 +513,9 @@ pub async fn ingest_legacy_json_frame(
         .to_string();
 
     let mut g = state.write().await;
+    if !g.store.writable() {
+        return "storage_error".to_owned();
+    }
     let mut fl_list = Vec::new();
     let mut model_names = Vec::new();
     if let Some(arr) = val.get("fl").and_then(|v| v.as_array()) {
@@ -557,10 +560,11 @@ pub async fn ingest_legacy_json_frame(
                 let ubp = (bp * UBP_PER_BP as f64).round() as i64;
                 let el_ds = (elapsed * 10.0).round().clamp(15.0, 900.0) as u32;
                 let pred = g.fitter.predict_step_ubp(model, pool, el_ds);
-                g.record_debit(
+                if g.record_debit(
                     &peer_id,
                     model,
                     crate::codec::ColumnarDebitRecord {
+                        source_version: None,
                         event_ordinal: 0,
                         ts_ds: (t * 10.0).round() as i64,
                         origin_id: 0,
@@ -572,7 +576,11 @@ pub async fn ingest_legacy_json_frame(
                         prefill_share_permille: 720,
                         equiv_out_tokens: 0,
                     },
-                );
+                )
+                .is_none()
+                {
+                    return "storage_error".to_owned();
+                }
             }
         }
     }
@@ -660,9 +668,9 @@ fn effective_coalesce_ms(link: &LinkConfig) -> u64 {
 }
 
 pub async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<MeshEnvelope> {
-    let mut g = state.write().await;
+    let g = state.read().await;
     let self_id = g.config.node_id.clone();
-    let (oid, _) = g.interner.intern_node(&self_id);
+    let oid = g.local_id;
     let inc = g.incarnation;
     let ts_ds = (now_unix() * 10.0).round() as i64;
     let mut out = Vec::new();
@@ -871,18 +879,26 @@ async fn run_ssh_stdio_link(
 
         // Send full DictDefine handshake (self node + dynamic models) immediately!
         let hs_envs = build_dict_handshake_envs(&state).await;
-        if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs)
-            .await
-            .is_err()
-        {
+        let Some(mut pending) = exchange_handshake(
+            write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs),
+            futures_util::stream::poll_fn(|cx| {
+                std::pin::Pin::new(&mut reader)
+                    .poll_next_line(cx)
+                    .map(Result::transpose)
+            }),
+        )
+        .await
+        else {
             let _ = child.kill().await;
+            mark_link_error(&state, &link.id, "dictionary handshake failed").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
-        }
+        };
         let mut last_hb_seq = 0u64;
 
         loop {
             tokio::select! {
-                line_res = reader.next_line() => {
+                line_res = buffered_line(&mut pending, &mut reader) => {
                     match line_res {
                         Ok(Some(line)) => {
                             let s = line.trim();
@@ -985,6 +1001,45 @@ async fn run_ssh_stdio_link(
     }
 }
 
+// While writing the dictionary, drain the peer into a bounded FIFO. The
+// regular decoder consumes these messages first, preserving wire deltas.
+// 512 batches of 128 definitions cover the entire u16 dictionary.
+pub(crate) async fn exchange_handshake<T, E, R>(
+    send: impl std::future::Future<Output = Result<(), E>>,
+    mut receive: impl futures_util::Stream<Item = Result<T, R>> + Unpin,
+) -> Option<VecDeque<T>> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::pin!(send);
+        let mut pending = VecDeque::new();
+        loop {
+            tokio::select! {
+                result = &mut send => {
+                    result.ok()?;
+                    return Some(pending);
+                }
+                msg = receive.next() => {
+                    if pending.len() >= 1024 { return None; }
+                    pending.push_back(msg?.ok()?);
+                }
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn buffered_line<R: tokio::io::AsyncBufRead + Unpin>(
+    pending: &mut VecDeque<String>,
+    lines: &mut tokio::io::Lines<R>,
+) -> std::io::Result<Option<String>> {
+    if let Some(line) = pending.pop_front() {
+        Ok(Some(line))
+    } else {
+        lines.next_line().await
+    }
+}
+
 async fn write_ssh_qwire_batch(
     state: &Arc<RwLock<NodeState>>,
     stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -1079,19 +1134,25 @@ async fn run_wss_link(
         let mut hb_timer = tokio::time::interval(hb_iv);
         let mut last_hb_sent = Instant::now();
         let mut last_hb_seq = 0u64;
-        {
-            let psk = state.read().await.config.cluster_psk.clone();
-            let cipher = E2eeCipher::from_psk(&psk);
-            let envs = build_dict_handshake_envs(&state).await;
-            for sealed in cipher.seal_link_batches(&mut tx_delta, &envs) {
-                if ws_tx.send(Message::Binary(sealed.into())).await.is_err() {
-                    mark_link_error(&state, &link.id, "dictionary handshake failed").await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue 'connect;
+        let psk = state.read().await.config.cluster_psk.clone();
+        let envs = build_dict_handshake_envs(&state).await;
+        let packets = E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &envs);
+        let Some(pending) = exchange_handshake(
+            async {
+                for packet in packets {
+                    ws_tx.send(Message::Binary(packet.into())).await?;
                 }
-            }
-        }
-
+                Ok::<_, tokio_tungstenite::tungstenite::Error>(())
+            },
+            &mut ws_rx,
+        )
+        .await
+        else {
+            mark_link_error(&state, &link.id, "dictionary handshake failed").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue 'connect;
+        };
+        let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
         loop {
             tokio::select! {
                 msg = ws_rx.next() => {
@@ -1316,8 +1377,7 @@ async fn build_heartbeat_env(
     echo_seq: u64,
 ) -> (MeshEnvelope, bool) {
     let mut g = state.write().await;
-    let self_id = g.config.node_id.clone();
-    let (oid, _) = g.interner.intern_node(&self_id);
+    let oid = g.local_id;
     let seq = g.next_seq();
     let inc = g.incarnation;
     let throttled = g
@@ -1362,12 +1422,41 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
     let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
     stream.write_all(b"QWIRE-STDIO\n").await?;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let mut stdin = tokio::io::stdin();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+    // A blocked read on process stdin cannot be cancelled by the Tokio runtime.
+    // The detached thread holds no daemon resources and is never joined.
+    std::thread::Builder::new()
+        .name("stdio-reader".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(mut line) = line else { break };
+                line.push('\n');
+                if tx.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
     let mut stdout = tokio::io::stdout();
-    tokio::select! {
-        r=tokio::io::copy(&mut stdin,&mut wr)=>r?,
-        r=tokio::io::copy(&mut rd,&mut stdout)=>r?,
+    let result = tokio::select! {
+        r = async {
+            while let Some(line) = rx.recv().await {
+                wr.write_all(line.as_bytes()).await?;
+            }
+            wr.flush().await
+        } => r,
+        r = tokio::io::copy(&mut rd, &mut stdout) => r.map(|_| ()) ,
     };
+    if let Err(e) = result {
+        if !matches!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        ) {
+            return Err(e);
+        }
+    }
     stdout.flush().await
 }
 
@@ -1386,16 +1475,23 @@ pub async fn run_stdio_peer_loop<
     let mut rx_delta = WireDeltaState::default();
 
     let handshake = build_dict_handshake_envs(&state).await;
-    if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &handshake)
-        .await
-        .is_err()
-    {
+    let Some(mut pending) = exchange_handshake(
+        write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &handshake),
+        futures_util::stream::poll_fn(|cx| {
+            std::pin::Pin::new(&mut stdin_lines)
+                .poll_next_line(cx)
+                .map(Result::transpose)
+        }),
+    )
+    .await
+    else {
+        state.write().await.link_stats.remove(&link_id);
         return;
-    }
+    };
 
     loop {
         tokio::select! {
-            line_res = stdin_lines.next_line() => {
+            line_res = buffered_line(&mut pending, &mut stdin_lines) => {
                 match line_res {
                     Ok(Some(line)) => {
                         let s = line.trim();
@@ -1437,6 +1533,7 @@ pub async fn run_stdio_peer_loop<
             }
         }
     }
+    state.write().await.link_stats.remove(&link_id);
 }
 
 #[cfg(test)]
@@ -1529,7 +1626,7 @@ mod tests {
         let dir = TestDir::new();
         let mut node = dir.boot();
         for i in 0..300 {
-            node.interner.intern_model(&format!("dynamic-{i}"));
+            node.interner.intern_model(&format!("dynamic-{i}")).unwrap();
         }
         let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
         let st = Arc::new(RwLock::new(node));
@@ -1618,5 +1715,50 @@ mod tests {
         .unwrap();
         listener.abort();
         let _ = listener.await;
+    }
+
+    #[tokio::test]
+    async fn simultaneous_large_stdio_handshakes_over_tiny_pipe() {
+        let da = TestDir::new();
+        let db = TestDir::new();
+        let mut a = da.boot();
+        let mut b = db.boot();
+        b.config.cluster_psk = a.config.cluster_psk.clone();
+        b.config.node_id = "other".into();
+        for i in 0..350 {
+            a.interner.intern_model(&format!("a-{i}")).unwrap();
+            b.interner.intern_model(&format!("b-{i}")).unwrap();
+        }
+        let a = Arc::new(RwLock::new(a));
+        let b = Arc::new(RwLock::new(b));
+        let (left, right) = tokio::io::duplex(256);
+        let (ar, aw) = tokio::io::split(left);
+        let (br, bw) = tokio::io::split(right);
+        let ta = tokio::spawn(run_stdio_peer_loop(
+            a.clone(),
+            broadcast::channel(8).0,
+            BufReader::new(ar).lines(),
+            aw,
+        ));
+        let tb = tokio::spawn(run_stdio_peer_loop(
+            b.clone(),
+            broadcast::channel(8).0,
+            BufReader::new(br).lines(),
+            bw,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for st in [&a, &b] {
+                while st.read().await.codec_stats.frames_rx < 351 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(st.read().await.codec_stats.frames_rx, 351);
+            }
+            ta.abort();
+            let _ = ta.await;
+            tb.await.unwrap();
+            assert!(b.read().await.link_stats.is_empty());
+        })
+        .await
+        .expect("simultaneous dictionary exchange stalled");
     }
 }

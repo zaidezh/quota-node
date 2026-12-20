@@ -97,6 +97,8 @@ async fn main() {
     }
 
     let shared = Arc::new(RwLock::new(node_state));
+    let (config_generation, config_rx) = tokio::sync::watch::channel(1u64);
+    let (ready_tx, mut probe_ready) = tokio::sync::watch::channel(0u64);
     let (force_tx, force_rx) = mpsc::channel::<()>(8);
     let (relay_tx, _) = broadcast::channel::<(String, crate::codec::MeshEnvelope)>(256);
 
@@ -108,8 +110,10 @@ async fn main() {
             loop {
                 iv.tick().await;
                 let mut g = st.write().await;
+                g.prune_rates(now_unix());
                 if let Err(e) = g.store.flush_wal() {
-                    eprintln!("[quota-node] WAL flush error: {e}");
+                    eprintln!("[quota-node] FATAL: persistence stopped: {e}");
+                    std::process::exit(5);
                 }
             }
         });
@@ -119,8 +123,13 @@ async fn main() {
     {
         let st = shared.clone();
         tokio::spawn(async move {
-            run_probe_loop(st, force_rx).await;
+            run_probe_loop(st, force_rx, config_rx, ready_tx).await;
         });
+    }
+
+    if probe_ready.wait_for(|&v| v >= 1).await.is_err() {
+        eprintln!("[quota-node] probe startup failed");
+        std::process::exit(6);
     }
 
     // Decentralized Mesh Supervisor
@@ -138,6 +147,8 @@ async fn main() {
     let ctx = ApiCtx {
         state: shared.clone(),
         config_path: cfg_path,
+        config_generation,
+        probe_ready,
         force_tx,
         relay_tx,
     };
@@ -174,13 +185,19 @@ async fn main() {
             .with_graceful_shutdown(async move {
                 let _ = tokio::signal::ctrl_c().await;
                 let mut g = shutdown_st.write().await;
-                let _ = g.store.flush_wal();
+                if let Err(e) = g.store.flush_wal() {
+                    eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
+                    std::process::exit(5);
+                }
             })
             .await
             .ok();
     } else {
         let _ = tokio::signal::ctrl_c().await;
         let mut g = shared.write().await;
-        let _ = g.store.flush_wal();
+        if let Err(e) = g.store.flush_wal() {
+            eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
+            std::process::exit(5);
+        }
     }
 }

@@ -79,7 +79,6 @@ async fn corrupt_wal_fails_before_worker_startup() {
 async fn live_ipc_probe_toggle_and_stdio_bridge() {
     let fx = Fixture::new();
     let sessions = fx.dir.join(".codex").join("sessions");
-    fs::create_dir_all(&sessions).unwrap();
     let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
     let telemetry = json!({"method":"GET","path":"/api/node/telemetry"});
     assert_eq!(fx.ipc(telemetry.clone()).await["ok"], true);
@@ -110,6 +109,7 @@ async fn live_ipc_probe_toggle_and_stdio_bridge() {
         .success());
     assert!(daemon.try_wait().unwrap().is_none());
     let roles = |r: Vec<&str>| json!({"method":"PUT","path":"/api/node/config","body":{"roles":r}});
+    fs::create_dir_all(&sessions).unwrap();
     assert_eq!(fx.ipc(roles(vec!["probe"])).await["ok"], true);
     let path = sessions.join("rollout-test.jsonl");
     let write = || {
@@ -125,7 +125,6 @@ async fn live_ipc_probe_toggle_and_stdio_bridge() {
         )
         .unwrap();
     };
-    sleep(Duration::from_millis(250)).await;
     write();
     let live = json!({"method":"GET","path":"/live"});
     timeout(Duration::from_secs(6), async {
@@ -142,5 +141,84 @@ async fn live_ipc_probe_toggle_and_stdio_bridge() {
     write();
     sleep(Duration::from_millis(350)).await;
     assert_eq!(fx.ipc(live).await["data"]["codex"]["calls_1h"], 1);
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_disconnect_exits_bridge_with_open_stdin() {
+    let fx = Fixture::new();
+    let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    assert_eq!(
+        fx.ipc(json!({"method":"GET","path":"/live"})).await["ok"],
+        true
+    );
+    let mut bridge = fx
+        .command()
+        .arg("--stdio-peer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Child::wait closes stdin if it still owns the handle.
+    let keep_open = bridge.stdin.take().unwrap();
+    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    assert!(timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("QW1:"));
+    daemon.kill().await.unwrap();
+    assert!(timeout(Duration::from_secs(2), bridge.wait())
+        .await
+        .expect("bridge hung on stdin")
+        .unwrap()
+        .success());
+    drop(keep_open);
+}
+
+#[tokio::test]
+async fn enabled_probe_discovers_new_root_and_reactivation_skips_disabled_history() {
+    use std::io::Write;
+    let fx = Fixture::new();
+    let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    let roles =
+        |roles: Vec<&str>| json!({"method":"PUT","path":"/api/node/config","body":{"roles":roles}});
+    assert_eq!(fx.ipc(roles(vec!["probe"])).await["ok"], true);
+    let root = fx.dir.join(".codex").join("sessions");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("rollout-new.jsonl");
+    let append = || {
+        let row = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":u64::MAX,"output_tokens":u64::MAX}}}});
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    };
+    let wait_for_calls = async |n: u64| {
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let result = fx.ipc(json!({"method":"GET","path":"/live"})).await;
+                if result["data"]["codex"]["calls_1h"] == n {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    append();
+    wait_for_calls(1).await;
+    assert_eq!(fx.ipc(roles(vec![])).await["ok"], true);
+    append();
+    assert_eq!(fx.ipc(roles(vec!["probe"])).await["ok"], true);
+    append();
+    wait_for_calls(2).await;
     daemon.kill().await.unwrap();
 }

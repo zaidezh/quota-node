@@ -2,9 +2,9 @@
 //!
 //! Guarantees:
 //! - Exclusive single-writer data-directory lock (prevents daemon + `--stdio-peer` WAL corruption).
-//! - CRC32-framed WAL (`QWL2`) with explicit monotonic `event_ordinal` preserving exact anchor/debit ordering.
-//! - Automatic corrupt-tail truncation on startup before accepting any new writes.
-//! - Transactional compaction: atomically writes `.qblk.zst` (`sync_data`), then atomically rewrites `wal.qlog`
+//! - CRC32-framed WAL (`QWL3`) with explicit monotonic `event_ordinal` preserving exact anchor/debit ordering.
+//! - Automatic incomplete-tail truncation on startup before accepting any new writes.
+//! - Transactional compaction: atomically writes `.qblk.zst` (`sync_all`), then atomically rewrites `wal.qlog`
 //!   removing compacted debits, plus ordinal deduplication on replay -> zero double-counting across restarts.
 
 use crate::codec::{
@@ -19,12 +19,14 @@ use std::io::{self, ErrorKind};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const WAL_MAGIC_V2: &[u8; 4] = b"QWL2";
+const WAL_MAGIC: &[u8; 4] = b"QWL3";
+const MAX_WAL_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const WAL_REC_DEBIT: u8 = 1;
 const WAL_REC_ANCHOR: u8 = 2;
 const WAL_REC_DICT: u8 = 3;
 const WAL_REC_EXACT_ANCHOR: u8 = 4;
 const WAL_REC_CURVE: u8 = 5;
+const WAL_REC_REMOTE_DEBIT: u8 = 6;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CurveRecord {
@@ -98,6 +100,7 @@ pub struct StorageMetrics {
     pub wal_writes_session: u64,
     pub wal_records_buffered: usize,
     pub wal_repaired_tail_bytes: u64,
+    pub storage_fatal_error: Option<String>,
     pub last_io_error: Option<String>,
     pub corrupt_archive_files: Vec<String>,
     pub total_debits_in_ram: usize,
@@ -144,25 +147,72 @@ fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn publish(
-    path: &Path,
-    bytes: &[u8],
-    verify: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let result = (|| {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        verify(&tmp)?;
-        fs::rename(&tmp, path)?;
-        sync_dir(path.parent().unwrap())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+// Unique staging files allow concurrent preparations and cleanup on cancellation.
+struct StagedFile(PathBuf);
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
-    result
+}
+impl StagedFile {
+    fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+        let mut file = File::create_new(&tmp)?;
+        let staged = Self(tmp);
+        let result = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        result?;
+        Ok(staged)
+    }
+    fn publish(self, path: &Path) -> io::Result<()> {
+        fs::rename(&self.0, path)?;
+        sync_dir(path.parent().unwrap())
+    }
+}
+
+// None is reserved for a plausible incomplete write. A complete checksum
+// mismatch is corruption, including at EOF.
+fn frame(bytes: &[u8], v2: bool) -> io::Result<Option<(&[u8], usize)>> {
+    let (len, crc_pos) = if v2 {
+        let mut p = 0;
+        let len = read_uvarint(bytes, &mut p).ok_or_else(|| invalid("invalid QWL2 length"))?;
+        if p > 1 && bytes[p - 1] == 0 {
+            return Err(invalid("noncanonical QWL2 length"));
+        }
+        (
+            usize::try_from(len).map_err(|_| invalid("length overflow"))?,
+            p,
+        )
+    } else {
+        let Some(raw) = bytes.get(..4) else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(raw.try_into().unwrap()) as usize;
+        let n = (bytes.len() - 4).min(4);
+        if bytes[4..4 + n] != crc32_ieee(raw).to_le_bytes()[..n] {
+            return Err(invalid("WAL length checksum failure"));
+        }
+        (len, 8)
+    };
+    if !(1..=MAX_WAL_RECORD_BYTES).contains(&len) {
+        return Err(invalid("invalid WAL frame size"));
+    }
+    let end = crc_pos + 4 + len;
+    let Some(body) = bytes.get(crc_pos + 4..end) else {
+        return Ok(None);
+    };
+    if bytes[crc_pos..crc_pos + 4] != crc32_ieee(body).to_le_bytes() {
+        return Err(invalid("WAL body checksum failure"));
+    }
+    Ok(Some((body, end)))
+}
+
+fn checked_frame(bytes: &[u8], v2: bool) -> io::Result<Option<(&[u8], usize)>> {
+    let result = frame(bytes, v2)?;
+    if result.is_none() && (1..bytes.len()).any(|i| matches!(frame(&bytes[i..], v2), Ok(Some(_)))) {
+        return Err(invalid("valid frame after incomplete WAL record"));
+    }
+    Ok(result)
 }
 
 pub struct ReplayResult {
@@ -171,7 +221,9 @@ pub struct ReplayResult {
 
 pub struct AppendOnlyStore {
     wal_path: PathBuf,
-    archive_dir: PathBuf,
+    pub(crate) archive_dir: PathBuf,
+    #[cfg(test)]
+    fault: Option<&'static str>,
     _lock: Option<DirLock>,
     pending_wal_bytes: Vec<u8>,
     pending_records: usize,
@@ -201,6 +253,8 @@ impl AppendOnlyStore {
         let store = Self {
             wal_path: wal_path.clone(),
             archive_dir,
+            #[cfg(test)]
+            fault: None,
             _lock: lock,
             pending_wal_bytes: Vec::with_capacity(1024),
             pending_records: 0,
@@ -217,9 +271,63 @@ impl AppendOnlyStore {
         Ok(store)
     }
 
+    pub fn fail(&mut self, err: &io::Error) {
+        self.writable = false;
+        self.metrics.last_io_error = Some(err.to_string());
+        self.metrics.storage_fatal_error = Some(err.to_string());
+    }
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn replace_wal(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let staged = StagedFile::write(&self.wal_path, bytes)?;
+        fs::rename(&staged.0, &self.wal_path)?;
+        // The destination has changed even if directory durability is uncertain.
+        self.metrics.wal_size_bytes = bytes.len() as u64;
+        let result = self
+            .check_fault("directory sync")
+            .and_then(|_| sync_dir(self.wal_path.parent().unwrap()));
+        if let Err(ref e) = result {
+            self.fail(e);
+        }
+        result
+    }
+
+    fn check_fault(&self, _phase: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(_phase) {
+            return Err(io::Error::other(_phase.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn next_incarnation(&self) -> io::Result<u32> {
+        let path = self.wal_path.with_file_name("incarnation");
+        let last = if path.try_exists()? {
+            u32::from_le_bytes(
+                fs::read(&path)?
+                    .try_into()
+                    .map_err(|_| invalid("invalid incarnation"))?,
+            )
+        } else {
+            0
+        };
+        let next = last
+            .checked_add(1)
+            .ok_or_else(|| invalid("incarnation exhausted"))?
+            .max(self.metrics.boot_started_unix as u32);
+        StagedFile::write(&path, &next.to_le_bytes())?.publish(&path)?;
+        Ok(next)
+    }
+
     pub fn alloc_ordinal(&mut self) -> u64 {
         let o = self.next_ordinal;
-        self.next_ordinal = self.next_ordinal.saturating_add(1);
+        if let Some(next) = o.checked_add(1) {
+            self.next_ordinal = next;
+        } else {
+            self.fail(&invalid("WAL ordinal exhausted"));
+        }
         o
     }
 
@@ -236,7 +344,11 @@ impl AppendOnlyStore {
 
     fn encode_debit_body(r: &ColumnarDebitRecord) -> Vec<u8> {
         let mut rec = Vec::with_capacity(40);
-        rec.push(WAL_REC_DEBIT);
+        rec.push(if r.source_version.is_some() {
+            WAL_REC_REMOTE_DEBIT
+        } else {
+            WAL_REC_DEBIT
+        });
         write_uvarint(&mut rec, r.event_ordinal);
         write_svarint(&mut rec, r.ts_ds);
         write_uvarint(&mut rec, r.origin_id as u64);
@@ -247,6 +359,10 @@ impl AppendOnlyStore {
         write_svarint(&mut rec, r.pred_ubp);
         write_uvarint(&mut rec, r.prefill_share_permille as u64);
         write_uvarint(&mut rec, r.equiv_out_tokens);
+        if let Some((inc, seq)) = r.source_version {
+            write_uvarint(&mut rec, inc.into());
+            write_uvarint(&mut rec, seq);
+        }
         rec
     }
 
@@ -258,7 +374,9 @@ impl AppendOnlyStore {
     }
 
     fn frame_record(buf: &mut Vec<u8>, body: &[u8]) {
-        write_uvarint(buf, body.len() as u64);
+        let len = (body.len() as u32).to_le_bytes();
+        buf.extend_from_slice(&len);
+        buf.extend_from_slice(&crc32_ieee(&len).to_le_bytes());
         let crc = crc32_ieee(body);
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(body);
@@ -282,7 +400,9 @@ impl AppendOnlyStore {
 
     pub fn stage_curve(&mut self, curve: CurveRecord) {
         self.push_framed(&Self::encode_curve_body(&curve));
-        self.curves.push(curve);
+        if self.writable {
+            self.curves.push(curve);
+        }
     }
 
     pub fn stage_anchor(&mut self, a: &AnchorRecord) {
@@ -291,6 +411,13 @@ impl AppendOnlyStore {
     }
 
     fn push_framed(&mut self, body: &[u8]) {
+        if !self.writable {
+            return;
+        }
+        if body.len() > MAX_WAL_RECORD_BYTES {
+            self.fail(&invalid("WAL record too large"));
+            return;
+        }
         Self::frame_record(&mut self.pending_wal_bytes, body);
         self.pending_records += 1;
         self.metrics.wal_records_buffered = self.pending_records;
@@ -299,7 +426,12 @@ impl AppendOnlyStore {
     /// Durable batched sequential WAL append with `sync_data()` and rollback-on-partial-write!
     pub fn flush_wal(&mut self) -> std::io::Result<usize> {
         if !self.writable {
-            return Err(invalid("WAL recovery required before append"));
+            return Err(invalid(
+                self.metrics
+                    .storage_fatal_error
+                    .as_deref()
+                    .unwrap_or("WAL recovery required before append"),
+            ));
         }
         if self.pending_wal_bytes.is_empty() {
             return Ok(0);
@@ -319,7 +451,7 @@ impl AppendOnlyStore {
                 fh.rewind()?;
                 let mut magic = [0; 4];
                 fh.read_exact(&mut magic)?;
-                if &magic != WAL_MAGIC_V2 {
+                if &magic != WAL_MAGIC {
                     return Err(invalid("invalid WAL header during append"));
                 }
                 fh.seek(SeekFrom::End(0))?;
@@ -327,8 +459,8 @@ impl AppendOnlyStore {
             let mut written = 0usize;
             if let Err(e) = (|| -> std::io::Result<()> {
                 if need_header {
-                    fh.write_all(WAL_MAGIC_V2)?;
-                    written += WAL_MAGIC_V2.len();
+                    fh.write_all(WAL_MAGIC)?;
+                    written += WAL_MAGIC.len();
                 }
                 fh.write_all(&self.pending_wal_bytes)?;
                 written += self.pending_wal_bytes.len();
@@ -360,7 +492,7 @@ impl AppendOnlyStore {
                 Ok(written)
             }
             Err(e) => {
-                self.metrics.last_io_error = Some(e.to_string());
+                self.fail(&e);
                 Err(e)
             }
         }
@@ -371,6 +503,7 @@ impl AppendOnlyStore {
         interner: &mut StringInterner,
     ) -> io::Result<ReplayResult> {
         self.writable = false;
+        self.metrics.storage_fatal_error = None;
         let mut ordered = BTreeMap::new();
         self.curves.clear();
         self.metrics.archive_blocks.clear();
@@ -418,76 +551,68 @@ impl AppendOnlyStore {
                 insert_event(&mut ordered, WalEvent::Archived(d))?;
             }
         }
-        if self.wal_path.try_exists()? {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.wal_path)?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            self.metrics.wal_size_bytes = buf.len() as u64;
-            if buf.starts_with(b"QWAL") {
-                if !ordered.is_empty() {
-                    return Err(invalid("ambiguous legacy WAL with v3 archives"));
-                }
-                let migrated = migrate_v1(&buf)?;
-                drop(file);
-                let backup = self.wal_path.with_extension("qlog.v1.bak");
-                if backup.try_exists()? {
-                    if fs::read(&backup)? != buf {
-                        return Err(invalid("existing wal.qlog.v1.bak differs from legacy WAL"));
-                    }
-                } else {
-                    publish(&backup, &buf, |_| Ok(()))?;
-                }
-                publish(&self.wal_path, &migrated, |_| Ok(()))?;
-                eprintln!(
-                    "[quota-node] migrated QWAL to QWL2; original retained as wal.qlog.v1.bak"
-                );
-                self.metrics.wal_size_bytes = migrated.len() as u64;
-                buf = migrated;
-                file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&self.wal_path)?;
+        let original = if self.wal_path.try_exists()? {
+            fs::read(&self.wal_path)?
+        } else {
+            Vec::new()
+        };
+        self.metrics.wal_size_bytes = original.len() as u64;
+        let legacy = if original.starts_with(b"QWAL") {
+            Some(1)
+        } else if original.starts_with(b"QWL2") {
+            Some(2)
+        } else if original.is_empty() || original.starts_with(WAL_MAGIC) {
+            None
+        } else {
+            return Err(invalid("short or unknown wal.qlog magic"));
+        };
+        // Older writers pre-interned the local node without emitting its definition.
+        let mut dict = StringInterner::new();
+        let mut migrated = WAL_MAGIC.to_vec();
+        if legacy.is_some() {
+            if let Some(local) = interner.node_name(1) {
+                dict.intern_node(local)?;
+                Self::frame_record(&mut migrated, &Self::encode_dict_body(true, 1, local));
             }
-            if !buf.is_empty() && !buf.starts_with(WAL_MAGIC_V2) {
-                return Err(invalid(
-                    "short or unknown wal.qlog magic (expected QWL2 or QWAL)",
-                ));
+        }
+        let mut converted = Vec::new();
+        if legacy == Some(1) {
+            if !ordered.is_empty() {
+                return Err(invalid("ambiguous legacy WAL with v3 archives"));
             }
-            let mut pos = 4;
-            while pos < buf.len() {
-                let start = pos;
-                let mut checksum_failure = false;
-                let frame = read_uvarint(&buf, &mut pos).and_then(|len| {
-                    let crc = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().ok()?);
-                    pos += 4;
-                    let end = pos.checked_add(usize::try_from(len).ok()?)?;
-                    let rec = buf.get(pos..end)?;
-                    pos = end;
-                    checksum_failure = crc32_ieee(rec) != crc;
-                    (!checksum_failure).then_some(rec)
-                });
-                let Some(body) = frame else {
-                    if checksum_failure && pos < buf.len() {
-                        return Err(invalid(format!(
-                            "WAL checksum failure at offset {start} before end of file"
-                        )));
-                    }
-                    file.set_len(start as u64)?;
-                    file.sync_all()?;
-                    self.metrics.wal_repaired_tail_bytes = (buf.len() - start) as u64;
-                    self.metrics.wal_size_bytes = start as u64;
-                    break;
-                };
-                if let Some(event) = parse_body(body, None, interner)
-                    .ok_or_else(|| invalid(format!("invalid WAL record at offset {start}")))?
-                {
-                    if let WalEvent::Curve(c) = &event {
-                        self.curves.push(c.clone());
-                    }
-                    insert_event(&mut ordered, event)?;
+            migrate_v1(&original, &mut migrated, &mut dict)?;
+            converted = std::mem::take(&mut migrated);
+        }
+        let buf = if legacy == Some(1) {
+            &converted
+        } else {
+            &original
+        };
+        let mut pos = 4.min(buf.len());
+        while pos < buf.len() {
+            let Some((body, used)) = checked_frame(&buf[pos..], legacy == Some(2))? else {
+                break;
+            };
+            if legacy == Some(2) && body.first() == Some(&WAL_REC_REMOTE_DEBIT) {
+                return Err(invalid("invalid QWL2 record type"));
+            }
+            if let Some(event) = parse_body(body, None, &mut dict)
+                .ok_or_else(|| invalid(format!("invalid WAL record at offset {pos}")))?
+            {
+                if let WalEvent::Curve(c) = &event {
+                    self.curves.push(c.clone());
+                }
+                insert_event(&mut ordered, event)?;
+            }
+            if legacy == Some(2) {
+                Self::frame_record(&mut migrated, body);
+            }
+            pos += used;
+        }
+        for ev in ordered.values() {
+            if let WalEvent::Archived(d) = ev {
+                if dict.node_name(d.origin_id).is_none() || dict.model_name(d.model_id).is_none() {
+                    return Err(invalid("unresolved archive dictionary reference"));
                 }
             }
         }
@@ -498,6 +623,26 @@ impl AppendOnlyStore {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| invalid("ordinal overflow"))?;
+        self.metrics.wal_repaired_tail_bytes = (buf.len() - pos) as u64;
+        if let Some(v) = legacy {
+            let backup = self.wal_path.with_extension(format!("qlog.v{v}.bak"));
+            if backup.try_exists()? {
+                if fs::read(&backup)? != original {
+                    return Err(invalid("conflicting legacy WAL backup"));
+                }
+            } else {
+                StagedFile::write(&backup, &original)?.publish(&backup)?;
+            }
+            self.replace_wal(if v == 1 { buf } else { &migrated })?;
+        } else if pos < buf.len() {
+            let file = OpenOptions::new().write(true).open(&self.wal_path)?;
+            self.check_fault("truncate")?;
+            file.set_len(pos as u64)?;
+            self.metrics.wal_size_bytes = pos as u64;
+            self.check_fault("tail sync")?;
+            file.sync_all()?;
+        }
+        *interner = dict;
         self.writable = true;
         Ok(ReplayResult {
             events: ordered.into_values().collect(),
@@ -566,7 +711,7 @@ fn parse_body(
         if p != b.len() {
             return None;
         }
-        dict.register_local_wal_dict(is_node, id, name);
+        dict.register_local_wal_dict(is_node, id, name).ok()?;
         return Some(None);
     }
     if kind == WAL_REC_CURVE && legacy_ord.is_none() {
@@ -583,7 +728,7 @@ fn parse_body(
     };
     let ts_ds = read_svarint(b, &mut p)?;
     let event = match kind {
-        WAL_REC_DEBIT => {
+        WAL_REC_DEBIT | WAL_REC_REMOTE_DEBIT => {
             let origin_id = read_uvarint(b, &mut p)?.try_into().ok()?;
             let pool = PoolCode::from_u8(*b.get(p)?).ok()?;
             p += 1;
@@ -600,7 +745,23 @@ fn parse_body(
                 return None;
             }
             let equiv_out_tokens = read_uvarint(b, &mut p)?;
+            let source_version = if kind == WAL_REC_REMOTE_DEBIT {
+                if legacy_ord.is_some() {
+                    return None;
+                }
+                Some((
+                    read_uvarint(b, &mut p)?.try_into().ok()?,
+                    read_uvarint(b, &mut p)?,
+                ))
+            } else {
+                None
+            };
+            if legacy_ord.is_none() {
+                dict.node_name(origin_id)?;
+                dict.model_name(model_id)?;
+            }
             WalEvent::Debit(ColumnarDebitRecord {
+                source_version,
                 event_ordinal,
                 ts_ds,
                 origin_id,
@@ -641,31 +802,70 @@ fn parse_body(
     (p == b.len()).then_some(Some(event))
 }
 
-fn migrate_v1(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = WAL_MAGIC_V2.to_vec();
-    let mut dict = StringInterner::new();
+fn migrate_v1(bytes: &[u8], out: &mut Vec<u8>, dict: &mut StringInterner) -> io::Result<()> {
+    let mut nodes: BTreeMap<_, _> = dict
+        .all_nodes()
+        .into_iter()
+        .map(|(id, _)| (id, id))
+        .collect();
+    let mut models: BTreeMap<_, _> = dict
+        .all_models()
+        .into_iter()
+        .map(|(id, _)| (id, id))
+        .collect();
     let mut pos = 4;
     let mut ordinal = 1;
     while pos < bytes.len() {
         let error = || invalid("invalid legacy QWAL record; original left intact");
         let len = usize::try_from(read_uvarint(bytes, &mut pos).ok_or_else(error)?)
             .map_err(|_| error())?;
+        if !(1..=MAX_WAL_RECORD_BYTES).contains(&len) {
+            return Err(error());
+        }
         let end = pos.checked_add(len).ok_or_else(error)?;
         let rec = bytes.get(pos..end).ok_or_else(error)?;
-        let event = parse_body(rec, Some(ordinal), &mut dict).ok_or_else(error)?;
-        let body = match event {
-            None => rec.to_vec(),
-            Some(WalEvent::Debit(d)) => AppendOnlyStore::encode_debit_body(&d),
-            Some(WalEvent::Anchor(a)) => AppendOnlyStore::encode_anchor_body(&a),
-            _ => return Err(error()),
-        };
-        AppendOnlyStore::frame_record(&mut out, &body);
-        if rec[0] != WAL_REC_DICT {
-            ordinal += 1;
-        }
         pos = end;
+        let body = if rec[0] == WAL_REC_DICT {
+            let mut p = 2;
+            let id =
+                u16::try_from(read_uvarint(rec, &mut p).ok_or_else(error)?).map_err(|_| error())?;
+            let name = read_text(rec, &mut p).ok_or_else(error)?;
+            if p != len || id == 0 {
+                return Err(error());
+            }
+            let canonical = match rec[1] {
+                0 => {
+                    let mid = dict.intern_model(&name)?.0;
+                    models.insert(id, mid);
+                    mid
+                }
+                1 => {
+                    let oid = dict.intern_node(&name)?.0;
+                    nodes.insert(id, oid);
+                    oid
+                }
+                _ => return Err(error()),
+            };
+            AppendOnlyStore::encode_dict_body(rec[1] == 1, canonical, &name)
+        } else {
+            let event = parse_body(rec, Some(ordinal), dict).ok_or_else(error)?;
+            ordinal = ordinal.checked_add(1).ok_or_else(error)?;
+            match event {
+                Some(WalEvent::Debit(mut d)) => {
+                    d.model_id = *models.get(&d.model_id).ok_or_else(error)?;
+                    d.origin_id = *nodes.get(&d.origin_id).ok_or_else(error)?;
+                    AppendOnlyStore::encode_debit_body(&d)
+                }
+                Some(WalEvent::Anchor(a)) => AppendOnlyStore::encode_anchor_body(&a),
+                _ => return Err(error()),
+            }
+        };
+        if body.len() > MAX_WAL_RECORD_BYTES {
+            return Err(error());
+        }
+        AppendOnlyStore::frame_record(out, &body);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn block_info(
@@ -683,6 +883,30 @@ fn block_info(
         raw_json_est_bytes,
         ratio: raw_json_est_bytes as f64 / len.max(1) as f64,
     })
+}
+
+pub struct StagedArchive {
+    pub max_archived_ord: u64,
+    pub first_ord: u64,
+    chunks: Vec<(ArchiveBlockInfo, StagedFile)>,
+}
+
+impl PreparedArchiveBlock {
+    pub fn stage(self, dir: &Path) -> io::Result<StagedArchive> {
+        let mut chunks = Vec::new();
+        for (info, bytes, records) in self.chunks {
+            let tmp = StagedFile::write(&dir.join(&info.file_name), &bytes)?;
+            if decompress_columnar_debits(&fs::read(&tmp.0)?)? != records {
+                return Err(invalid("archive read-back mismatch"));
+            }
+            chunks.push((info, tmp));
+        }
+        Ok(StagedArchive {
+            chunks,
+            first_ord: self.first_ord,
+            max_archived_ord: self.max_archived_ord,
+        })
+    }
 }
 
 pub struct PreparedArchiveBlock {
@@ -722,25 +946,19 @@ impl AppendOnlyStore {
 
     pub fn commit_prepared_block(
         &mut self,
-        prepared: PreparedArchiveBlock,
+        prepared: StagedArchive,
         interner: &StringInterner,
         anchors: &[AnchorRecord],
         remaining_debits: &[ColumnarDebitRecord],
     ) -> io::Result<Vec<ArchiveBlockInfo>> {
         self.flush_wal()?;
         let mut infos = Vec::new();
-        for (info, bytes, records) in prepared.chunks {
-            let path = self.archive_dir.join(&info.file_name);
-            publish(&path, &bytes, |tmp| {
-                if decompress_columnar_debits(&fs::read(tmp)?)? != records {
-                    return Err(invalid("archive read-back mismatch"));
-                }
-                Ok(())
-            })?;
+        for (info, staged) in prepared.chunks {
+            staged.publish(&self.archive_dir.join(&info.file_name))?;
             self.cache_block(info.clone());
             infos.push(info);
         }
-        let mut new_wal = WAL_MAGIC_V2.to_vec();
+        let mut new_wal = WAL_MAGIC.to_vec();
         for (id, name) in interner.all_nodes() {
             Self::frame_record(&mut new_wal, &Self::encode_dict_body(true, id, &name));
         }
@@ -756,8 +974,7 @@ impl AppendOnlyStore {
         for r in remaining_debits {
             Self::frame_record(&mut new_wal, &Self::encode_debit_body(r));
         }
-        publish(&self.wal_path, &new_wal, |_| Ok(()))?;
-        self.metrics.wal_size_bytes = new_wal.len() as u64;
+        self.replace_wal(&new_wal)?;
         Ok(infos)
     }
 
@@ -769,7 +986,7 @@ impl AppendOnlyStore {
         interner: &StringInterner,
         anchors: &[AnchorRecord],
     ) -> std::io::Result<Vec<ArchiveBlockInfo>> {
-        let prepared = Self::prepare_archive_block(day_tag, records)?;
+        let prepared = Self::prepare_archive_block(day_tag, records)?.stage(&self.archive_dir)?;
         self.commit_prepared_block(prepared, interner, anchors, &[])
     }
 }
@@ -790,14 +1007,16 @@ mod tests {
     }
 
     #[test]
-    fn test_wal_crc_truncates_corrupt_tail_and_recovers() {
+    fn partial_header_is_truncated_and_new_appends_recover() {
         let dir = temp_dir("wal_crc");
         let mut interner = StringInterner::new();
-        let (oid, _) = interner.intern_node("NODE-1");
+        let (oid, _) = interner.intern_node("NODE-1").unwrap();
         {
             let mut store = AppendOnlyStore::open(&dir, 1000.0, true).unwrap();
+            store.stage_dict_define(true, oid, "NODE-1");
             let o1 = store.alloc_ordinal();
             store.stage_debit(&ColumnarDebitRecord {
+                source_version: None,
                 event_ordinal: o1,
                 ts_ds: 17977910000,
                 origin_id: oid,
@@ -815,7 +1034,9 @@ mod tests {
                 .append(true)
                 .open(dir.join("wal.qlog"))
                 .unwrap();
-            fh.write_all(&[0x33, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+            let mut frame = Vec::new();
+            AppendOnlyStore::frame_record(&mut frame, &[1; 20]);
+            fh.write_all(&frame[..6]).unwrap();
         }
 
         // Reopen: must recover valid record, truncate the 6 corrupt tail bytes, and allow clean new appends!
@@ -829,6 +1050,7 @@ mod tests {
             let o2 = store.alloc_ordinal();
             assert_eq!(o2, 2);
             store.stage_debit(&ColumnarDebitRecord {
+                source_version: None,
                 event_ordinal: o2,
                 ts_ds: 17977910200,
                 origin_id: oid,
@@ -855,7 +1077,7 @@ mod tests {
     fn test_compaction_and_restart_zero_duplication_and_exact_same_ts_order() {
         let dir = temp_dir("compact_dedup");
         let mut interner = StringInterner::new();
-        let (oid, _) = interner.intern_node("NODE-A");
+        let (oid, _) = interner.intern_node("NODE-A").unwrap();
 
         let mut debits = Vec::new();
         let mut anchors = Vec::new();
@@ -880,6 +1102,7 @@ mod tests {
 
             let o2 = store.alloc_ordinal();
             let d1 = ColumnarDebitRecord {
+                source_version: None,
                 event_ordinal: o2,
                 ts_ds: 17977910000,
                 origin_id: oid,
@@ -912,6 +1135,7 @@ mod tests {
 
             let o4 = store.alloc_ordinal();
             let d2 = ColumnarDebitRecord {
+                source_version: None,
                 event_ordinal: o4,
                 ts_ds: 17977910000,
                 origin_id: oid,
@@ -1002,7 +1226,7 @@ mod tests {
             assert_eq!(st.debits[0].model, "legacy");
             assert_eq!(st.uncompacted_debits[0].prefill_share_permille, 720);
         }
-        assert!(fs::read(path).unwrap().starts_with(WAL_MAGIC_V2));
+        assert!(fs::read(path).unwrap().starts_with(WAL_MAGIC));
         assert_eq!(fs::read(dir.0.join("wal.qlog.v1.bak")).unwrap(), bytes);
         assert_eq!(
             fs::read(archive.join("old.qblk.zst.v2.bak")).unwrap(),
@@ -1037,6 +1261,7 @@ mod tests {
 
     fn debit(event_ordinal: u64) -> ColumnarDebitRecord {
         ColumnarDebitRecord {
+            source_version: None,
             event_ordinal,
             ts_ds: 1000,
             origin_id: 1,
@@ -1060,10 +1285,7 @@ mod tests {
         let mut prepared = AppendOnlyStore::prepare_archive_block("bad", &[debit(1)]).unwrap();
         // Valid Zstd, wrong contents: checking decompression alone is insufficient.
         prepared.chunks[0].1 = compress_columnar_debits(&[debit(2)], 1).unwrap();
-        assert!(st
-            .store
-            .commit_prepared_block(prepared, &st.interner, &[], &[])
-            .is_err());
+        assert!(prepared.stage(&st.store.archive_dir).is_err());
         assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
         assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
     }
@@ -1083,7 +1305,12 @@ mod tests {
         }
         let infos = st
             .store
-            .commit_prepared_block(prepared, &st.interner, &[], std::slice::from_ref(&newer))
+            .commit_prepared_block(
+                prepared.stage(&st.store.archive_dir).unwrap(),
+                &st.interner,
+                &[],
+                std::slice::from_ref(&newer),
+            )
             .unwrap();
         assert_eq!(
             infos.iter().map(|x| x.records).collect::<Vec<_>>(),
@@ -1099,5 +1326,203 @@ mod tests {
             assert!(matches!(event,WalEvent::Archived(actual) if actual==expected));
         }
         assert!(matches!(replay.events.last(),Some(WalEvent::Debit(d)) if d==&newer));
+    }
+
+    use crate::regression::TestDir;
+
+    fn wal(version: u8, records: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut bytes = match version {
+            1 => b"QWAL",
+            2 => b"QWL2",
+            _ => WAL_MAGIC,
+        }
+        .to_vec();
+        for rec in records {
+            if version == 3 {
+                AppendOnlyStore::frame_record(&mut bytes, &rec);
+            } else {
+                write_uvarint(&mut bytes, rec.len() as u64);
+                if version == 2 {
+                    bytes.extend(crc32_ieee(&rec).to_le_bytes());
+                }
+                bytes.extend(rec);
+            }
+        }
+        bytes
+    }
+
+    fn rejected(bytes: Vec<u8>) {
+        let dir = TestDir::new();
+        let path = dir.0.join("wal.qlog");
+        fs::write(&path, &bytes).unwrap();
+        let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+        let e = store
+            .replay_all_ordered(&mut StringInterner::new())
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!dir.0.join("wal.qlog.v1.bak").exists());
+        assert!(!dir.0.join("wal.qlog.v2.bak").exists());
+        assert!(store.flush_wal().is_err());
+    }
+
+    #[test]
+    fn first_and_middle_length_flips_and_complete_bad_checksums_preserve_wal() {
+        let rec = AppendOnlyStore::encode_dict_body(true, 1, "local");
+        for v in [2, 3] {
+            let clean = wal(v, vec![rec.clone(); 3]);
+            let size = (clean.len() - 4) / 3;
+            for start in [4, 4 + size] {
+                let mut damaged = clean.clone();
+                damaged[start] ^= 64;
+                rejected(damaged);
+            }
+            let mut damaged = clean;
+            *damaged.last_mut().unwrap() ^= 1;
+            rejected(damaged);
+        }
+        for bad in [vec![0xff; 10], vec![0x80], vec![0x81, 0x80, 0x80, 0x02]] {
+            rejected([b"QWL2".as_slice(), &bad].concat());
+        }
+        let len = (MAX_WAL_RECORD_BYTES as u32 + 1).to_le_bytes();
+        rejected([WAL_MAGIC.as_slice(), &len, &crc32_ieee(&len).to_le_bytes()].concat());
+    }
+
+    #[test]
+    fn incomplete_tail_is_repaired_only_if_truncate_and_sync_succeed() {
+        let rec = AppendOnlyStore::encode_dict_body(true, 1, "local");
+        let good = wal(3, vec![rec.clone()]);
+        let mut bytes = wal(3, vec![rec.clone(), rec]);
+        bytes.pop();
+        for fault in [Some("truncate"), Some("tail sync"), None] {
+            let dir = TestDir::new();
+            let path = dir.0.join("wal.qlog");
+            fs::write(&path, &bytes).unwrap();
+            let mut st = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+            st.fault = fault;
+            let result = st.replay_all_ordered(&mut StringInterner::new());
+            assert_eq!(result.is_err(), fault.is_some());
+            assert_eq!(st.flush_wal().is_err(), fault.is_some());
+            if fault.is_none() {
+                assert_eq!(fs::read(&path).unwrap(), good);
+            }
+        }
+    }
+
+    #[test]
+    fn post_rename_sync_failure_freezes_ingestion_and_tracks_new_length() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(1001.0, PoolCode::Codex, "gpt-5", 100, 2.0, 700);
+        st.store.flush_wal().unwrap();
+        let old = st.store.metrics.wal_size_bytes;
+        st.store.fault = Some("directory sync");
+        assert!(st
+            .store
+            .compact_debits_transactionally("block", &st.uncompacted_debits, &st.interner, &[])
+            .is_err());
+        let len = fs::metadata(&st.store.wal_path).unwrap().len();
+        assert_ne!(old, len);
+        assert_eq!(len, st.store.metrics.wal_size_bytes);
+        assert!(st.store.metrics.storage_fatal_error.is_some());
+        st.record_local_debit(1002.0, PoolCode::Codex, "other", 100, 2.0, 700);
+        assert_eq!(st.debits.len(), 1);
+        assert_eq!(st.outbound_queue.len(), 1);
+        assert!(st.store.flush_wal().is_err());
+        drop(st);
+        assert_eq!(dir.boot().debits.len(), 1);
+    }
+
+    #[test]
+    fn ordered_legacy_redefinitions_bind_only_subsequent_debits() {
+        for node in [true, false] {
+            let dir = TestDir::new();
+            let d = vec![WAL_REC_DEBIT, 20, 9, 0, 9, 20, 40, 30, 100];
+            let define = AppendOnlyStore::encode_dict_body;
+            let bytes = wal(
+                1,
+                vec![
+                    define(!node, 9, "fixed"),
+                    define(node, 9, "a"),
+                    d.clone(),
+                    define(node, 9, "b"),
+                    d,
+                ],
+            );
+            fs::write(dir.0.join("wal.qlog"), bytes).unwrap();
+            for _ in 0..2 {
+                let st = dir.boot();
+                let names: Vec<_> = st
+                    .debits
+                    .iter()
+                    .map(|d| if node { &d.origin_node } else { &d.model })
+                    .collect();
+                assert_eq!(names, ["a", "b"]);
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_references_and_modern_redefinitions_never_publish() {
+        let define = AppendOnlyStore::encode_dict_body;
+        for node in [true, false] {
+            rejected(wal(
+                1,
+                vec![
+                    define(!node, 9, "fixed"),
+                    vec![1, 20, 9, 0, 9, 20, 40, 30, 100],
+                    define(node, 9, "late"),
+                ],
+            ));
+            for v in [2, 3] {
+                rejected(wal(v, vec![define(node, 9, "a"), define(node, 9, "b")]));
+                let mut d = debit(1);
+                d.model_id = 9;
+                d.origin_id = 9;
+                rejected(wal(
+                    v,
+                    vec![
+                        define(!node, 9, "fixed"),
+                        AppendOnlyStore::encode_debit_body(&d),
+                        define(node, 9, "late"),
+                    ],
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn qwl2_upgrade_and_dictionary_exhaustion_survive_restart() {
+        let dir = TestDir::new();
+        let define = AppendOnlyStore::encode_dict_body;
+        let path = dir.0.join("wal.qlog");
+        let bytes = wal(
+            2,
+            vec![
+                define(true, u16::MAX - 1, "near"),
+                define(false, u16::MAX - 1, "near"),
+                AppendOnlyStore::encode_debit_body(&debit(1)),
+            ],
+        );
+        fs::write(&path, &bytes).unwrap();
+        let mut st = dir.boot();
+        assert_eq!(st.debits.len(), 1);
+        assert!(fs::read(&path).unwrap().starts_with(WAL_MAGIC));
+        assert_eq!(fs::read(dir.0.join("wal.qlog.v2.bak")).unwrap(), bytes);
+        assert_eq!(st.interner.intern_node("last").unwrap(), (u16::MAX, true));
+        assert_eq!(st.interner.intern_model("last").unwrap(), (u16::MAX, true));
+        for node in [true, false] {
+            st.store.stage_dict_define(node, u16::MAX, "last");
+        }
+        assert!(st.interner.intern_node("overflow").is_err());
+        assert!(st.interner.intern_model("overflow").is_err());
+        st.store.flush_wal().unwrap();
+        drop(st);
+        let mut st = dir.boot();
+        assert!(st.interner.intern_node("overflow").is_err());
+        assert!(st.interner.intern_model("overflow").is_err());
+        assert_eq!(st.interner.intern_model("last").unwrap(), (u16::MAX, false));
+        assert_eq!(st.interner.node_name(u16::MAX), Some("last"));
     }
 }

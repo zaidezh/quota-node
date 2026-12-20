@@ -285,7 +285,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     }
   };
 
-  const handleUpsertLink = async (link: MeshLinkItem) => {
+  const handleUpsertLink = async (link: MeshLinkItem): Promise<boolean> => {
     try {
       const data = await invoke<NodeTelemetryPayload>("node_api_request", {
         method: "POST",
@@ -295,10 +295,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       if (data && data.node) {
         setNodeTelemetry(data);
         setNodeError(null);
+        return true;
       }
     } catch (e) {
       setNodeError(String(e));
     }
+    return false;
   };
 
   const handleDeleteLink = async (id: string) => {

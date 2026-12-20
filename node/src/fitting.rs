@@ -6,9 +6,10 @@
 //! 2. Multi-machine Causal-Complete Window Kappa calibrator (non-negative Kaczmarz/RLS + Huber dirty-window gate)
 //!    -> separates true unlinked cloud burn from linked peer burn AND auto-calibrates brand-new unknown models!
 
+use crate::codec::ColumnarDebitRecord;
 use crate::codec::PoolCode;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 1 bp = 0.01% = 1000 ubp (micro-basis-points), so 100.00% = 10_000_000 ubp.
 pub const UBP_PER_BP: i64 = 1000;
@@ -17,10 +18,100 @@ pub const UBP_PER_PCT: i64 = 100_000;
 /// Per-origin grow-only sufficient stats (lexicographic maximum = true associative/commutative/idempotent CRDT!)
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginFitStats {
+    // A cumulative curve covers all prior sender envelopes, including prior boots.
+    #[serde(default)]
+    pub debit_seq_frontier: (u32, u64),
     pub step_count: u64,
     pub sum_prefill_ubp: i64,
     pub sum_decode_ubp_per_s: i64,
     pub sum_dt_ds: u64,
+    #[serde(default)]
+    pub kappa_weight: u64,
+    #[serde(default)]
+    pub calibration_version: (u32, u64),
+    #[serde(default)]
+    pub kappa_ubp_per_ktok: i64,
+}
+
+impl OriginFitStats {
+    fn calibration(&self) -> (u64, (u32, u64), i64) {
+        (
+            self.kappa_weight,
+            self.calibration_version,
+            self.kappa_ubp_per_ktok,
+        )
+    }
+
+    // Independent maxima keep a newer snapshot from discarding a better
+    // calibration, even if those two messages arrive in opposite orders.
+    fn join(&mut self, other: Self) -> bool {
+        let calibration = self.calibration().max(other.calibration());
+        if other <= *self && calibration == self.calibration() {
+            return false;
+        }
+        if other > *self {
+            *self = other;
+        }
+        (
+            self.kappa_weight,
+            self.calibration_version,
+            self.kappa_ubp_per_ktok,
+        ) = calibration;
+        true
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        self.step_count = self.step_count.saturating_add(other.step_count);
+        self.sum_prefill_ubp = self.sum_prefill_ubp.saturating_add(other.sum_prefill_ubp);
+        self.sum_decode_ubp_per_s = self
+            .sum_decode_ubp_per_s
+            .saturating_add(other.sum_decode_ubp_per_s);
+        self.sum_dt_ds = self.sum_dt_ds.saturating_add(other.sum_dt_ds);
+    }
+
+    fn add_step(&mut self, actual: i64, elapsed: u32, share: i64) {
+        let dt = u64::from(elapsed).clamp(15, 900);
+        let pre = (i128::from(actual) * i128::from(share.clamp(150, 920)) / 1000) as i64;
+        let dec = (i128::from(actual.saturating_sub(pre).max(0)) * 10 / i128::from(dt)) as i64;
+        self.step_count = self.step_count.saturating_add(1);
+        self.sum_prefill_ubp = self.sum_prefill_ubp.saturating_add(pre);
+        self.sum_decode_ubp_per_s = self.sum_decode_ubp_per_s.saturating_add(dec);
+        self.sum_dt_ds = self.sum_dt_ds.saturating_add(dt);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OriginHistory {
+    snapshot: OriginFitStats,
+    suffix: BTreeMap<u32, IncarnationSteps>,
+}
+
+// Only the 128-sequence receive window can still be split by a delayed
+// snapshot. Fold older samples into one fixed-size subtotal per sender boot.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct IncarnationSteps {
+    older: OriginFitStats,
+    recent: BTreeMap<u64, (i64, u32, i64)>,
+}
+
+impl IncarnationSteps {
+    fn push(&mut self, seq: u64, sample: (i64, u32, i64)) -> bool {
+        if self.recent.contains_key(&seq) {
+            return false;
+        }
+        self.recent.insert(seq, sample);
+        let high = *self.recent.last_key_value().unwrap().0;
+        while self
+            .recent
+            .first_key_value()
+            .is_some_and(|(&s, _)| high - s >= 128)
+        {
+            if let Some((_, (actual, elapsed, share))) = self.recent.pop_first() {
+                self.older.add_step(actual, elapsed, share);
+            }
+        }
+        true
+    }
 }
 
 /// CRDT-mergeable per-model profile (fixed-point integer arithmetic for bit-exact cross-OS determinism!)
@@ -35,6 +126,8 @@ pub struct ModelFitProfile {
     pub prior_decode_ubp_per_s: i64,
     pub prior_dt_ds: u64,
     /// Origin-indexed G-Counter sufficient statistics (guarantees associativity, commutativity, idempotence!)
+    #[serde(skip)]
+    histories: HashMap<String, OriginHistory>,
     pub by_origin: HashMap<String, OriginFitStats>,
     /// Observed step count across all origins (excludes prior_weight)
     pub step_count: u64,
@@ -85,6 +178,7 @@ impl ModelFitProfile {
             prior_prefill_ubp: pre_u,
             prior_decode_ubp_per_s: dec_u,
             prior_dt_ds: dt_ds,
+            histories: HashMap::new(),
             by_origin: HashMap::new(),
             step_count: 0,
             sum_prefill_ubp: 0,
@@ -108,14 +202,15 @@ impl ModelFitProfile {
     /// Bit-exact fixed-point prediction of total step cost (in ubp) given elapsed deciseconds
     #[inline]
     pub fn predict_step_ubp(&self, elapsed_ds: u32) -> i64 {
-        let decode_part = (self.decode_ubp_per_s * (elapsed_ds as i64)) / 10;
-        (self.prefill_ubp + decode_part).max(1)
+        let decode_part = self.decode_ubp_per_s.saturating_mul(i64::from(elapsed_ds)) / 10;
+        self.prefill_ubp.saturating_add(decode_part).max(1)
     }
 
     /// Estimate bp from token counts using current online-calibrated kappa
     #[inline]
     pub fn estimate_ubp_from_tokens(&self, equiv_out_tokens: u64) -> i64 {
-        ((self.kappa_ubp_per_ktok as i128 * equiv_out_tokens as i128) / 1000) as i64
+        ((self.kappa_ubp_per_ktok as i128 * equiv_out_tokens as i128) / 1000)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     /// Evaluate instantaneous in-flight burn rate (in %/hour) at age `age_sec` since step start
@@ -137,40 +232,83 @@ impl ModelFitProfile {
         (prefill_rate_bps + decode_rate_bps) * 36.0
     }
 
-    /// Deterministic fixed-point online observation update keyed by origin (P1-06 + P2-12)
-    pub fn observe_step_for_origin(
-        &mut self,
-        origin: &str,
-        actual_ubp: i64,
-        elapsed_ds: u32,
-        prefill_share_permille: i64,
-    ) {
-        let pred = self.predict_step_ubp(elapsed_ds);
-        let err = (actual_ubp - pred).unsigned_abs();
-        self.abs_residual_sum_ubp = self.abs_residual_sum_ubp.saturating_add(err);
-        self.residual_samples = self.residual_samples.saturating_add(1);
-
-        let dt_ds = (elapsed_ds as u64).clamp(15, 900);
-        let share = prefill_share_permille.clamp(150, 920);
-        let pre_obs = (actual_ubp * share) / 1000;
-        let dec_obs_total = (actual_ubp - pre_obs).max(0);
-        let dec_obs_per_s = (dec_obs_total * 10) / (dt_ds as i64).max(1);
-
-        let entry = self.by_origin.entry(origin.to_string()).or_default();
-        entry.step_count = entry.step_count.saturating_add(1);
-        entry.sum_prefill_ubp = entry.sum_prefill_ubp.saturating_add(pre_obs);
-        entry.sum_decode_ubp_per_s = entry.sum_decode_ubp_per_s.saturating_add(dec_obs_per_s);
-        entry.sum_dt_ds = entry.sum_dt_ds.saturating_add(dt_ds);
+    #[cfg(test)]
+    fn observe_step_for_origin(&mut self, origin: &str, actual: i64, elapsed: u32, share: i64) {
+        self.by_origin
+            .entry(origin.to_owned())
+            .or_default()
+            .add_step(actual, elapsed, share);
         self.recompute_means();
     }
 
-    /// True join-semilattice CRDT merge (commutative, associative, AND idempotent!)
-    pub fn merge_origin_crdt(&mut self, origin: &str, remote: OriginFitStats) {
-        let entry = self.by_origin.entry(origin.to_string()).or_default();
-        if remote > *entry {
-            *entry = remote;
+    fn observe_debit(&mut self, origin: &str, d: &ColumnarDebitRecord) {
+        let sample = (
+            d.actual_ubp,
+            d.elapsed_ds,
+            i64::from(d.prefill_share_permille),
+        );
+        let err = d.actual_ubp.abs_diff(d.pred_ubp);
+        self.abs_residual_sum_ubp = self.abs_residual_sum_ubp.saturating_add(err);
+        self.residual_samples = self.residual_samples.saturating_add(1);
+        if let Some(version) = d.source_version {
+            let history = self.histories.entry(origin.to_owned()).or_default();
+            if version <= history.snapshot.debit_seq_frontier
+                || !history
+                    .suffix
+                    .entry(version.0)
+                    .or_default()
+                    .push(version.1, sample)
+            {
+                return;
+            }
+        }
+        self.by_origin
+            .entry(origin.to_owned())
+            .or_default()
+            .add_step(sample.0, sample.1, sample.2);
+        self.recompute_means();
+    }
+
+    // Compare snapshots against snapshots only. Reapply any later debits already
+    // received out of order, without touching balances or residual telemetry.
+    pub fn merge_origin_crdt(&mut self, origin: &str, remote: OriginFitStats) -> bool {
+        let history = self.histories.entry(origin.to_owned()).or_default();
+        if !history.snapshot.join(remote) {
+            return false;
+        }
+        let mut combined = history.snapshot.clone();
+        let (inc, seq) = combined.debit_seq_frontier;
+        history.suffix.retain(|&boot, steps| {
+            if boot < inc {
+                return false;
+            }
+            if boot == inc {
+                steps.older = OriginFitStats::default();
+                steps.recent.retain(|&s, _| s > seq);
+            }
+            combined.accumulate(&steps.older);
+            for &(actual, elapsed, share) in steps.recent.values() {
+                combined.add_step(actual, elapsed, share);
+            }
+            !steps.recent.is_empty()
+        });
+        self.by_origin.insert(origin.to_owned(), combined);
+        if let Some(best) = self
+            .by_origin
+            .values()
+            .filter(|s| s.kappa_weight > 0)
+            .max_by_key(|s| s.calibration())
+        {
+            if best.kappa_weight >= self.kappa_weight {
+                self.kappa_weight = best.kappa_weight;
+                self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
+                if self.kappa_weight >= 2 {
+                    self.status = "locked".to_owned();
+                }
+            }
         }
         self.recompute_means();
+        true
     }
 
     #[cfg(test)]
@@ -201,9 +339,9 @@ impl ModelFitProfile {
         let tot_dec = obs_dec + (self.prior_decode_ubp_per_s as i128 * self.prior_weight as i128);
         let tot_dt = obs_dt + (self.prior_dt_ds as u128 * self.prior_weight as u128);
 
-        self.prefill_ubp = ((tot_pre / tot_n) as i64).clamp(10, 50_000);
-        self.decode_ubp_per_s = ((tot_dec / tot_n) as i64).clamp(1, 5_000);
-        self.mean_dt_ds = ((tot_dt / tot_n as u128) as u64).clamp(15, 900);
+        self.prefill_ubp = (tot_pre / tot_n).clamp(10, 50_000) as i64;
+        self.decode_ubp_per_s = (tot_dec / tot_n).clamp(1, 5_000) as i64;
+        self.mean_dt_ds = (tot_dt / tot_n as u128).clamp(15, 900) as u64;
         if self.step_count >= 5 && self.status == "calibrating" && self.kappa_weight >= 3 {
             self.status = "locked".to_string();
         }
@@ -328,15 +466,11 @@ impl ConsensusFitter {
         &mut self,
         origin: &str,
         model: &str,
-        pool: PoolCode,
-        actual_ubp: i64,
-        elapsed_ds: u32,
-        prefill_share_permille: i64,
-    ) -> i64 {
-        let (residual, b) = {
-            let prof = self.get_or_create(model, pool);
-            let pred = prof.predict_step_ubp(elapsed_ds);
-            let residual = actual_ubp - pred;
+        d: &ColumnarDebitRecord,
+    ) {
+        let b = {
+            let prof = self.get_or_create(model, d.pool);
+            let residual = d.actual_ubp.saturating_sub(d.pred_ubp);
             let abs_bp = residual.unsigned_abs() as f64 / UBP_PER_BP as f64;
             let b = if abs_bp < 0.02 {
                 0
@@ -351,11 +485,10 @@ impl ConsensusFitter {
             } else {
                 5
             };
-            prof.observe_step_for_origin(origin, actual_ubp, elapsed_ds, prefill_share_permille);
-            (residual, b)
+            prof.observe_debit(origin, d);
+            b
         };
-        self.residual_hist[b] += 1;
-        residual
+        self.residual_hist[b] = self.residual_hist[b].saturating_add(1);
     }
 
     /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2]`:
@@ -421,7 +554,7 @@ impl ConsensusFitter {
             let step = damping * err_ubp * ktok / (norm_sq + reg);
             let next_k = (prof.kappa_ubp_per_ktok as f64 + step).clamp(15.0, 2500.0);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
-            prof.kappa_weight = (prof.kappa_weight + 1).min(64);
+            prof.kappa_weight = prof.kappa_weight.saturating_add(1);
             if prof.kappa_weight >= 2 {
                 prof.status = "locked".to_string();
             }
@@ -502,6 +635,7 @@ mod tests {
             sum_prefill_ubp: pre,
             sum_decode_ubp_per_s: dec,
             sum_dt_ds: 90,
+            ..Default::default()
         };
         let mut a = ModelFitProfile::from_prior("model", PoolCode::Codex);
         let mut b = a.clone();

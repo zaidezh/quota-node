@@ -8,7 +8,7 @@ use crate::fitting::{ConsensusFitter, OriginFitStats, UBP_PER_BP, UBP_PER_PCT};
 use crate::storage::{AnchorRecord, AppendOnlyStore, CurveRecord, WalEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -202,7 +202,47 @@ impl SeqWindow {
     }
 }
 
+#[derive(Default)]
+struct DebitTotals {
+    calls: u64,
+    local: i128,
+    peer: i128,
+}
+
+impl DebitTotals {
+    fn add(&mut self, local: bool, actual: i64) {
+        self.calls = self.calls.saturating_add(1);
+        let amount = if local {
+            &mut self.local
+        } else {
+            &mut self.peer
+        };
+        *amount = amount.saturating_add(i128::from(actual));
+    }
+    fn combine(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.local = self.local.saturating_add(other.local);
+        self.peer = self.peer.saturating_add(other.peer);
+    }
+    fn rate(&self, hours: f64) -> f64 {
+        self.local.saturating_add(self.peer) as f64 / (hours * UBP_PER_PCT as f64)
+    }
+}
+
+const MINUTE_DS: i64 = 600;
+
+#[derive(Default)]
+struct PoolBucket {
+    total: DebitTotals,
+    // Only the boundary minutes and the seven-second checkout tail require
+    // decisecond precision. Entire interior minutes use one subtotal each.
+    times: BTreeMap<i64, DebitTotals>,
+}
+
 pub struct NodeState {
+    pub local_id: u16,
+    last_flight_state_version: HashMap<String, (u32, u64)>,
+    rolling: [BTreeMap<i64, PoolBucket>; 3],
     pub config: NodeConfig,
     pub interner: StringInterner,
     pub fitter: ConsensusFitter,
@@ -238,11 +278,9 @@ pub struct NodeState {
 impl NodeState {
     pub fn new(config: NodeConfig, store: AppendOnlyStore, now_unix: f64) -> Self {
         let mut interner = StringInterner::new();
-        let (self_oid, _) = interner.intern_node(&config.node_id);
-        let _ = self_oid;
-        let mut inc_bytes = [0u8; 4];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut inc_bytes);
-        let incarnation = u32::from_le_bytes(inc_bytes).max(1);
+        let (local_id, _) = interner
+            .intern_node(&config.node_id)
+            .expect("empty node dictionary");
         let mut link_stats = HashMap::new();
         for lk in &config.links {
             link_stats.insert(
@@ -265,7 +303,10 @@ impl NodeState {
             interner,
             fitter: ConsensusFitter::default(),
             store,
-            incarnation,
+            local_id,
+            last_flight_state_version: HashMap::new(),
+            rolling: Default::default(),
+            incarnation: 0,
             seq_counter: 0,
             dedup_table: HashMap::new(),
             node_watermarks: HashMap::new(),
@@ -298,10 +339,23 @@ impl NodeState {
 
     pub fn recover(&mut self) -> std::io::Result<()> {
         let ordered_events = self.store.replay_all_ordered(&mut self.interner)?.events;
+        self.incarnation = self.store.next_incarnation()?;
+        let (id, new) = self.interner.intern_node(&self.config.node_id)?;
+        self.local_id = id;
+        if new {
+            self.store.stage_dict_define(true, id, &self.config.node_id);
+        }
         for ev in ordered_events {
             let archived = matches!(ev, WalEvent::Archived(_));
             match ev {
                 WalEvent::Curve(c) => {
+                    let (inc, seq) = c.stats.debit_seq_frontier;
+                    if seq > 0 {
+                        self.dedup_table
+                            .entry(c.origin.clone())
+                            .or_default()
+                            .check_and_mark(inc, seq);
+                    }
                     self.fitter
                         .get_or_create(&c.model, c.pool)
                         .merge_origin_crdt(&c.origin, c.stats);
@@ -310,6 +364,14 @@ impl NodeState {
                     self.record_anchor(a, false, false);
                 }
                 WalEvent::Debit(d) | WalEvent::Archived(d) => {
+                    if let Some((inc, seq)) = d.source_version {
+                        if let Some(origin) = self.interner.node_name(d.origin_id) {
+                            self.dedup_table
+                                .entry(origin.to_owned())
+                                .or_default()
+                                .check_and_mark(inc, seq);
+                        }
+                    }
                     self.observe_debit(&d);
                     if !archived {
                         self.uncompacted_debits.push(d);
@@ -317,7 +379,17 @@ impl NodeState {
                 }
             }
         }
+        self.prune_rates(self.boot_unix);
         Ok(())
+    }
+
+    pub fn prune_rates(&mut self, now: f64) {
+        let cutoff = ((now - 25.0 * 3600.0) / 60.0).floor() as i64;
+        for buckets in &mut self.rolling {
+            while buckets.first_key_value().is_some_and(|(&t, _)| t < cutoff) {
+                buckets.pop_first();
+            }
+        }
     }
 
     pub fn push_outbound(&mut self, env: MeshEnvelope) {
@@ -326,7 +398,7 @@ impl NodeState {
     }
 
     pub fn next_seq(&mut self) -> u64 {
-        self.seq_counter += 1;
+        self.seq_counter = self.seq_counter.saturating_add(1);
         self.seq_counter
     }
 
@@ -341,16 +413,14 @@ impl NodeState {
 
     // Live observations and recovery must train and display the same persisted values.
     fn observe_debit(&mut self, d: &ColumnarDebitRecord) {
-        let model = self.interner.model_name(d.model_id);
-        let origin = self.interner.node_name(d.origin_id);
-        self.fitter.observe_step_and_record_residual(
-            &origin,
-            &model,
-            d.pool,
-            d.actual_ubp,
-            d.elapsed_ds,
-            i64::from(d.prefill_share_permille),
-        );
+        let Some(model) = self.interner.model_name(d.model_id).map(str::to_owned) else {
+            return;
+        };
+        let Some(origin) = self.interner.node_name(d.origin_id).map(str::to_owned) else {
+            return;
+        };
+        self.fitter
+            .observe_step_and_record_residual(&origin, &model, d);
         self.apply_debit_to_ram(
             d.ts_ds as f64 / 10.0,
             &origin,
@@ -359,7 +429,7 @@ impl NodeState {
             &model,
             d.actual_ubp,
             d.pred_ubp,
-            d.actual_ubp - d.pred_ubp,
+            d.actual_ubp.saturating_sub(d.pred_ubp),
             d.equiv_out_tokens,
             d.elapsed_ds as f64 / 10.0,
         );
@@ -370,9 +440,20 @@ impl NodeState {
         origin: &str,
         model: &str,
         mut rec: ColumnarDebitRecord,
-    ) -> (u16, u16) {
-        let (oid, new_origin) = self.interner.intern_node(origin);
-        let (mid, new_model) = self.interner.intern_model(model);
+    ) -> Option<(u16, u16)> {
+        if !self.store.writable() {
+            return None;
+        }
+        let (oid, new_origin) = self
+            .interner
+            .intern_node(origin)
+            .map_err(|e| self.store.fail(&e))
+            .ok()?;
+        let (mid, new_model) = self
+            .interner
+            .intern_model(model)
+            .map_err(|e| self.store.fail(&e))
+            .ok()?;
         if new_origin {
             self.store.stage_dict_define(true, oid, origin);
         }
@@ -383,9 +464,12 @@ impl NodeState {
         rec.model_id = mid;
         rec.event_ordinal = self.store.alloc_ordinal();
         self.store.stage_debit(&rec);
+        if !self.store.writable() {
+            return None;
+        }
         self.observe_debit(&rec);
         self.uncompacted_debits.push(rec);
-        (oid, mid)
+        Some((oid, mid))
     }
 
     /// Ingest a local debit, fit curve, compute predictive residual, stage to WAL & enqueue mesh broadcast!
@@ -398,6 +482,9 @@ impl NodeState {
         elapsed_sec: f64,
         prefill_share_permille: i64,
     ) {
+        if !self.store.writable() {
+            return;
+        }
         let elapsed_ds = (elapsed_sec * 10.0).round().clamp(15.0, 900.0) as u32;
         let actual_ubp = {
             let prof = self.fitter.get_or_create(model, pool);
@@ -407,10 +494,11 @@ impl NodeState {
         let self_node = self.config.node_id.clone();
         let pf_u16 = prefill_share_permille.clamp(150, 920) as u16;
         let ts_ds = (now_u * 10.0).round() as i64;
-        let (oid, mid) = self.record_debit(
+        let Some((oid, mid)) = self.record_debit(
             &self_node,
             model,
             ColumnarDebitRecord {
+                source_version: None,
                 event_ordinal: 0,
                 ts_ds,
                 origin_id: 0,
@@ -422,7 +510,9 @@ impl NodeState {
                 prefill_share_permille: pf_u16,
                 equiv_out_tokens,
             },
-        );
+        ) else {
+            return;
+        };
         let seq = self.next_seq();
         let inc = self.incarnation;
         self.push_outbound(MeshEnvelope {
@@ -459,6 +549,16 @@ impl NodeState {
         equiv_out_tokens: u64,
         elapsed_sec: f64,
     ) {
+        let ts = (t * 10.0).round() as i64;
+        let bucket = self.rolling[pool as usize]
+            .entry(ts.div_euclid(MINUTE_DS))
+            .or_default();
+        bucket.total.add(is_local, actual_ubp);
+        bucket
+            .times
+            .entry(ts)
+            .or_default()
+            .add(is_local, actual_ubp);
         let delta_bp = actual_ubp as f64 / UBP_PER_BP as f64;
         let g = &mut self.pools[pool as usize];
         if let Some(rem) = g.rem_pct.as_mut() {
@@ -501,6 +601,9 @@ impl NodeState {
 
     /// Every accepted reading advances the lease and is durable, even after a debit at the same balance.
     pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) {
+        if persist && !self.store.writable() {
+            return;
+        }
         let idx = anchor.pool as usize;
         if !anchor.ts_sec.is_finite()
             || !anchor.rem_pct.is_finite()
@@ -544,9 +647,20 @@ impl NodeState {
                 let (cloud_ubp, clean) =
                     self.fitter
                         .reconcile_causal_window(anchor.pool, &model_ktok, delta_server_ubp);
-                if clean && persist {
-                    for model in model_ktok.keys() {
-                        self.broadcast_curve(model, anchor.ts_sec);
+                if clean {
+                    for (model, &ktok) in &model_ktok {
+                        if ktok <= 0.01 {
+                            continue;
+                        }
+                        if let Some(profile) = self.fitter.profiles.get_mut(model) {
+                            if let Some(local) = profile.by_origin.get_mut(&self.config.node_id) {
+                                local.kappa_ubp_per_ktok = profile.kappa_ubp_per_ktok;
+                                local.kappa_weight = profile.kappa_weight;
+                            }
+                        }
+                        if persist {
+                            self.broadcast_curve(model, anchor.ts_sec);
+                        }
                     }
                 }
                 if cloud_ubp > 25_000 {
@@ -602,7 +716,7 @@ impl NodeState {
         );
 
         if broadcast {
-            let (oid, _) = self.interner.intern_node(&self.config.node_id);
+            let oid = self.local_id;
             let seq = self.next_seq();
             let inc = self.incarnation;
             let self_name = self.config.node_id.clone();
@@ -638,19 +752,26 @@ impl NodeState {
         let Some(stats) = profile.by_origin.get(&origin_name) else {
             return;
         };
+        let Ok((model_id, _)) = self
+            .interner
+            .intern_model(model)
+            .map_err(|e| self.store.fail(&e))
+        else {
+            return;
+        };
         let payload = WirePayload::CurveCrdt {
-            model_id: self.interner.intern_model(model).0,
+            model_id,
             model_name: model.to_owned(),
             pool: profile.pool,
             step_count: stats.step_count,
             sum_prefill_ubp: stats.sum_prefill_ubp,
             sum_decode_ubp_per_s: stats.sum_decode_ubp_per_s,
             sum_dt_ds: stats.sum_dt_ds,
-            kappa_ubp_per_ktok: profile.kappa_ubp_per_ktok,
-            kappa_weight: profile.kappa_weight,
+            kappa_ubp_per_ktok: stats.kappa_ubp_per_ktok,
+            kappa_weight: stats.kappa_weight,
         };
         let seq = self.next_seq();
-        let origin_id = self.interner.intern_node(&origin_name).0;
+        let origin_id = self.local_id;
         self.push_outbound(MeshEnvelope {
             origin_id,
             origin_name,
@@ -663,6 +784,9 @@ impl NodeState {
     }
 
     pub fn update_local_flights(&mut self, now_u: f64, flights: Vec<ActiveFlight>) {
+        if !self.store.writable() {
+            return;
+        }
         let changed = self.local_flights.len() != flights.len()
             || self.local_flights.iter().zip(flights.iter()).any(|(a, b)| {
                 a.flight_id != b.flight_id
@@ -676,12 +800,18 @@ impl NodeState {
         {
             self.last_flight_snapshot = now_u;
             let self_id = self.config.node_id.clone();
-            let (oid, _) = self.interner.intern_node(&self_id);
+            let oid = self.local_id;
             let inc = self.incarnation;
             let flights_snap = self.local_flights.clone();
             let mut packed = Vec::with_capacity(flights_snap.len());
-            for f in &flights_snap {
-                let (mid, is_new) = self.interner.intern_model(&f.model);
+            for f in flights_snap.iter().take(crate::codec::MAX_WIRE_FLIGHTS) {
+                let Ok((mid, is_new)) = self
+                    .interner
+                    .intern_model(&f.model)
+                    .map_err(|e| self.store.fail(&e))
+                else {
+                    return;
+                };
                 if is_new {
                     self.store.stage_dict_define(false, mid, &f.model);
                     let dseq = self.next_seq();
@@ -723,6 +853,11 @@ impl NodeState {
     /// Ingest an incoming mesh envelope (loop-free, restart-safe via incarnation+128-seq sliding window,
     /// using per-peer resolved origin_name & model_name so fresh nodes NEVER collide on id=1 or dynamic model IDs!).
     pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
+        if !self.store.writable()
+            || (env.seq == 0 && !matches!(env.payload, WirePayload::DictDefine { .. }))
+        {
+            return false;
+        }
         if env.origin_name == self.config.node_id
             || env.origin_name.starts_with("unknown-peer-node-")
         {
@@ -738,6 +873,22 @@ impl NodeState {
             self.codec_stats.dedup_dropped += 1;
             return false;
         }
+        if matches!(
+            env.payload,
+            WirePayload::FlightDelta { .. } | WirePayload::Heartbeat { .. }
+        ) {
+            let version = (env.incarnation, env.seq);
+            if self
+                .last_flight_state_version
+                .get(&env.origin_name)
+                .is_some_and(|&last| version <= last)
+            {
+                self.codec_stats.dedup_dropped += 1;
+                return false;
+            }
+            self.last_flight_state_version
+                .insert(env.origin_name.clone(), version);
+        }
         self.node_watermarks
             .insert(env.origin_name.clone(), env.ts_ds as f64 / 10.0);
 
@@ -745,12 +896,24 @@ impl NodeState {
             WirePayload::DictDefine { is_node, name, .. } => {
                 // Re-intern into OUR OWN canonical local IDs (never overwrite our ID table with peer's local ID!)
                 if *is_node {
-                    let (lid, is_new) = self.interner.intern_node(name);
+                    let Ok((lid, is_new)) = self
+                        .interner
+                        .intern_node(name)
+                        .map_err(|e| self.store.fail(&e))
+                    else {
+                        return false;
+                    };
                     if is_new {
                         self.store.stage_dict_define(true, lid, name);
                     }
                 } else {
-                    let (lid, is_new) = self.interner.intern_model(name);
+                    let Ok((lid, is_new)) = self
+                        .interner
+                        .intern_model(name)
+                        .map_err(|e| self.store.fail(&e))
+                    else {
+                        return false;
+                    };
                     if is_new {
                         self.store.stage_dict_define(false, lid, name);
                     }
@@ -787,22 +950,28 @@ impl NodeState {
                 equiv_out_tokens,
                 ..
             } => {
-                self.record_debit(
-                    &env.origin_name,
-                    model_name,
-                    ColumnarDebitRecord {
-                        event_ordinal: 0,
-                        ts_ds: env.ts_ds,
-                        origin_id: 0,
-                        pool: *pool,
-                        model_id: 0,
-                        elapsed_ds: *elapsed_ds,
-                        actual_ubp: *actual_ubp,
-                        pred_ubp: *pred_ubp,
-                        prefill_share_permille: *prefill_share_permille,
-                        equiv_out_tokens: *equiv_out_tokens,
-                    },
-                );
+                if self
+                    .record_debit(
+                        &env.origin_name,
+                        model_name,
+                        ColumnarDebitRecord {
+                            source_version: Some((env.incarnation, env.seq)),
+                            event_ordinal: 0,
+                            ts_ds: env.ts_ds,
+                            origin_id: 0,
+                            pool: *pool,
+                            model_id: 0,
+                            elapsed_ds: *elapsed_ds,
+                            actual_ubp: *actual_ubp,
+                            pred_ubp: *pred_ubp,
+                            prefill_share_permille: *prefill_share_permille,
+                            equiv_out_tokens: *equiv_out_tokens,
+                        },
+                    )
+                    .is_none()
+                {
+                    return false;
+                }
             }
             WirePayload::AnchorResidual {
                 pool,
@@ -848,21 +1017,22 @@ impl NodeState {
                 sum_prefill_ubp,
                 sum_decode_ubp_per_s,
                 sum_dt_ds,
+                kappa_weight,
+                kappa_ubp_per_ktok,
                 ..
             } => {
                 let stats = OriginFitStats {
+                    debit_seq_frontier: (env.incarnation, env.seq),
+                    calibration_version: (env.incarnation, env.seq),
+                    kappa_weight: *kappa_weight,
+                    kappa_ubp_per_ktok: *kappa_ubp_per_ktok,
                     step_count: *step_count,
                     sum_prefill_ubp: *sum_prefill_ubp,
                     sum_decode_ubp_per_s: *sum_decode_ubp_per_s,
                     sum_dt_ds: *sum_dt_ds,
                 };
                 let prof = self.fitter.get_or_create(model_name, *pool);
-                if prof
-                    .by_origin
-                    .get(&env.origin_name)
-                    .is_none_or(|current| stats > *current)
-                {
-                    prof.merge_origin_crdt(&env.origin_name, stats.clone());
+                if prof.merge_origin_crdt(&env.origin_name, stats.clone()) {
                     let event_ordinal = self.store.alloc_ordinal();
                     self.store.stage_curve(CurveRecord {
                         event_ordinal,
@@ -916,7 +1086,7 @@ impl NodeState {
                 }
             }
         }
-        true
+        self.store.writable()
     }
 
     fn push_series_point(&mut self, t: f64, kind: &str) {
@@ -945,7 +1115,7 @@ impl NodeState {
         &self,
         pool: PoolCode,
         now_u: f64,
-    ) -> (f64, f64, f64, f64, f64, f64, u64, u64, bool, bool) {
+    ) -> (f64, f64, f64, f64, f64, f64, u64, u64, u64, bool, bool) {
         let mut local_inflight = false;
         let mut peer_inflight = false;
         let mut local_pred_rate = 0.0f64;
@@ -981,45 +1151,39 @@ impl NodeState {
             }
         }
 
-        // Crisp checkout burst tail (tau=4.5s, drops to 0.00/h cleanly within ~6s when idle!)
-        let mut local_checkout_rate = 0.0f64;
-        let mut peer_checkout_rate = 0.0f64;
-        let mut sum_1h = 0.0f64;
-        let mut sum_6h = 0.0f64;
-        let mut sum_24h = 0.0f64;
-        let mut calls_1h = 0u64;
-        let mut calls_6h = 0u64;
-
-        for d in self.debits.iter().rev() {
-            let age = now_u - d.t;
-            if age > 86400.0 {
-                continue;
-            }
-            if d.pool != pool || age < -2.0 {
-                continue;
-            }
-            let pct = d.delta_bp * 0.01;
-            sum_24h += pct;
-            if age <= 21600.0 {
-                sum_6h += pct;
-                calls_6h += 1;
-            }
-            if age <= 3600.0 {
-                sum_1h += pct;
-                calls_1h += 1;
-            }
-            if age >= 0.0 && age <= 7.0 {
-                // Conserved short decay kernel (tau=3.0s)
-                let w = (-age / 3.0).exp() / 3.0;
-                let rate_hr = pct * w * 3600.0;
-                if d.is_local {
-                    local_checkout_rate += rate_hr;
+        let mut local_checkout_rate = 0.0;
+        let mut peer_checkout_rate = 0.0;
+        let mut totals: [DebitTotals; 3] = Default::default();
+        let starts = [3600.0, 21600.0, 86400.0].map(|age| ((now_u - age) * 10.0).ceil() as i64);
+        let end = ((now_u + 2.0) * 10.0).floor() as i64;
+        let tail = ((now_u - 7.0) * 10.0).ceil() as i64;
+        let minutes = starts[2].div_euclid(MINUTE_DS)..=end.div_euclid(MINUTE_DS);
+        for (&minute, bucket) in self.rolling[pool as usize].range(minutes) {
+            let first = minute.saturating_mul(MINUTE_DS);
+            let last = first.saturating_add(MINUTE_DS - 1);
+            for (total, start) in totals.iter_mut().zip(starts) {
+                if last < start {
+                    continue;
+                }
+                if first >= start && last <= end {
+                    total.combine(&bucket.total);
                 } else {
-                    peer_checkout_rate += rate_hr;
+                    for (_, part) in bucket.times.range(start..=end) {
+                        total.combine(part);
+                    }
+                }
+            }
+            if last >= tail {
+                for (&ts, part) in bucket.times.range(tail..=end) {
+                    let age = now_u - ts as f64 / 10.0;
+                    if age >= 0.0 {
+                        let factor = (-age / 3.0).exp() * 1200.0 / UBP_PER_PCT as f64;
+                        local_checkout_rate += part.local as f64 * factor;
+                        peer_checkout_rate += part.peer as f64 * factor;
+                    }
                 }
             }
         }
-
         // Cloud bursts (unlinked remote/web burn)
         let mut cloud_rate = 0.0f64;
         for cb in self.cloud_bursts.iter().rev() {
@@ -1052,11 +1216,12 @@ impl NodeState {
             rate_live,
             rate_peer,
             cloud_rate,
-            sum_1h,
-            sum_6h / 6.0,
-            sum_24h / 24.0,
-            calls_1h,
-            calls_6h,
+            totals[0].rate(1.0),
+            totals[1].rate(6.0),
+            totals[2].rate(24.0),
+            totals[0].calls,
+            totals[1].calls,
+            totals[2].calls,
             local_inflight,
             peer_inflight,
         )
@@ -1094,7 +1259,7 @@ impl NodeState {
 
         let build_pool_obj = |pool: PoolCode| -> Value {
             let g = &self.pools[pool as usize];
-            let (r_live, r_peer, r_cloud, r1, r6, r24, c1, c6, loc_inf, peer_inf) =
+            let (r_live, r_peer, r_cloud, r1, r6, r24, c1, c6, c24, loc_inf, peer_inf) =
                 self.compute_pool_rates(pool, now_u);
             let h_reset = if g.reset_ts_sec > 0 {
                 let diff = (g.reset_ts_sec as f64 - now_u) / 3600.0;
@@ -1127,11 +1292,12 @@ impl NodeState {
                 "rate_peer": (r_peer * 100.0).round() / 100.0,
                 "rate_cloud": (r_cloud * 100.0).round() / 100.0,
                 "rate_remote": ((r_peer + r_cloud) * 100.0).round() / 100.0,
-                "rate_1h": (r1 * 100.0).round() / 100.0,
-                "rate_6h": (r6 * 100.0).round() / 100.0,
-                "rate_24h": (r24 * 100.0).round() / 100.0,
+                "rate_1h": r1,
+                "rate_6h": r6,
+                "rate_24h": r24,
                 "calls_1h": c1,
                 "calls_6h": c6,
+                "calls_24h":c24,
                 "credits": g.credits,
                 "pace_ratio": pace,
                 "eta_exhaust_hours": eta,

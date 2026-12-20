@@ -28,6 +28,8 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 pub struct ApiCtx {
     pub state: Arc<RwLock<NodeState>>,
     pub config_path: PathBuf,
+    pub config_generation: tokio::sync::watch::Sender<u64>,
+    pub probe_ready: tokio::sync::watch::Receiver<u64>,
     pub force_tx: mpsc::Sender<()>,
     pub relay_tx: broadcast::Sender<(String, crate::codec::MeshEnvelope)>,
 }
@@ -85,7 +87,10 @@ async fn get_peers(State(ctx): State<ApiCtx>) -> Json<Value> {
 }
 
 async fn post_legacy_peer_push(State(ctx): State<ApiCtx>, body: String) -> Json<Value> {
-    let mode = ingest_legacy_json_frame(&ctx.state, &body, "127.0.0.1:http").await;
+    let mode = ingest_legacy_json_frame(&ctx.state, &body, "http").await;
+    if mode == "storage_error" {
+        return Json(json!({"ok":false,"error":"persistence stopped"}));
+    }
     Json(json!({ "ok": 1, "m": mode }))
 }
 
@@ -101,6 +106,9 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
         _ => "low_bw",
     };
     let mut g = ctx.state.write().await;
+    if let Some(err) = &g.store.metrics.storage_fatal_error {
+        return Json(json!({"ok":false,"error":err}));
+    }
     let mut candidate = g.config.clone();
     candidate.peer_sync_mode = m.to_string();
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
@@ -111,6 +119,9 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
 }
 
 async fn post_refresh(State(ctx): State<ApiCtx>) -> Json<Value> {
+    if let Some(err) = &ctx.state.read().await.store.metrics.storage_fatal_error {
+        return Json(json!({"ok":false,"error":err}));
+    }
     let _ = ctx.force_tx.try_send(());
     Json(json!({ "ok": true }))
 }
@@ -134,6 +145,9 @@ async fn put_node_config(
     Json(patch): Json<NodeConfigPatch>,
 ) -> Json<Value> {
     let mut g = ctx.state.write().await;
+    if let Some(err) = &g.store.metrics.storage_fatal_error {
+        return Json(json!({"ok":false,"error":err}));
+    }
     let mut candidate = g.config.clone();
     if let Some(dn) = patch.display_name {
         if !dn.trim().is_empty() {
@@ -161,9 +175,16 @@ async fn put_node_config(
     let toggled = g.config.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
     g.config = candidate;
     if toggled {
-        let _ = ctx.force_tx.try_send(());
+        ctx.config_generation
+            .send_modify(|v| *v = v.saturating_add(1));
     }
-    Json(g.build_node_telemetry_json(now_unix()))
+    let generation = *ctx.config_generation.borrow();
+    drop(g);
+    let mut ready = ctx.probe_ready.clone();
+    if ready.wait_for(|&v| v >= generation).await.is_err() {
+        return Json(json!({"ok":false,"error":"probe worker stopped"}));
+    }
+    Json(ctx.state.read().await.build_node_telemetry_json(now_unix()))
 }
 
 async fn post_upsert_link(
@@ -174,6 +195,9 @@ async fn post_upsert_link(
         lk.id = format!("link-{}", (now_unix() as u64) % 100000);
     }
     let mut g = ctx.state.write().await;
+    if let Some(err) = &g.store.metrics.storage_fatal_error {
+        return Json(json!({"ok":false,"error":err}));
+    }
     let mut candidate = g.config.clone();
     if let Some(existing) = candidate.links.iter_mut().find(|x| x.id == lk.id) {
         *existing = lk.clone();
@@ -204,6 +228,9 @@ async fn post_upsert_link(
 
 async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<Value> {
     let mut g = ctx.state.write().await;
+    if let Some(err) = &g.store.metrics.storage_fatal_error {
+        return Json(json!({"ok":false,"error":err}));
+    }
     let mut candidate = g.config.clone();
     candidate.links.retain(|x| x.id != id);
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
@@ -217,7 +244,7 @@ async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<
 pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
     let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
     // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
-    let recs = {
+    let (recs, archive_dir) = {
         let mut g = ctx.state.write().await;
         if let Err(e) = g.store.flush_wal() {
             return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
@@ -229,13 +256,14 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
                 "storage": g.store.metrics,
             }));
         }
-        g.uncompacted_debits.clone()
+        (g.uncompacted_debits.clone(), g.store.archive_dir.clone())
     };
 
     // Step 2: Run CPU-heavy Zstd columnar compression OFF the async lock (P1-29).
     let day_tag_bg = day_tag.clone();
     let prepared = match tokio::task::spawn_blocking(move || {
-        crate::storage::AppendOnlyStore::prepare_archive_block(&day_tag_bg, &recs)
+        crate::storage::AppendOnlyStore::prepare_archive_block(&day_tag_bg, &recs)?
+            .stage(&archive_dir)
     })
     .await
     {
@@ -244,7 +272,7 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
             let storage = ctx.state.read().await.store.metrics.clone();
             return Json(json!({
                 "ok": false,
-                "error": format!("archive compression failed: {e}"),
+                "error": format!("archive staging failed: {e}"),
                 "storage": storage,
             }));
         }
@@ -301,16 +329,27 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     let mut relay_rx = ctx.relay_tx.subscribe();
     let mut rx_delta = WireDeltaState::default();
     let mut tx_delta = WireDeltaState::default();
-    let link_id = format!("ws-in-{}", (now_unix() as u64) % 10000);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
+    let link_id = format!("ws-in-{}", NEXT_WS_ID.fetch_add(1, Ordering::Relaxed));
 
     let psk = ctx.state.read().await.config.cluster_psk.clone();
     let handshake = crate::mesh::build_dict_handshake_envs(&ctx.state).await;
-    for pkt in E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &handshake) {
-        if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
-            return;
-        }
-    }
-
+    let packets = E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &handshake);
+    let Some(pending) = crate::mesh::exchange_handshake(
+        async {
+            for pkt in packets {
+                ws_tx.send(Message::Binary(pkt.into())).await?;
+            }
+            Ok::<_, axum::Error>(())
+        },
+        &mut ws_rx,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
     loop {
         tokio::select! {
             msg = ws_rx.next() => {
@@ -342,8 +381,7 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                         if need_hb_ack {
                             let ack_env = {
                                 let mut g = ctx.state.write().await;
-                                let self_id = g.config.node_id.clone();
-                                let (oid, _) = g.interner.intern_node(&self_id);
+                                let oid = g.local_id;
                                 let seq = g.next_seq();
                                 let inc = g.incarnation;
                                 crate::codec::MeshEnvelope {
@@ -386,6 +424,7 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
             }
         }
     }
+    ctx.state.write().await.link_stats.remove(&link_id);
 }
 
 // ==================== OS-Native Zero-Port Local IPC (Windows Named Pipe / Unix Domain Socket) ====================
@@ -401,6 +440,11 @@ struct IpcRequest {
 async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
     let m = req.method.to_uppercase();
     let p = req.path.as_str();
+    if m != "GET" {
+        if let Some(err) = &ctx.state.read().await.store.metrics.storage_fatal_error {
+            return json!({"ok":false,"error":err});
+        }
+    }
     match (m.as_str(), p) {
         ("GET", "/live") => ctx.state.read().await.build_live_json(now_unix()),
         ("GET", s) if s.starts_with("/history") => {

@@ -16,22 +16,22 @@ quota-node/
 
 ### Core Capabilities / 核心特性
 
-- **OS Kernel FS Watcher + Adaptive Probes (`notify`)**  
-  Watches local AI session logs via `ReadDirectoryChangesW` (Windows), `inotify` (Linux), and `FSEvents` (macOS) with incomplete-line JSONL buffering and pre-boot history protection. Outbound mesh dispatch is `tokio::sync::Notify` event-driven; lightweight background timers handle WAL flush (4s when dirty), link reconciliation (2s), and periodic official usage refreshes (120s idle / 25s active, subject to Anchor Lease deduplication).
-- **Zero Open Local Ports by Default (OS-Native IPC)**  
-  `desktop` ↔ `node` communicates over Windows Named Pipes (`\\.\pipe\quota-node-v1`) or Unix Domain Sockets (`0600`). Optional local HTTP (`--http-bind`) and LAN UDP (`lan_udp`) are disabled by default and only enabled when explicitly configured.
-- **Compact Binary Wire Codec (`qwire v2`) + E2EE**  
-  - Isolated per-link dictionary namespaces (`WireDeltaState`) for node & model IDs — prevents cross-machine ID collisions
-  - Authoritative absolute anchor & debit values on wire (fresh or divergent peers always decode exact balances)
-  - In-memory `(origin, incarnation, seq)` deduplication with a 128-packet window for each of four recent incarnations per origin. Self-contained UDP datagrams use `echo_seq`-correlated RTT
-  - Micro-batch coalescing (`WIRE_MAGIC_BATCH`) over SSH stdio links + **ChaCha20-Poly1305** E2EE with **BLAKE3** KDF (random 256-bit hex PSK generated on first boot)
-  - Monthly traffic projection & adaptive heartbeat backoff warnings (not a hard packet drop firewall)
-- **Crash-Safe Append-Only WAL & Transactional Columnar Zstd Archival**  
-  - Exclusive single-writer data-directory lock (`quota-node.lock`)
-  - CRC32-framed binary WAL (`QWL2`) with monotonic `event_ordinal`, `sync_data()` durability, rollback on partial write, and automatic corrupt-tail truncation on startup
-  - Lossless **Columnar v3 + Zstd Level 15** archive blocks (`.qblk.zst`) with strict decode validation and transactional WAL rewrite (zero duplicate counting across compaction/restart cycles)
-- **Origin-Keyed CRDT Curve Fitting & Zero-Maintenance Models**  
-  Per-origin sufficient statistics with a deterministic lexicographic merge and broadcasts after local calibration, damped Kaczmarz/RLS calibration with a Huber dirty-window gate, and rule-based short-name generation for unknown future models.
+- **Session probes and rolling usage**
+  - The probe registers filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only timestamped records at or after activation can change the live model, flight or usage. Windows uses volume and file indices from an open handle. Unix uses device and inode.
+  - Watch roots and mesh links are reconciled every two seconds. Active files get additional checks. The optional AGY usage probe targets 120 seconds idle and 25 seconds active, subject to the anchor lease. Mesh dispatch uses `tokio::sync::Notify`.
+  - Minute counters track calls and burn for 1, 6 and 24 hours. Boundary minutes use the stored decisecond timestamps. The display history retains the latest 6,000 arrivals separately.
+- **Local IPC**
+  - The daemon uses a Windows named pipe or a Unix domain socket (requested mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
+- **Binary mesh protocol (`qwire v2`)**
+  - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes.
+  - Each origin has a 128-sequence deduplication window for each of four recent incarnations. Flight snapshots and heartbeat liveness share a separate version check. Each upgraded sender persists its increasing boot number in `incarnation`. Upgrade senders together because older senders generated random boot numbers that cannot be ordered reliably across restarts.
+  - SSH stdio supports micro-batches. Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from the cluster PSK. Relays with the PSK can read and forward messages. Traffic projections guide heartbeat backoff.
+- **WAL and columnar archives**
+  - A daemon holds the exclusive `quota-node.lock` for its lifetime. The dirty WAL is flushed with `sync_data()` on a four-second timer. A crash can lose buffered observations. A failed flush or directory sync after WAL replacement stops ingestion and causes the daemon to exit.
+  - `QWL3` frames contain a little-endian 32-bit length, CRC32 of the length bytes, CRC32 of the body and the body (up to 4 MiB). Replay orders events by ordinal.
+  - Zstd level 15 blocks use Columnar v3 for unversioned data and v4 when remote debit versions are present.
+- **Per-origin fitting**
+  - A cumulative curve covers earlier debits from that origin through its envelope version. Later debits contribute separately. Calibration weight and value propagate on curve updates. Local calibration uses a damped projection and a dirty-window threshold.
 - **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
   Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
 
@@ -50,13 +50,16 @@ cargo build --release
 
 ### Upgrading storage to 0.6.1
 
-Use Rust 1.89 or later for the node. Stop the previous daemon and keep a copy of its data directory before upgrading. The new daemon holds an OS file lock for its lifetime. The lock file may remain after shutdown.
+Stop the old daemon and back up the entire data directory. The lock file may remain after shutdown.
 
-- A valid legacy `QWAL` is backed up as `wal.qlog.v1.bak` and atomically converted to `QWL2` in record order. The old format omitted the prefill share, so migration assigns 720 per mille. Invalid legacy records and conflicting backups stop startup.
-- Legacy Columnar v2 snapshots could overlap each other and the unpruned WAL. The daemon reports and renames each to `*.qblk.zst.v2.bak`. It does not import these snapshots. If only snapshots survive, retain them for separate recovery.
-- Empty WAL files are allowed. Short or unknown nonempty headers, failed tail repairs, and unreadable v3 archives stop startup. A partial final frame or bad final checksum is truncated and synced before appends resume.
-- Compaction writes at most 250,000 debits per v3 block, verifies each synced file against its input before publication, then replaces the WAL. Unix builds sync the containing directories. The WAL retains dictionaries, complete anchor history, accepted curve updates and newer debits. Replay deduplicates archive/WAL overlap by ordinal. The next compaction includes only debits absent from the archives.
-- New anchor and curve record types require 0.6.1. Restore the pre-upgrade copy if rolling back to an older binary.
+- The daemon validates `QWAL` and `QWL2` before replacing them with `QWL3`. Original bytes are retained in `wal.qlog.v1.bak` or `wal.qlog.v2.bak`. A conflicting backup blocks migration.
+- Older writers reserved model IDs 1–8 and local node ID 1. Keep the original node identity during migration. `QWAL` redefinitions apply in stream order, and missing prefill shares default to 720 per mille. Unresolved references and conflicting modern definitions stop startup. Old records lack sender versions, so historical curve overlap cannot be reconstructed exactly.
+- Empty WALs are allowed. Unknown or short file headers, invalid lengths, checksum mismatches in complete frames and failed repairs stop startup. Recovery checks incomplete tails for later valid frames. It truncates and syncs an incomplete `QWL3` tail or omits an incomplete `QWL2` tail during conversion. The older format has no length checksum.
+- Legacy Columnar v2 snapshots may overlap. The daemon quarantines them as `*.qblk.zst.v2.bak` and does not import them. Retain snapshot-only data for separate recovery. Unreadable v3 or v4 archives stop startup.
+- Compaction stages, syncs and reads back blocks of up to 250,000 debits outside the state write lock. Under the lock it publishes verified blocks and rewrites the WAL with dictionaries, anchors, accepted curves and remaining debits. Matching archive/WAL records replay once by ordinal. Unix builds sync containing directories. Windows builds sync file contents only.
+- Rolling back requires the pre-upgrade backup. Older binaries cannot read `QWL3` or Columnar v4.
+
+Round 3 verification ran on Windows with Rust 1.94.1. Unix-specific code paths, including directory synchronization and socket permissions, were not exercised on a Unix host. The post-rename failure test uses fault injection.
 
 ### SSH stdio bridge
 

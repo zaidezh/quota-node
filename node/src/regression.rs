@@ -55,6 +55,8 @@ async fn compact(state: NodeState) -> serde_json::Value {
     let ctx = ApiCtx {
         state: Arc::new(RwLock::new(state)),
         config_path: PathBuf::new(),
+        config_generation: tokio::sync::watch::channel(1).0,
+        probe_ready: tokio::sync::watch::channel(1).1,
         force_tx: mpsc::channel(1).0,
         relay_tx: broadcast::channel(1).0,
     };
@@ -243,5 +245,312 @@ async fn received_curve_survives_compaction_and_restart() {
     st.record_local_debit(1001.0, PoolCode::Codex, "remote-model", 1800, 10.9, 700);
     let fitter = st.fitter.clone();
     compact(st).await;
+    assert_eq!(dir.boot().fitter, fitter);
+}
+
+fn remote_debit(seq: u64) -> MeshEnvelope {
+    envelope(
+        seq,
+        WirePayload::DebitResidual {
+            pool: PoolCode::Codex,
+            model_id: 1,
+            model_name: "gpt-5".into(),
+            elapsed_ds: 100,
+            actual_ubp: 1000,
+            pred_ubp: 900,
+            prefill_share_permille: 700,
+            equiv_out_tokens: 500,
+        },
+    )
+}
+
+fn remote_curve(seq: u64, n: u64, kappa: i64, weight: u64) -> MeshEnvelope {
+    envelope(
+        seq,
+        WirePayload::CurveCrdt {
+            pool: PoolCode::Codex,
+            model_id: 1,
+            model_name: "gpt-5".into(),
+            step_count: n,
+            sum_prefill_ubp: n as i64 * 700,
+            sum_decode_ubp_per_s: n as i64 * 30,
+            sum_dt_ds: n * 100,
+            kappa_ubp_per_ktok: kappa,
+            kappa_weight: weight,
+        },
+    )
+}
+
+#[tokio::test]
+async fn cumulative_curves_and_reordered_debits_converge_across_restarts() {
+    let mut expected = None;
+    for order in [
+        vec![11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        vec![13, 1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12],
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for seq in order {
+            let e = if seq == 11 {
+                remote_curve(seq, 10, 140, 3)
+            } else {
+                remote_debit(seq)
+            };
+            assert!(st.ingest_remote_envelope(&e, 1000.0));
+            assert!(!st.ingest_remote_envelope(&e, 1000.0));
+        }
+        let prof = &st.fitter.profiles["gpt-5"];
+        assert_eq!(
+            (
+                prof.step_count,
+                prof.sum_prefill_ubp,
+                prof.sum_decode_ubp_per_s,
+                prof.sum_dt_ds
+            ),
+            (12, 8400, 360, 1200)
+        );
+        assert_eq!((prof.kappa_ubp_per_ktok, prof.kappa_weight), (140, 3));
+        assert_eq!(st.debits.len(), 12);
+        assert_eq!(
+            &st.fitter,
+            expected.get_or_insert_with(|| st.fitter.clone())
+        );
+        compact(st).await;
+        let mut st = dir.boot();
+        assert_eq!(&st.fitter, expected.as_ref().unwrap());
+        assert!(!st.ingest_remote_envelope(&remote_debit(13), 1000.0));
+        st.ingest_remote_envelope(&remote_curve(14, 12, 120, 4), 1000.0);
+        st.ingest_remote_envelope(&remote_curve(15, 12, 80, 4), 1000.0);
+        st.store.flush_wal().unwrap();
+        drop(st);
+        let st = dir.boot();
+        let p = &st.fitter.profiles["gpt-5"];
+        assert_eq!(
+            (p.step_count, p.kappa_ubp_per_ktok, p.kappa_weight),
+            (12, 80, 4)
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_flights_and_heartbeats_cannot_roll_back_link_state() {
+    let dir = TestDir::new();
+    let state = Arc::new(RwLock::new(dir.boot()));
+    let tx = broadcast::channel(16).0;
+    let hb = |active_flights| WirePayload::Heartbeat {
+        active_flights,
+        mode_code: 0,
+        echo_seq: 0,
+    };
+    let active = WirePayload::FlightDelta {
+        flights: vec![(PoolCode::Codex, 1, "gpt-5".into(), 9990, true)],
+    };
+    for (seq, payload) in [
+        (101, active.clone()),
+        (100, WirePayload::FlightDelta { flights: vec![] }),
+        (99, hb(0)),
+        (98, hb(5)),
+        (104, hb(0)),
+        (103, hb(1)),
+        (102, active),
+        (97, remote_debit(97).payload),
+    ] {
+        crate::mesh::handle_inbound_envelope(
+            &state,
+            &tx,
+            "in",
+            &envelope(seq, payload),
+            1,
+            1,
+            1,
+            true,
+            seq as f64,
+        )
+        .await;
+        let st = state.read().await;
+        let ls = &st.link_stats["in"];
+        if (98..=101).contains(&seq) {
+            assert_eq!((ls.active_flights, ls.models.as_str()), (1, "gpt-5"));
+            assert_eq!(st.remote_flights["remote"][0].last_seen, 101.0);
+        } else {
+            assert!(st.remote_flights.get("remote").is_none());
+            assert_eq!((ls.active_flights, ls.models.as_str()), (0, ""));
+        }
+    }
+    let st = state.read().await;
+    assert_eq!(st.debits.len(), 1);
+    assert_eq!(st.link_stats["in"].rx_packets, 8);
+}
+
+#[test]
+fn rolling_rates_are_exact_after_more_than_a_display_window_of_delayed_debits() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let now = 100_000.0;
+    for (age, n) in [
+        (3600.0, 6501),
+        (3600.1, 300),
+        (86400.0, 600),
+        (90001.0, 6600),
+    ] {
+        for _ in 0..n {
+            st.record_local_debit(now - age, PoolCode::Codex, "gpt-5", 1000, 10.0, 700);
+        }
+    }
+    st.store.flush_wal().unwrap();
+    let check = |st: &NodeState| {
+        let json = st.build_live_json(now);
+        let c = &json["codex"];
+        assert_eq!(c["calls_1h"], 6501);
+        assert_eq!(c["calls_6h"], 6801);
+        assert_eq!(c["calls_24h"], 7401);
+        assert_eq!(c["rate_1h"], 6501.0 * 95.0 / 100000.0);
+        assert_eq!(c["rate_24h"], 7401.0 * 95.0 / 2400000.0);
+    };
+    st.prune_rates(now);
+    check(&st);
+    drop(st);
+    check(&dir.boot());
+}
+
+#[tokio::test]
+async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
+    use crate::codec::{E2eeCipher, WireDeltaState};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let dir = TestDir::new();
+    let node = dir.boot();
+    let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+    let state = Arc::new(RwLock::new(node));
+    let ctx = ApiCtx {
+        state: state.clone(),
+        config_path: PathBuf::new(),
+        force_tx: mpsc::channel(1).0,
+        config_generation: tokio::sync::watch::channel(1).0,
+        probe_ready: tokio::sync::watch::channel(1).1,
+        relay_tx: broadcast::channel(16).0,
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("ws://{}/mesh/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::api::build_router(ctx))
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let ((mut a, _), (mut b, _)) =
+            tokio::try_join!(connect_async(url.as_str()), connect_async(url.as_str())).unwrap();
+        let mut rx_a = WireDeltaState::default();
+        let mut rx_b = WireDeltaState::default();
+        for (ws, rx) in [(&mut a, &mut rx_a), (&mut b, &mut rx_b)] {
+            let bytes = ws.next().await.unwrap().unwrap().into_data();
+            for frame in cipher.open_any(&bytes).unwrap() {
+                rx.decode_envelope(&frame).unwrap();
+            }
+        }
+        for forward in [true, false] {
+            let (src, dst, rx, name) = if forward {
+                (&mut a, &mut b, &mut rx_b, "a")
+            } else {
+                (&mut b, &mut a, &mut rx_a, "b")
+            };
+            let mut env = remote_debit(1);
+            env.origin_name = name.into();
+            let bytes = cipher.seal_batch(&WireDeltaState::default().encode_link(&[env]));
+            src.send(Message::Binary(bytes.into())).await.unwrap();
+            let bytes = dst.next().await.unwrap().unwrap().into_data();
+            let relayed = cipher
+                .open_any(&bytes)
+                .unwrap()
+                .iter()
+                .map(|f| rx.decode_envelope(f).unwrap())
+                .last()
+                .unwrap();
+            assert_eq!(relayed.origin_name, name);
+            assert!(matches!(relayed.payload, WirePayload::DebitResidual { .. }));
+        }
+        assert_eq!(
+            state
+                .read()
+                .await
+                .link_stats
+                .keys()
+                .filter(|k| k.starts_with("ws-in-"))
+                .count(),
+            2
+        );
+        a.close(None).await.unwrap();
+        b.close(None).await.unwrap();
+        while !state.read().await.link_stats.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn stronger_calibration_and_newer_snapshot_join_independently() {
+    let a = TestDir::new();
+    let b = TestDir::new();
+    let mut left = a.boot();
+    let mut right = b.boot();
+    let older = remote_curve(21, 15, 175, 9);
+    let newer = remote_curve(22, 16, 125, 4);
+    for e in [&older, &newer] {
+        left.ingest_remote_envelope(e, 1000.0);
+    }
+    for e in [&newer, &older] {
+        right.ingest_remote_envelope(e, 1000.0);
+    }
+    assert_eq!(left.fitter, right.fitter);
+    let p = &left.fitter.profiles["gpt-5"];
+    assert_eq!(
+        (p.step_count, p.kappa_ubp_per_ktok, p.kappa_weight),
+        (16, 175, 9)
+    );
+}
+
+#[test]
+fn delayed_curve_retains_only_later_debit_samples_after_window_rollover() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    for seq in (1..=600).filter(|&n| n != 500) {
+        assert!(st.ingest_remote_envelope(&remote_debit(seq), 1000.0));
+    }
+    assert!(st.ingest_remote_envelope(&remote_curve(500, 499, 125, 3), 1000.0));
+    assert_eq!(st.fitter.profiles["gpt-5"].step_count, 599);
+}
+
+#[test]
+fn extreme_debits_remain_replayable_and_do_not_overflow_fitting() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    for (seq, actual, pred) in [(1, i64::MAX, i64::MIN), (2, i64::MIN, i64::MAX)] {
+        let mut e = remote_debit(seq);
+        if let WirePayload::DebitResidual {
+            actual_ubp,
+            pred_ubp,
+            elapsed_ds,
+            equiv_out_tokens,
+            ..
+        } = &mut e.payload
+        {
+            *actual_ubp = actual;
+            *pred_ubp = pred;
+            *elapsed_ds = u32::MAX;
+            *equiv_out_tokens = u64::MAX;
+        }
+        assert!(st.ingest_remote_envelope(&e, 1000.0));
+    }
+    st.store.flush_wal().unwrap();
+    let fitter = st.fitter.clone();
+    assert_eq!(fitter.profiles["gpt-5"].abs_residual_sum_ubp, u64::MAX);
+    drop(st);
     assert_eq!(dir.boot().fitter, fitter);
 }
