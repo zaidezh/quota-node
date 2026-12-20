@@ -1,8 +1,8 @@
 # quota-node
 
-A lightweight, decentralized, zero-polling AI quota telemetry node (**100% Rust**) paired with a Windows 11 native taskbar monitor and 3-tab mesh dashboard (**Tauri v2 · Rust + React/TypeScript**).
+A lightweight, decentralized, event-driven AI quota telemetry node (**100% Rust**) paired with a Windows 11 native taskbar monitor and 3-tab mesh dashboard (**Tauri v2 · Rust + React/TypeScript**).
 
-> 去中心化、零轮询、零默认监听端口的跨平台 AI 配额遥测节点（**纯 Rust 引擎**）+ Windows 11 原生任务栏内联监控与三页控制台（**Tauri v2 · Rust + React/TS**）。
+> 去中心化、事件驱动、零默认监听端口的跨平台 AI 配额遥测节点（**纯 Rust 引擎**）+ Windows 11 原生任务栏内联监控与三页控制台（**Tauri v2 · Rust + React/TS**）。
 
 ---
 
@@ -16,23 +16,24 @@ quota-node/
 
 ### Core Capabilities / 核心特性
 
-- **Zero-Polling OS Kernel Watchers (`notify`)**  
-  Uses `ReadDirectoryChangesW` (Windows), `inotify` (Linux), and `FSEvents` (macOS). Zero CPU and zero disk I/O when idle; never blocks laptop sleep.
+- **OS Kernel FS Watcher + Adaptive Probes (`notify`)**  
+  Watches local AI session logs via `ReadDirectoryChangesW` (Windows), `inotify` (Linux), and `FSEvents` (macOS) with incomplete-line JSONL buffering and pre-boot history protection. Outbound mesh dispatch is `tokio::sync::Notify` event-driven; lightweight background timers handle WAL flush (4s when dirty), link reconciliation (2s), and periodic official usage refreshes (120s idle / 25s active, subject to Anchor Lease deduplication).
 - **Zero Open Local Ports by Default (OS-Native IPC)**  
-  `desktop` ↔ `node` communicates over Windows Named Pipes (`\\.\pipe\quota-node-v1`) or Unix Domain Sockets (`0600`). Local HTTP (`--http-bind`) and LAN UDP (`lan_udp`) are strictly opt-in / on-demand.
-- **Predictive Residual Wire Codec (`qwire`) + E2EE**  
-  - Dynamic `u16` string interning dictionary (0-byte model/node names in steady state)
-  - Delta timestamps + ZigZag LEB128 varints + deterministic fixed-point (`i64` micro-bp) predictive residual encoding coupled to the online Prefill+Decode curve fitter
-  - Micro-batch coalescing (`WIRE_MAGIC_BATCH`) to amortize transport/encryption headers over metered internet links
-  - Application-layer **ChaCha20-Poly1305** E2EE with **BLAKE3** KDF (auto-generated random 256-bit PSK on first boot)
-- **Decentralized Unified Peer Mesh**  
-  Every machine runs the same binary with composable roles (`probe`, `ui`, `backup`, `relay`) across arbitrary topologies (star, P2P, multi-hop cascade) with loop-free `(origin, seq, ttl)` + Version Vector deduplication, Anchor Lease deduplication, `LinkDigest` inter-node transfer gossip (`Node A ⇄ Node B`), and per-link transports (`ssh_stdio`, `lan_udp`, `wss`, `tcp_e2ee`) with `system` / `direct` / manual `socks5://` & `http://` proxy support.
-- **Zero Write-Amplification Storage**  
-  Hot state stays 100% in RAM (~4–9 MB RSS). Irreversible events append sequentially to a binary WAL (`wal.qlog`) and rotate into **Columnar v2 + Zstd Level 15** archive blocks (`.qblk.zst`, ~20× lossless compression vs JSON).
-- **Online CRDT Consensus Fitting & Zero-Maintenance Models**  
-  Commutative/associative additive sufficient statistics merge cleanly across offline partitions; damped Kaczmarz/RLS calibration with a Huber dirty-window gate isolates unlinked cloud usage and auto-discovers unknown future models with zero manual configuration.
-- **Calm Architectural Micro-Depth UI (`zh` / `en` I18N)**  
-  Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`) designed around Dark Cockpit human factors, OKLCH luminance elevation, and high Data-Ink density.
+  `desktop` ↔ `node` communicates over Windows Named Pipes (`\\.\pipe\quota-node-v1`) or Unix Domain Sockets (`0600`). Optional local HTTP (`--http-bind`) and LAN UDP (`lan_udp`) are disabled by default and only enabled when explicitly configured.
+- **Compact Binary Wire Codec (`qwire v2`) + E2EE**  
+  - Isolated per-link dictionary namespaces (`WireDeltaState`) for node & model IDs — prevents cross-machine ID collisions
+  - Authoritative absolute anchor & debit values on wire (fresh or divergent peers always decode exact balances)
+  - Restart-safe `(origin, incarnation, seq)` + 128-packet sliding-window deduplication; self-contained UDP datagrams with `echo_seq`-correlated RTT
+  - Micro-batch coalescing (`WIRE_MAGIC_BATCH`) over SSH stdio links + **ChaCha20-Poly1305** E2EE with **BLAKE3** KDF (random 256-bit hex PSK generated on first boot)
+  - Monthly traffic projection & adaptive heartbeat backoff warnings (not a hard packet drop firewall)
+- **Crash-Safe Append-Only WAL & Transactional Columnar Zstd Archival**  
+  - Exclusive single-writer data-directory lock (`quota-node.lock`)
+  - CRC32-framed binary WAL (`QWL2`) with monotonic `event_ordinal`, `sync_data()` durability, rollback on partial write, and automatic corrupt-tail truncation on startup
+  - Lossless **Columnar v3 + Zstd Level 15** archive blocks (`.qblk.zst`) with strict decode validation and transactional WAL rewrite (zero duplicate counting across compaction/restart cycles)
+- **Origin-Keyed CRDT Curve Fitting & Zero-Maintenance Models**  
+  Per-origin grow-only sufficient statistics (commutative, associative, and idempotent merge), damped Kaczmarz/RLS calibration with a Huber dirty-window gate, and rule-based short-name generation for unknown future models.
+- **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
+  Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
 
 ---
 
@@ -53,10 +54,43 @@ Headless SSH peer / backup relay mode (zero open ports on remote server):
 ./quota-node --stdio-peer
 ```
 
-Optional local HTTP debug server (disabled by default):
+Optional flags:
 
 ```bash
-./quota-node --http-bind 127.0.0.1:3174
+./quota-node --config /path/to/node.toml --data-dir /path/to/data --http-bind 127.0.0.1:3174
+```
+
+### Example `node.toml`
+
+On first start (only when `node.toml` does not exist), `quota-node` generates a default config with a random 256-bit `cluster_psk`. Malformed existing configs are **never** overwritten.
+
+```toml
+node_id = "workstation-01"
+display_name = "workstation-01"
+roles = ["probe", "ui", "backup", "relay"]
+ipc_endpoint = "\\\\.\\pipe\\quota-node-v1"
+api_bind = ""
+udp_bind = ""
+legacy_udp_bind = ""
+cluster_psk = "<64-hex-char-random-key>"
+anchor_lease_sec = 120.0
+default_proxy = "system"
+peer_sync_mode = "low_bw"
+
+[[links]]
+id = "link-relay-01"
+peer_name = "relay-vps-01"
+transport = "ssh_stdio"
+endpoint = "relay-vps"
+remote_cmd = "/usr/local/bin/quota-node --stdio-peer"
+proxy = "default"
+profile = "low_bw"
+enabled = true
+send_topics = ["flights", "debits", "anchors", "curves"]
+recv_topics = ["flights", "debits", "anchors", "curves"]
+relay_forward = true
+monthly_cap_mb = 50.0
+coalesce_ms = 300
 ```
 
 ### 2. Build the Desktop Taskbar App (`desktop/`, Windows 11)
@@ -74,16 +108,17 @@ npx tauri build --no-bundle
 
 ## Security Notes / 安全说明
 
-- Credential files (`auth.json`, `.credentials.json`, cookies) are explicitly skipped and never read by the probe watcher.
-- On first startup, `quota-node` generates a random 256-bit hex `cluster_psk` in `node.toml`. Copy the same `cluster_psk` to peer nodes joining your private mesh.
-- Local IPC uses OS user-level isolation (Named Pipe / `0600` Unix socket) with no TCP listener and no wildcard CORS surface.
+- Credential files (`auth.json`, `.credentials.json`, cookies) are explicitly skipped by the file watcher.
+- On first boot, `quota-node` generates a random 256-bit hex `cluster_psk` in `node.toml`. Copy the same `cluster_psk` to peer nodes joining your private mesh.
+- Local IPC uses OS user-level isolation (Windows Named Pipe / Unix `0600` socket) with no default TCP listener and no wildcard CORS headers.
 
 ---
 
 ## Roadmap
 
+- Durable offline history catch-up sync (`HistoryBatchZstd` checkpoints)
 - Native P2P QUIC hole-punching transport (`iroh`)
-- macOS Menu Bar & Linux System Tray frontends
+- Multi-account profile isolation & macOS/Linux tray frontends
 
 ---
 

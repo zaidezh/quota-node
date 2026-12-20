@@ -343,7 +343,6 @@ const ZH: I18nDict = {
     debits: "扣减",
     anchors: "锚点",
     curves: "曲线",
-    history: "历史",
   },
   transportName: {
     lan_udp: "局域网 UDP",
@@ -524,7 +523,6 @@ const EN: I18nDict = {
     debits: "DEBITS",
     anchors: "ANCHORS",
     curves: "CURVES",
-    history: "HISTORY",
   },
   transportName: {
     lan_udp: "LAN UDP",

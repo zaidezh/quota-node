@@ -297,13 +297,15 @@ fn extract_sparkline(series: &[Value], extractor: impl Fn(&Value) -> Option<f64>
 fn parse_flights(arr: Option<&Vec<Value>>) -> Vec<ActiveFlightBrief> {
     let mut out = Vec::new();
     if let Some(list) = arr {
-        for fl in list.iter().take(16) {
+        for fl in list.iter().take(64) {
             out.push(ActiveFlightBrief {
                 flight_id: as_str(fl.get("flight_id")).unwrap_or_default(),
                 project_name: as_str(fl.get("project_name")).unwrap_or_else(|| "host".to_string()),
                 model: as_str(fl.get("model")).unwrap_or_else(|| "unknown".to_string()),
                 role: as_str(fl.get("role")).unwrap_or_else(|| "worker".to_string()),
-                elapsed_sec: as_f64(fl.get("elapsed_sec")).unwrap_or(0.0),
+                elapsed_sec: as_f64(fl.get("elapsed_sec"))
+                    .or_else(|| as_f64(fl.get("age_sec")))
+                    .unwrap_or(0.0),
                 channel: as_str(fl.get("channel")).unwrap_or_default(),
                 peer_id: as_str(fl.get("peer_id")).unwrap_or_default(),
             });
@@ -315,14 +317,23 @@ fn parse_flights(arr: Option<&Vec<Value>>) -> Vec<ActiveFlightBrief> {
 fn parse_peers(arr: Option<&Vec<Value>>) -> Vec<PeerNodeSummary> {
     let mut out = Vec::new();
     if let Some(list) = arr {
-        for p in list.iter().take(16) {
+        for p in list.iter().take(32) {
             let models = p
                 .get("models")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(|s| compact_model_name(s)))
-                        .collect()
+                .map(|v| {
+                    if let Some(a) = v.as_array() {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| compact_model_name(s)))
+                            .collect()
+                    } else if let Some(s) = v.as_str() {
+                        s.split(',')
+                            .map(|x| x.trim())
+                            .filter(|x| !x.is_empty())
+                            .map(compact_model_name)
+                            .collect()
+                    } else {
+                        vec![]
+                    }
                 })
                 .unwrap_or_default();
             out.push(PeerNodeSummary {
@@ -479,6 +490,8 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     let codex_calls_1h = as_u64(c.and_then(|x| x.get("calls_1h")));
     let codex_credits = as_f64(c.and_then(|x| x.get("credits")));
     let gem_calls_1h = as_u64(g.and_then(|x| x.get("calls_1h")));
+    let cl_calls_1h = as_u64(cl.and_then(|x| x.get("calls_1h")));
+    let cl_calls_6h = as_u64(cl.and_then(|x| x.get("calls_6h")));
 
     let openai_card = AccountCardData {
         id: "openai".to_string(),
@@ -532,8 +545,8 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
         active_count: google_act,
         active_model: google_mod,
         active_models: google_mods,
-        calls_1h: gem_calls_1h,
-        calls_6h: as_u64(g.and_then(|x| x.get("calls_6h"))),
+        calls_1h: gem_calls_1h + cl_calls_1h,
+        calls_6h: as_u64(g.and_then(|x| x.get("calls_6h"))) + cl_calls_6h,
         credits: None,
         alert_tag: google_alert.clone(),
         pools: vec![
@@ -592,7 +605,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 peer_active_count: cl_peer,
                 active_model: cl_mod,
                 active_models: cl_mods,
-                calls_1h: 0,
+                calls_1h: cl_calls_1h,
                 credits: None,
                 alert_tag: None,
                 rate_live: as_f64(cl.and_then(|x| x.get("rate_live"))),
@@ -601,9 +614,9 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 rate_cloud: as_f64(cl.and_then(|x| x.get("rate_cloud"))),
                 rate_1h: as_f64(cl.and_then(|x| x.get("rate_1h"))),
                 rate_6h: as_f64(cl.and_then(|x| x.get("rate_6h"))),
-                rate_24h: None,
-                pace_ratio: None,
-                eta_exhaust_hours: None,
+                rate_24h: as_f64(cl.and_then(|x| x.get("rate_24h"))),
+                pace_ratio: as_f64(cl.and_then(|x| x.get("pace_ratio"))),
+                eta_exhaust_hours: as_f64(cl.and_then(|x| x.get("eta_exhaust_hours"))),
                 hours_until_reset: as_f64(cl.and_then(|x| x.get("hours_until_reset"))),
                 reset_time: as_str(cl.and_then(|x| x.get("reset_time"))),
                 bp_to_next_step: None,

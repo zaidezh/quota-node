@@ -4,11 +4,13 @@
 
 use crate::codec::{ColumnarDebitRecord, MeshEnvelope, PoolCode, StringInterner, WirePayload};
 use crate::config::NodeConfig;
-use crate::fitting::{ConsensusFitter, UBP_PER_BP, UBP_PER_PCT};
+use crate::fitting::{ConsensusFitter, OriginFitStats, UBP_PER_BP, UBP_PER_PCT};
 use crate::storage::{AnchorRecord, AppendOnlyStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveFlight {
@@ -145,20 +147,67 @@ pub struct ProbeMetrics {
     pub official_probes_skipped_by_lease: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct OriginDedupState {
+    pub incarnation: u32,
+    pub max_seq: u64,
+    pub seen_mask: u128, // bit 0 = max_seq, bit k = max_seq - k
+}
+
+impl OriginDedupState {
+    /// Returns true if `(incarnation, seq)` is fresh (restart-safe + tolerant to 128-packet reordering!)
+    pub fn check_and_mark(&mut self, incarnation: u32, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if incarnation != self.incarnation {
+            self.incarnation = incarnation;
+            self.max_seq = seq;
+            self.seen_mask = 1u128;
+            return true;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            self.seen_mask = if shift >= 128 {
+                1u128
+            } else {
+                (self.seen_mask << shift) | 1u128
+            };
+            self.max_seq = seq;
+            return true;
+        }
+        let delta = self.max_seq - seq;
+        if delta >= 128 {
+            return false;
+        }
+        let bit = 1u128 << delta;
+        if (self.seen_mask & bit) != 0 {
+            return false;
+        }
+        self.seen_mask |= bit;
+        true
+    }
+}
+
 pub struct NodeState {
     pub config: NodeConfig,
     pub interner: StringInterner,
     pub fitter: ConsensusFitter,
     pub store: AppendOnlyStore,
+    pub incarnation: u32,
     pub seq_counter: u64,
-    /// Loop-free dedup & causal watermark table: `origin_node -> highest_seq`
-    pub version_vector: HashMap<String, u64>,
-    /// Last event timestamp seen per peer node (for causal-complete window calibration)
+    /// Restart-safe & reorder-tolerant dedup table: `origin_node -> OriginDedupState`
+    pub dedup_table: HashMap<String, OriginDedupState>,
+    /// Last event timestamp seen per peer node
     pub node_watermarks: HashMap<String, f64>,
     pub pools: [PoolGauge; 3],
     pub local_flights: Vec<ActiveFlight>,
     pub remote_flights: HashMap<String, Vec<ActiveFlight>>,
     pub debits: VecDeque<DebitRow>,
+    /// Full uncompacted debit records for transactional compaction
+    pub uncompacted_debits: Vec<ColumnarDebitRecord>,
+    /// Persisted anchors retained for atomic WAL rewrite during compaction
+    pub persisted_anchors: Vec<AnchorRecord>,
     pub series: VecDeque<Value>,
     pub cloud_bursts: VecDeque<CloudBurst>,
     pub codec_stats: CodecTelemetry,
@@ -166,8 +215,9 @@ pub struct NodeState {
     pub remote_edges: HashMap<(String, String), RemoteEdgeReport>,
     pub probe_metrics: ProbeMetrics,
     pub boot_unix: f64,
-    /// Outbound broadcast channel triggers (envelopes to fan-out over mesh)
+    /// Outbound broadcast channel triggers + event-driven Notify (zero 20ms idle polling!)
     pub outbound_queue: VecDeque<MeshEnvelope>,
+    pub outbound_notify: Arc<Notify>,
 }
 
 impl NodeState {
@@ -175,6 +225,9 @@ impl NodeState {
         let mut interner = StringInterner::new();
         let (self_oid, _) = interner.intern_node(&config.node_id);
         let _ = self_oid;
+        let mut inc_bytes = [0u8; 4];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut inc_bytes);
+        let incarnation = u32::from_le_bytes(inc_bytes).max(1);
         let mut link_stats = HashMap::new();
         for lk in &config.links {
             link_stats.insert(
@@ -197,25 +250,34 @@ impl NodeState {
             interner,
             fitter: ConsensusFitter::default(),
             store,
+            incarnation,
             seq_counter: 0,
-            version_vector: HashMap::new(),
+            dedup_table: HashMap::new(),
             node_watermarks: HashMap::new(),
             pools: [PoolGauge::default(), PoolGauge::default(), PoolGauge::default()],
             local_flights: Vec::new(),
             remote_flights: HashMap::new(),
             debits: VecDeque::with_capacity(8192),
+            uncompacted_debits: Vec::with_capacity(1024),
+            persisted_anchors: Vec::with_capacity(256),
             series: VecDeque::with_capacity(8192),
             cloud_bursts: VecDeque::with_capacity(128),
             codec_stats: CodecTelemetry::default(),
             link_stats,
             remote_edges: HashMap::new(),
             probe_metrics: ProbeMetrics {
-                mode: "OS Kernel Event Watcher (Zero-Poll)".to_string(),
+                mode: "OS Kernel FS Watcher".to_string(),
                 ..Default::default()
             },
             boot_unix: now_unix,
             outbound_queue: VecDeque::with_capacity(256),
+            outbound_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn push_outbound(&mut self, env: MeshEnvelope) {
+        self.outbound_queue.push_back(env);
+        self.outbound_notify.notify_one();
     }
 
     pub fn next_seq(&mut self) -> u64 {
@@ -249,9 +311,12 @@ impl NodeState {
         if is_new_model {
             self.store.stage_dict_define(false, mid, model);
             let seq = self.next_seq();
-            self.outbound_queue.push_back(MeshEnvelope {
+            let inc = self.incarnation;
+            let self_name = self.config.node_id.clone();
+            self.push_outbound(MeshEnvelope {
                 origin_id: oid,
-                origin_name: self.config.node_id.clone(),
+                origin_name: self_name,
+                incarnation: inc,
                 seq,
                 ttl: 4,
                 ts_ds: (now_u * 10.0).round() as i64,
@@ -268,7 +333,9 @@ impl NodeState {
             prof.estimate_ubp_from_tokens(equiv_out_tokens).max(1)
         };
         let pred_ubp = self.fitter.predict_step_ubp(model, pool, elapsed_ds);
+        let self_node = self.config.node_id.clone();
         let residual_ubp = self.fitter.observe_step_and_record_residual(
+            &self_node,
             model,
             pool,
             actual_ubp,
@@ -276,7 +343,10 @@ impl NodeState {
             prefill_share_permille,
         );
 
+        let ord = self.store.alloc_ordinal();
+        let pf_u16 = prefill_share_permille.clamp(150, 920) as u16;
         let rec = ColumnarDebitRecord {
+            event_ordinal: ord,
             ts_ds: (now_u * 10.0).round() as i64,
             origin_id: oid,
             pool,
@@ -284,12 +354,14 @@ impl NodeState {
             elapsed_ds,
             actual_ubp,
             pred_ubp,
+            prefill_share_permille: pf_u16,
             equiv_out_tokens,
         };
         self.store.stage_debit(&rec);
+        self.uncompacted_debits.push(rec.clone());
         self.apply_debit_to_ram(
             now_u,
-            &self.config.node_id.clone(),
+            &self_node,
             true,
             pool,
             model,
@@ -301,18 +373,22 @@ impl NodeState {
         );
 
         let seq = self.next_seq();
-        self.outbound_queue.push_back(MeshEnvelope {
+        let inc = self.incarnation;
+        self.push_outbound(MeshEnvelope {
             origin_id: oid,
-            origin_name: self.config.node_id.clone(),
+            origin_name: self_node,
+            incarnation: inc,
             seq,
             ttl: 4,
             ts_ds: rec.ts_ds,
             payload: WirePayload::DebitResidual {
                 pool,
                 model_id: mid,
+                model_name: model.to_string(),
                 elapsed_ds,
                 actual_ubp,
                 pred_ubp,
+                prefill_share_permille: pf_u16,
                 equiv_out_tokens,
             },
         });
@@ -365,26 +441,37 @@ impl NodeState {
         self.store.metrics.total_debits_in_ram = self.debits.len();
     }
 
-    /// Record an official server quota anchor, run causal-complete multi-machine consensus calibration & broadcast!
-    pub fn record_anchor(&mut self, anchor: AnchorRecord, broadcast: bool) {
+    /// Record an official server quota anchor (rejects stale anchors from rolling back current gauge & suppresses redundant idle WAL writes!)
+    pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) {
         let idx = anchor.pool as usize;
         let prev_t = self.pools[idx].last_anchor_ts;
         let prev_rem = self.pools[idx].last_anchor_rem_pct;
-        let pred_rem_pct = self.pools[idx].rem_pct.unwrap_or(anchor.rem_pct);
 
-        // Causal-complete multi-machine reconciliation across [prev_t, anchor.ts_sec]
-        // Guard against legacy boot imports & coarse short-interval server batching (<45s) causing bogus 50%/h cloud spikes!
-        let prev_is_legacy = self.pools[idx].last_anchor_origin == "__legacy_import__";
+        // P1-13: Reject stale anchors older than the latest accepted anchor so late network frames never roll back state!
+        if prev_t > 0.0 && anchor.ts_sec + 0.5 < prev_t {
+            return;
+        }
+
+        // P1-20: Suppress redundant WAL staging when live poll returns an identical unchanged reading within 15m
+        let unchanged = prev_rem
+            .map(|pr| (pr - anchor.rem_pct).abs() < 1e-4)
+            .unwrap_or(false)
+            && self.pools[idx].window_5h_pct == anchor.window_5h_pct
+            && self.pools[idx].reset_ts_sec == anchor.reset_ts_sec
+            && prev_t > 0.0
+            && (anchor.ts_sec - prev_t) < 900.0;
+
+        // Non-overlapping causal reconciliation across (prev_t, anchor.ts_sec] (P1-13)
         if let Some(pr) = prev_rem {
             let dt = anchor.ts_sec - prev_t;
             let drop_pct = pr - anchor.rem_pct;
-            if !prev_is_legacy && dt >= 45.0 && dt < 7200.0 && drop_pct > 0.08 {
+            if dt >= 45.0 && dt < 7200.0 && drop_pct > 0.08 {
                 let mut model_ktok: HashMap<String, f64> = HashMap::new();
                 for d in self.debits.iter().rev() {
-                    if d.t < prev_t - 45.0 {
-                        break;
+                    if d.t <= prev_t {
+                        continue;
                     }
-                    if d.pool == anchor.pool && d.t <= anchor.ts_sec + 2.0 {
+                    if d.pool == anchor.pool && d.t <= anchor.ts_sec {
                         *model_ktok.entry(d.model.clone()).or_insert(0.0) +=
                             d.equiv_out_tokens as f64 / 1000.0;
                     }
@@ -393,7 +480,6 @@ impl NodeState {
                 let (cloud_ubp, _clean) =
                     self.fitter
                         .reconcile_causal_window(anchor.pool, &model_ktok, delta_server_ubp);
-                // Only flag genuine unlinked cloud burn (>0.25% unexplained drop over >=45s) with realistic >=120s spread
                 if cloud_ubp > 25_000 {
                     self.cloud_bursts.push_back(CloudBurst {
                         t: anchor.ts_sec,
@@ -429,8 +515,20 @@ impl NodeState {
         g.last_anchor_origin = anchor.origin_node.clone();
         g.last_anchor_rem_pct = Some(anchor.rem_pct);
 
-        self.store.stage_anchor(&anchor);
-        self.store.metrics.total_anchors_in_ram += 1;
+        if persist && !unchanged {
+            if anchor.event_ordinal == 0 {
+                anchor.event_ordinal = self.store.alloc_ordinal();
+            }
+            self.store.stage_anchor(&anchor);
+            self.persisted_anchors.push(anchor.clone());
+            if self.persisted_anchors.len() > 512 {
+                let drain_n = self.persisted_anchors.len() - 512;
+                self.persisted_anchors.drain(0..drain_n);
+            }
+        } else if !persist {
+            self.persisted_anchors.push(anchor.clone());
+        }
+        self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
         self.push_series_point(
             anchor.ts_sec,
             if anchor.pool == PoolCode::Codex {
@@ -440,19 +538,21 @@ impl NodeState {
             },
         );
 
-        if broadcast {
+        if broadcast && !unchanged {
             let (oid, _) = self.interner.intern_node(&self.config.node_id);
             let seq = self.next_seq();
-            self.outbound_queue.push_back(MeshEnvelope {
+            let inc = self.incarnation;
+            let self_name = self.config.node_id.clone();
+            self.push_outbound(MeshEnvelope {
                 origin_id: oid,
-                origin_name: self.config.node_id.clone(),
+                origin_name: self_name,
+                incarnation: inc,
                 seq,
                 ttl: 4,
                 ts_ds: (anchor.ts_sec * 10.0).round() as i64,
                 payload: WirePayload::AnchorResidual {
                     pool: anchor.pool,
                     server_rem_ubp: (anchor.rem_pct * UBP_PER_PCT as f64).round() as i64,
-                    pred_rem_ubp: (pred_rem_pct * UBP_PER_PCT as f64).round() as i64,
                     window_5h_ubp: anchor
                         .window_5h_pct
                         .map(|v| (v * UBP_PER_PCT as f64).round() as i64)
@@ -473,12 +573,18 @@ impl NodeState {
                 .local_flights
                 .iter()
                 .zip(flights.iter())
-                .any(|(a, b)| a.pool != b.pool || a.model != b.model || a.inferring != b.inferring);
+                .any(|(a, b)| {
+                    a.flight_id != b.flight_id
+                        || a.pool != b.pool
+                        || a.model != b.model
+                        || a.inferring != b.inferring
+                });
         self.local_flights = flights;
 
         if changed {
             let self_id = self.config.node_id.clone();
             let (oid, _) = self.interner.intern_node(&self_id);
+            let inc = self.incarnation;
             let flights_snap = self.local_flights.clone();
             let mut packed = Vec::with_capacity(flights_snap.len());
             for f in &flights_snap {
@@ -486,9 +592,10 @@ impl NodeState {
                 if is_new {
                     self.store.stage_dict_define(false, mid, &f.model);
                     let dseq = self.next_seq();
-                    self.outbound_queue.push_back(MeshEnvelope {
+                    self.push_outbound(MeshEnvelope {
                         origin_id: oid,
                         origin_name: self_id.clone(),
+                        incarnation: inc,
                         seq: dseq,
                         ttl: 4,
                         ts_ds: (now_u * 10.0).round() as i64,
@@ -499,12 +606,19 @@ impl NodeState {
                         },
                     });
                 }
-                packed.push((f.pool, mid, (f.started_at * 10.0).round() as i64, f.inferring));
+                packed.push((
+                    f.pool,
+                    mid,
+                    f.model.clone(),
+                    (f.started_at * 10.0).round() as i64,
+                    f.inferring,
+                ));
             }
             let seq = self.next_seq();
-            self.outbound_queue.push_back(MeshEnvelope {
+            self.push_outbound(MeshEnvelope {
                 origin_id: oid,
                 origin_name: self_id,
+                incarnation: inc,
                 seq,
                 ttl: 4,
                 ts_ds: (now_u * 10.0).round() as i64,
@@ -513,37 +627,43 @@ impl NodeState {
         }
     }
 
-    /// Ingest an incoming mesh envelope (loop-free via version vector + TTL).
-    /// Returns `true` if envelope was fresh (and eligible for relay forwarding if `ttl > 1`).
+    /// Ingest an incoming mesh envelope (loop-free, restart-safe via incarnation+128-seq sliding window,
+    /// using per-peer resolved origin_name & model_name so fresh nodes NEVER collide on id=1 or dynamic model IDs!).
     pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
-        if env.origin_name == self.config.node_id {
+        if env.origin_name == self.config.node_id || env.origin_name.starts_with("unknown-peer-node-") {
             self.codec_stats.dedup_dropped += 1;
             return false;
         }
-        let prev = self
-            .version_vector
-            .get(&env.origin_name)
-            .copied()
-            .unwrap_or(0);
-        if env.seq > 0 && env.seq <= prev {
+        let fresh = self
+            .dedup_table
+            .entry(env.origin_name.clone())
+            .or_default()
+            .check_and_mark(env.incarnation, env.seq);
+        if !fresh {
             self.codec_stats.dedup_dropped += 1;
             return false;
-        }
-        if env.seq > 0 {
-            self.version_vector.insert(env.origin_name.clone(), env.seq);
         }
         self.node_watermarks
             .insert(env.origin_name.clone(), env.ts_ds as f64 / 10.0);
 
         match &env.payload {
-            WirePayload::DictDefine { is_node, id, name } => {
-                self.interner.register_remote(*is_node, *id, name.clone());
-                self.store.stage_dict_define(*is_node, *id, name);
+            WirePayload::DictDefine { is_node, name, .. } => {
+                // Re-intern into OUR OWN canonical local IDs (never overwrite our ID table with peer's local ID!)
+                if *is_node {
+                    let (lid, is_new) = self.interner.intern_node(name);
+                    if is_new {
+                        self.store.stage_dict_define(true, lid, name);
+                    }
+                } else {
+                    let (lid, is_new) = self.interner.intern_model(name);
+                    if is_new {
+                        self.store.stage_dict_define(false, lid, name);
+                    }
+                }
             }
             WirePayload::FlightDelta { flights } => {
                 let mut list = Vec::with_capacity(flights.len());
-                for (i, (pool, mid, start_ds, inf)) in flights.iter().enumerate() {
-                    let model = self.interner.model_name(*mid);
+                for (i, (pool, _mid, model_name, start_ds, inf)) in flights.iter().enumerate() {
                     list.push(ActiveFlight {
                         flight_id: format!("peer:{}:{}:{}", env.origin_name, pool.as_str(), i),
                         origin_node: env.origin_name.clone(),
@@ -554,7 +674,7 @@ impl NodeState {
                         } else {
                             "agy".to_string()
                         },
-                        model,
+                        model: model_name.clone(),
                         started_at: *start_ds as f64 / 10.0,
                         last_seen: now_u,
                         inferring: *inf,
@@ -564,39 +684,52 @@ impl NodeState {
             }
             WirePayload::DebitResidual {
                 pool,
-                model_id,
+                model_name,
                 elapsed_ds,
                 actual_ubp,
                 pred_ubp,
+                prefill_share_permille,
                 equiv_out_tokens,
+                ..
             } => {
-                let model = self.interner.model_name(*model_id);
-                let (oid, _) = self.interner.intern_node(&env.origin_name);
+                let (oid, is_new_o) = self.interner.intern_node(&env.origin_name);
+                if is_new_o {
+                    self.store.stage_dict_define(true, oid, &env.origin_name);
+                }
+                let (mid, is_new_m) = self.interner.intern_model(model_name);
+                if is_new_m {
+                    self.store.stage_dict_define(false, mid, model_name);
+                }
                 let residual_ubp = actual_ubp - pred_ubp;
+                let ord = self.store.alloc_ordinal();
                 let rec = ColumnarDebitRecord {
+                    event_ordinal: ord,
                     ts_ds: env.ts_ds,
                     origin_id: oid,
                     pool: *pool,
-                    model_id: *model_id,
+                    model_id: mid,
                     elapsed_ds: *elapsed_ds,
                     actual_ubp: *actual_ubp,
                     pred_ubp: *pred_ubp,
+                    prefill_share_permille: *prefill_share_permille,
                     equiv_out_tokens: *equiv_out_tokens,
                 };
                 self.store.stage_debit(&rec);
+                self.uncompacted_debits.push(rec);
                 self.fitter.observe_step_and_record_residual(
-                    &model,
+                    &env.origin_name,
+                    model_name,
                     *pool,
                     *actual_ubp,
                     *elapsed_ds,
-                    720,
+                    *prefill_share_permille as i64,
                 );
                 self.apply_debit_to_ram(
                     env.ts_ds as f64 / 10.0,
                     &env.origin_name,
                     false,
                     *pool,
-                    &model,
+                    model_name,
                     *actual_ubp,
                     *pred_ubp,
                     residual_ubp,
@@ -610,7 +743,6 @@ impl NodeState {
                 window_5h_ubp,
                 reset_ts_sec,
                 credits_x100,
-                ..
             } => {
                 let reset_time = if *reset_ts_sec > 0 {
                     chrono::DateTime::from_timestamp(*reset_ts_sec, 0).map(|d| d.to_rfc3339())
@@ -619,6 +751,7 @@ impl NodeState {
                 };
                 self.record_anchor(
                     AnchorRecord {
+                        event_ordinal: 0,
                         ts_sec: env.ts_ds as f64 / 10.0,
                         pool: *pool,
                         rem_pct: *server_rem_ubp as f64 / UBP_PER_PCT as f64,
@@ -638,27 +771,27 @@ impl NodeState {
                         origin_node: env.origin_name.clone(),
                     },
                     false,
+                    true,
                 );
             }
             WirePayload::CurveCrdt {
-                model_id,
+                model_name,
                 pool,
                 step_count,
                 sum_prefill_ubp,
                 sum_decode_ubp_per_s,
                 sum_dt_ds,
-                kappa_ubp_per_ktok,
-                kappa_weight,
+                ..
             } => {
-                let model = self.interner.model_name(*model_id);
-                let prof = self.fitter.get_or_create(&model, *pool);
-                prof.merge_crdt(
-                    *step_count,
-                    *sum_prefill_ubp,
-                    *sum_decode_ubp_per_s,
-                    *sum_dt_ds,
-                    *kappa_ubp_per_ktok,
-                    *kappa_weight,
+                let prof = self.fitter.get_or_create(model_name, *pool);
+                prof.merge_origin_crdt(
+                    &env.origin_name,
+                    OriginFitStats {
+                        step_count: *step_count,
+                        sum_prefill_ubp: *sum_prefill_ubp,
+                        sum_decode_ubp_per_s: *sum_decode_ubp_per_s,
+                        sum_dt_ds: *sum_dt_ds,
+                    },
                 );
             }
             WirePayload::LinkDigest { edges } => {
@@ -694,7 +827,7 @@ impl NodeState {
                     );
                 }
             }
-            WirePayload::Heartbeat { .. } | WirePayload::HistoryBatchZstd { .. } => {}
+            WirePayload::Heartbeat { .. } => {}
         }
         true
     }
@@ -836,22 +969,26 @@ impl NodeState {
     pub fn build_live_json(&self, now_u: f64) -> Value {
         let mut all_flights = Vec::new();
         for f in &self.local_flights {
+            let age = (now_u - f.started_at).max(0.0);
             all_flights.push(json!({
                 "flight_id": f.flight_id,
                 "channel": f.channel,
                 "model": f.model,
-                "age_sec": (now_u - f.started_at).max(0.0),
+                "age_sec": age,
+                "elapsed_sec": age,
                 "peer_id": "",
             }));
         }
         for flist in self.remote_flights.values() {
             for f in flist {
-                if (now_u - f.last_seen) <= 45.0 {
+                if (now_u - f.last_seen) <= 90.0 {
+                    let age = (now_u - f.started_at).max(0.0);
                     all_flights.push(json!({
                         "flight_id": f.flight_id,
                         "channel": f.channel,
                         "model": f.model,
-                        "age_sec": (now_u - f.started_at).max(0.0),
+                        "age_sec": age,
+                        "elapsed_sec": age,
                         "peer_id": f.origin_node,
                     }));
                 }
@@ -921,7 +1058,7 @@ impl NodeState {
                     "rx_packets": ls.rx_packets,
                     "rx_bytes": ls.rx_wire_bytes,
                     "active_flights": ls.active_flights,
-                    "models": ls.models,
+                    "models": ls.models.split(',').filter(|s| !s.trim().is_empty()).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -961,6 +1098,7 @@ impl NodeState {
             .debits
             .iter()
             .rev()
+            .filter(|d| d.t >= cutoff)
             .take(80)
             .map(|d| {
                 json!({
@@ -993,42 +1131,43 @@ impl NodeState {
         let total_hdr =
             self.codec_stats.header_est_bytes_tx + self.codec_stats.header_est_bytes_rx;
         let total_json = self.codec_stats.json_equiv_bytes_tx + self.codec_stats.json_equiv_bytes_rx;
-        let payload_ratio = if total_plain > 0 {
-            total_json as f64 / total_plain as f64
+        let total_frames = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
+        // Honest nullable measurements when zero samples exist (P1-26: never emit fabricated 11.8x defaults!)
+        let payload_ratio: Option<f64> = if total_plain > 0 {
+            Some(((total_json as f64 / total_plain as f64) * 100.0).round() / 100.0)
         } else {
-            11.8
+            None
         };
-        let wire_ratio = if total_wire > 0 {
-            total_json as f64 / total_wire as f64
+        let wire_ratio: Option<f64> = if total_wire > 0 {
+            Some(((total_json as f64 / total_wire as f64) * 100.0).round() / 100.0)
         } else {
-            4.2
+            None
         };
-        let total_ratio = if total_wire + total_hdr > 0 {
-            total_json as f64 / (total_wire + total_hdr) as f64
+        let total_ratio: Option<f64> = if total_wire + total_hdr > 0 {
+            Some(((total_json as f64 / (total_wire + total_hdr) as f64) * 100.0).round() / 100.0)
         } else {
-            2.1
+            None
         };
-        let avg_plain_bytes = {
-            let f = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
-            if f > 0 && total_plain > 0 {
-                total_plain as f64 / f as f64
-            } else {
-                12.4
-            }
-        };
-        let avg_frame_bytes = {
-            let f = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
-            if f > 0 {
-                total_wire as f64 / f as f64
-            } else {
-                14.0
-            }
-        };
-        let archive_ratio = if self.store.metrics.archive_total_compressed_bytes > 0 {
-            self.store.metrics.archive_total_raw_est_bytes as f64
-                / self.store.metrics.archive_total_compressed_bytes as f64
+        let avg_plain_bytes: Option<f64> = if total_frames > 0 && total_plain > 0 {
+            Some(((total_plain as f64 / total_frames as f64) * 10.0).round() / 10.0)
         } else {
-            0.0
+            None
+        };
+        let avg_frame_bytes: Option<f64> = if total_frames > 0 {
+            Some(((total_wire as f64 / total_frames as f64) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        let archive_ratio: Option<f64> = if self.store.metrics.archive_total_compressed_bytes > 0 {
+            Some(
+                ((self.store.metrics.archive_total_raw_est_bytes as f64
+                    / self.store.metrics.archive_total_compressed_bytes as f64)
+                    * 100.0)
+                    .round()
+                    / 100.0,
+            )
+        } else {
+            None
         };
 
         let mut models_vec: Vec<Value> = self
@@ -1201,7 +1340,7 @@ impl NodeState {
             "links": links_vec,
             "cluster_edges": cluster_edges,
             "codec": {
-                "wire_version": 1,
+                "wire_version": crate::codec::WIRE_VERSION,
                 "frames_tx": self.codec_stats.frames_tx,
                 "frames_rx": self.codec_stats.frames_rx,
                 "packets_tx": self.codec_stats.packets_tx,
@@ -1212,11 +1351,11 @@ impl NodeState {
                 "wire_bytes_rx": self.codec_stats.wire_bytes_rx,
                 "json_equiv_bytes": total_json,
                 "header_est_bytes": total_hdr,
-                "payload_compression_ratio": (payload_ratio * 100.0).round() / 100.0,
-                "compression_ratio": (wire_ratio * 100.0).round() / 100.0,
-                "total_wire_ratio": (total_ratio * 100.0).round() / 100.0,
-                "avg_plain_bytes": (avg_plain_bytes * 10.0).round() / 10.0,
-                "avg_frame_bytes": (avg_frame_bytes * 10.0).round() / 10.0,
+                "payload_compression_ratio": payload_ratio,
+                "compression_ratio": wire_ratio,
+                "total_wire_ratio": total_ratio,
+                "avg_plain_bytes": avg_plain_bytes,
+                "avg_frame_bytes": avg_frame_bytes,
                 "dict_models_count": self.interner.all_models().len(),
                 "dedup_dropped": self.codec_stats.dedup_dropped,
                 "relayed_frames": self.codec_stats.relayed_frames,
@@ -1237,12 +1376,15 @@ impl NodeState {
                 "wal_writes_session": self.store.metrics.wal_writes_session,
                 "wal_kb_per_hr": (wal_kb_per_hr * 100.0).round() / 100.0,
                 "wal_records_buffered": self.store.metrics.wal_records_buffered,
+                "wal_repaired_tail_bytes": self.store.metrics.wal_repaired_tail_bytes,
+                "last_io_error": self.store.metrics.last_io_error,
+                "corrupt_archive_files": self.store.metrics.corrupt_archive_files,
                 "total_debits_in_ram": self.store.metrics.total_debits_in_ram,
                 "total_anchors_in_ram": self.store.metrics.total_anchors_in_ram,
                 "archive_blocks": self.store.metrics.archive_blocks,
                 "archive_total_compressed_bytes": self.store.metrics.archive_total_compressed_bytes,
                 "archive_total_raw_est_bytes": self.store.metrics.archive_total_raw_est_bytes,
-                "archive_compression_ratio": (archive_ratio * 100.0).round() / 100.0,
+                "archive_compression_ratio": archive_ratio,
             },
             "probe": self.probe_metrics,
         })

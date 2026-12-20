@@ -134,7 +134,7 @@ export interface HistoryBundle {
 export type NodeRole = "probe" | "ui" | "backup" | "relay";
 export type LinkTransport = "lan_udp" | "tcp_e2ee" | "wss" | "ssh_stdio";
 export type SyncProfile = "turbo" | "low_bw" | "eco";
-export type SyncTopic = "flights" | "debits" | "anchors" | "curves" | "history";
+export type SyncTopic = "flights" | "debits" | "anchors" | "curves";
 
 export interface MeshLinkItem {
   id: string;
@@ -240,11 +240,11 @@ export interface NodeTelemetryPayload {
     wire_bytes_rx: number;
     json_equiv_bytes: number;
     header_est_bytes: number;
-    payload_compression_ratio?: number;
-    compression_ratio: number;
-    total_wire_ratio?: number;
-    avg_plain_bytes?: number;
-    avg_frame_bytes: number;
+    payload_compression_ratio?: number | null;
+    compression_ratio: number | null;
+    total_wire_ratio?: number | null;
+    avg_plain_bytes?: number | null;
+    avg_frame_bytes: number | null;
     dict_models_count: number;
     dedup_dropped: number;
     relayed_frames: number;
@@ -270,7 +270,7 @@ export interface NodeTelemetryPayload {
     archive_blocks: ArchiveBlockItem[];
     archive_total_compressed_bytes: number;
     archive_total_raw_est_bytes: number;
-    archive_compression_ratio?: number;
+    archive_compression_ratio?: number | null;
   };
   probe: {
     mode: string;

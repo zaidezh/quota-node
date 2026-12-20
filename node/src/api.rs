@@ -101,8 +101,12 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
         _ => "low_bw",
     };
     let mut g = ctx.state.write().await;
-    g.config.peer_sync_mode = m.to_string();
-    let _ = save_config(&ctx.config_path, &g.config);
+    let mut candidate = g.config.clone();
+    candidate.peer_sync_mode = m.to_string();
+    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+        return Json(json!({ "ok": false, "error": format!("mode save failed: {e}") }));
+    }
+    g.config = candidate;
     Json(json!({ "ok": true, "mode": m }))
 }
 
@@ -130,26 +134,31 @@ async fn put_node_config(
     Json(patch): Json<NodeConfigPatch>,
 ) -> Json<Value> {
     let mut g = ctx.state.write().await;
+    let mut candidate = g.config.clone();
     if let Some(dn) = patch.display_name {
         if !dn.trim().is_empty() {
-            g.config.display_name = dn.trim().to_string();
+            candidate.display_name = dn.trim().to_string();
         }
     }
     if let Some(roles) = patch.roles {
-        g.config.roles = roles;
+        candidate.roles = roles;
     }
     if let Some(dp) = patch.default_proxy {
-        g.config.default_proxy = dp.trim().to_string();
+        candidate.default_proxy = dp.trim().to_string();
     }
     if let Some(al) = patch.anchor_lease_sec {
-        g.config.anchor_lease_sec = al.clamp(15.0, 900.0);
+        candidate.anchor_lease_sec = al.clamp(15.0, 900.0);
     }
     if let Some(psk) = patch.cluster_psk {
         if psk.len() >= 8 {
-            g.config.cluster_psk = psk;
+            candidate.cluster_psk = psk;
         }
     }
-    let _ = save_config(&ctx.config_path, &g.config);
+    // P1-22: Persist candidate config BEFORE mutating runtime state and propagate real errors!
+    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+        return Json(json!({ "ok": false, "error": format!("config save failed: {e}") }));
+    }
+    g.config = candidate;
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
@@ -158,11 +167,16 @@ async fn post_upsert_link(State(ctx): State<ApiCtx>, Json(mut lk): Json<LinkConf
         lk.id = format!("link-{}", (now_unix() as u64) % 100000);
     }
     let mut g = ctx.state.write().await;
-    if let Some(existing) = g.config.links.iter_mut().find(|x| x.id == lk.id) {
+    let mut candidate = g.config.clone();
+    if let Some(existing) = candidate.links.iter_mut().find(|x| x.id == lk.id) {
         *existing = lk.clone();
     } else {
-        g.config.links.push(lk.clone());
+        candidate.links.push(lk.clone());
     }
+    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+        return Json(json!({ "ok": false, "error": format!("link save failed: {e}") }));
+    }
+    g.config = candidate;
     let eff_proxy = g.config.effective_proxy(&lk.proxy);
     g.link_stats.insert(
         lk.id.clone(),
@@ -178,48 +192,94 @@ async fn post_upsert_link(State(ctx): State<ApiCtx>, Json(mut lk): Json<LinkConf
             ..Default::default()
         },
     );
-    let _ = save_config(&ctx.config_path, &g.config);
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
 async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<Value> {
     let mut g = ctx.state.write().await;
-    g.config.links.retain(|x| x.id != id);
+    let mut candidate = g.config.clone();
+    candidate.links.retain(|x| x.id != id);
+    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+        return Json(json!({ "ok": false, "error": format!("link delete save failed: {e}") }));
+    }
+    g.config = candidate;
     g.link_stats.remove(&id);
-    let _ = save_config(&ctx.config_path, &g.config);
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
 async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
-    let mut g = ctx.state.write().await;
-    let _ = g.store.flush_wal();
     let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let debits_snap: Vec<_> = g.debits.iter().cloned().collect();
-    let mut recs = Vec::with_capacity(debits_snap.len());
-    for d in &debits_snap {
-        let (oid, _) = g.interner.intern_node(&d.origin_node);
-        let (mid, _) = g.interner.intern_model(&d.model);
-        recs.push(crate::codec::ColumnarDebitRecord {
-            ts_ds: (d.t * 10.0).round() as i64,
-            origin_id: oid,
-            pool: d.pool,
-            model_id: mid,
-            elapsed_ds: (d.elapsed_sec * 10.0).round().clamp(10.0, 900.0) as u32,
-            actual_ubp: (d.delta_bp * 1000.0).round() as i64,
-            pred_ubp: (d.pred_bp * 1000.0).round() as i64,
-            equiv_out_tokens: d.equiv_out_tokens,
-        });
-    }
-    let info = if !recs.is_empty() {
-        g.store.write_daily_archive(&day_tag, &recs).ok()
-    } else {
-        None
+    // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
+    let recs = {
+        let mut g = ctx.state.write().await;
+        if let Err(e) = g.store.flush_wal() {
+            return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
+        }
+        if g.uncompacted_debits.is_empty() {
+            return Json(json!({
+                "ok": true,
+                "block": null,
+                "storage": g.store.metrics,
+            }));
+        }
+        g.uncompacted_debits.clone()
     };
-    Json(json!({
-        "ok": true,
-        "block": info,
-        "storage": g.store.metrics,
-    }))
+
+    // Step 2: Run CPU-heavy Zstd columnar compression OFF the async lock (P1-29).
+    let day_tag_bg = day_tag.clone();
+    let prepared = match tokio::task::spawn_blocking(move || {
+        crate::storage::AppendOnlyStore::prepare_archive_block(&day_tag_bg, &recs)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let storage = ctx.state.read().await.store.metrics.clone();
+            return Json(json!({
+                "ok": false,
+                "error": format!("archive compression failed: {e}"),
+                "storage": storage,
+            }));
+        }
+        Err(e) => {
+            let storage = ctx.state.read().await.store.metrics.clone();
+            return Json(json!({
+                "ok": false,
+                "error": format!("archive worker failed: {e}"),
+                "storage": storage,
+            }));
+        }
+    };
+
+    // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
+    let mut g = ctx.state.write().await;
+    let max_ord = prepared.max_archived_ord;
+    let remaining_debits: Vec<_> = g
+        .uncompacted_debits
+        .iter()
+        .filter(|r| r.event_ordinal > max_ord)
+        .cloned()
+        .collect();
+    let interner_snap = g.interner.clone();
+    let anchors_snap = g.persisted_anchors.clone();
+    match g
+        .store
+        .commit_prepared_block(prepared, &interner_snap, &anchors_snap, &remaining_debits)
+    {
+        Ok(info) => {
+            g.uncompacted_debits = remaining_debits;
+            Json(json!({
+                "ok": true,
+                "block": info,
+                "storage": g.store.metrics,
+            }))
+        }
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": format!("archive commit failed: {e}"),
+            "storage": g.store.metrics,
+        })),
+    }
 }
 
 async fn ws_mesh_handler(ws: WebSocketUpgrade, State(ctx): State<ApiCtx>) -> impl IntoResponse {
@@ -232,6 +292,67 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     let mut rx_delta = WireDeltaState::default();
     let mut tx_delta = WireDeltaState::default();
     let link_id = format!("ws-in-{}", (now_unix() as u64) % 10000);
+
+    // Proactively send our own DictDefine handshake so the remote peer always resolves our origin_id & dynamic models.
+    {
+        let (psk, init_envs) = {
+            let mut g = ctx.state.write().await;
+            let psk = g.config.cluster_psk.clone();
+            let self_name = g.config.node_id.clone();
+            let (oid, _) = g.interner.intern_node(&self_name);
+            let inc = g.incarnation;
+            let ts_ds = (now_unix() * 10.0).round() as i64;
+            let mut envs = Vec::new();
+            let seq = g.next_seq();
+            envs.push(crate::codec::MeshEnvelope {
+                origin_id: oid,
+                origin_name: self_name.clone(),
+                incarnation: inc,
+                seq,
+                ttl: 1,
+                ts_ds,
+                payload: WirePayload::DictDefine {
+                    is_node: true,
+                    id: oid,
+                    name: self_name.clone(),
+                },
+            });
+            for (mid, mname) in g.interner.all_models() {
+                if mid > 8 {
+                    let mseq = g.next_seq();
+                    envs.push(crate::codec::MeshEnvelope {
+                        origin_id: oid,
+                        origin_name: self_name.clone(),
+                        incarnation: inc,
+                        seq: mseq,
+                        ttl: 1,
+                        ts_ds,
+                        payload: WirePayload::DictDefine {
+                            is_node: false,
+                            id: mid,
+                            name: mname,
+                        },
+                    });
+                }
+            }
+            (psk, envs)
+        };
+        let cipher = E2eeCipher::from_psk(&psk);
+        let plains: Vec<Vec<u8>> = init_envs
+            .iter()
+            .map(|e| tx_delta.encode_envelope(e))
+            .collect();
+        if !plains.is_empty() {
+            let pkt = if plains.len() == 1 {
+                cipher.seal(&plains[0])
+            } else {
+                cipher.seal_batch(&plains)
+            };
+            if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
 
     loop {
         tokio::select! {
@@ -247,20 +368,14 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                         let now_u = now_unix();
                         let mut need_hb_ack = false;
                         let mut last_ts_ds = 0i64;
+                        let mut last_hb_seq = 0u64;
                         for (idx, plain) in plains.iter().enumerate() {
-                            let decoded = {
-                                let g = ctx.state.read().await;
-                                rx_delta.decode_envelope(
-                                    plain,
-                                    &g.interner,
-                                    |pool, mid, el_ds| g.fitter.predict_step_ubp(&g.interner.model_name(mid), pool, el_ds),
-                                    |pool| (g.pools[pool as usize].rem_pct.unwrap_or(0.0) * 100_000.0).round() as i64,
-                                )
-                            };
+                            let decoded = rx_delta.decode_envelope(plain);
                             if let Some(env) = decoded {
                                 if matches!(env.payload, WirePayload::Heartbeat { .. }) {
                                     need_hb_ack = true;
                                     last_ts_ds = env.ts_ds;
+                                    last_hb_seq = env.seq;
                                 }
                                 let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
                                 let hdr_share = if idx == 0 { 52 } else { 0 };
@@ -273,15 +388,18 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                                 let self_id = g.config.node_id.clone();
                                 let (oid, _) = g.interner.intern_node(&self_id);
                                 let seq = g.next_seq();
+                                let inc = g.incarnation;
                                 crate::codec::MeshEnvelope {
                                     origin_id: oid,
                                     origin_name: g.config.node_id.clone(),
+                                    incarnation: inc,
                                     seq,
                                     ttl: 1,
                                     ts_ds: last_ts_ds,
                                     payload: WirePayload::Heartbeat {
                                         active_flights: g.local_flights.len() as u16,
                                         mode_code: 0,
+                                        echo_seq: last_hb_seq,
                                     },
                                 }
                             };
@@ -356,8 +474,12 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                 _ => "low_bw",
             };
             let mut g = ctx.state.write().await;
-            g.config.peer_sync_mode = norm.to_string();
-            let _ = save_config(&ctx.config_path, &g.config);
+            let mut candidate = g.config.clone();
+            candidate.peer_sync_mode = norm.to_string();
+            if let Err(e) = save_config(&ctx.config_path, &candidate) {
+                return json!({ "ok": false, "error": format!("mode save failed: {e}") });
+            }
+            g.config = candidate;
             json!({ "ok": true, "mode": norm })
         }
         ("POST", "/refresh") => {
@@ -373,7 +495,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                     return put_node_config(State(ctx.clone()), Json(patch)).await.0;
                 }
             }
-            json!({ "error": "invalid config patch" })
+            json!({ "ok": false, "error": "invalid config patch" })
         }
         ("POST", "/api/node/links") => {
             if let Some(body) = req.body {
@@ -381,7 +503,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                     return post_upsert_link(State(ctx.clone()), Json(lk)).await.0;
                 }
             }
-            json!({ "error": "invalid link payload" })
+            json!({ "ok": false, "error": "invalid link payload" })
         }
         ("DELETE", s) if s.starts_with("/api/node/links/") => {
             let id = s.trim_start_matches("/api/node/links/").to_string();
@@ -390,7 +512,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
         ("POST", "/api/node/archive/compact") => {
             post_compact_archive(State(ctx.clone())).await.0
         }
-        _ => json!({ "error": format!("unknown ipc route {m} {p}") }),
+        _ => json!({ "ok": false, "error": format!("unknown ipc route {m} {p}") }),
     }
 }
 
@@ -407,7 +529,17 @@ where
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => json!({ "ok": true, "data": dispatch_ipc(&ctx, req).await }),
+            Ok(req) => {
+                let data = dispatch_ipc(&ctx, req).await;
+                if data.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    json!({
+                        "ok": false,
+                        "error": data.get("error").and_then(|v| v.as_str()).unwrap_or("request failed"),
+                    })
+                } else {
+                    json!({ "ok": true, "data": data })
+                }
+            }
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());

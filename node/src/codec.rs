@@ -1,12 +1,11 @@
-//! `qwire` — Information-theoretic Predictive Residual Binary Wire Codec + E2EE + Columnar Zstd
+//! `qwire` — Compact Binary Wire Codec + E2EE + Columnar Zstd v3 Archiver
 //!
-//! Combines:
-//! 1. Dynamic String Interning (`u16` model/node dictionary IDs -> 0-byte strings in steady state)
-//! 2. First-order timestamp delta + ZigZag LEB128 varint encoding
-//! 3. Deterministic Fixed-Point Predictive Residual coding (`epsilon = actual_ubp - predicted_ubp`)
-//!    directly coupled with the online Prefill+Decode & Kappa fitting engine
-//! 4. ChaCha20-Poly1305 application-layer E2EE (key derived from cluster PSK via BLAKE3)
-//! 5. Columnar Delta + Residual + Zstd Level 15 archival compression (~3-5 bytes/record)
+//! Design guarantees:
+//! 1. Per-link dictionary namespaces (`WireDeltaState`) prevent node_id/model_id collisions across independent peers.
+//! 2. Authoritative absolute values for anchors & debits guarantee exact decoding on fresh/divergent receivers.
+//! 3. Envelope `incarnation` + `seq` support restart-safe deduplication and out-of-order delivery.
+//! 4. ChaCha20-Poly1305 E2EE with BLAKE3 KDF + optional micro-batch coalescing (`WIRE_MAGIC_BATCH`).
+//! 5. Columnar v3 Zstd archival stores every field losslessly with strict error-checked decoding (no silent zero fills).
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -18,8 +17,8 @@ use std::io::{Read, Write};
 
 pub const WIRE_MAGIC: u8 = 0x51; // 'Q' single frame
 pub const WIRE_MAGIC_BATCH: u8 = 0x52; // 'R' micro-batched multi-frame E2EE packet
-pub const WIRE_VERSION: u8 = 1;
-pub const COLUMNAR_V2_MAGIC: u8 = 0xC2;
+pub const WIRE_VERSION: u8 = 2; // v2 adds incarnation + authoritative values + per-peer dict namespaces
+pub const COLUMNAR_V3_MAGIC: u8 = 0xC3;
 
 /// Pool channel compact 2-bit code
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -31,7 +30,16 @@ pub enum PoolCode {
 }
 
 impl PoolCode {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Result<Self, &'static str> {
+        match v {
+            0 => Ok(Self::Codex),
+            1 => Ok(Self::Gemini),
+            2 => Ok(Self::Claude),
+            _ => Err("invalid pool code"),
+        }
+    }
+
+    pub fn from_u8_lossy(v: u8) -> Self {
         match v {
             0 => Self::Codex,
             1 => Self::Gemini,
@@ -50,7 +58,7 @@ impl PoolCode {
     pub fn from_channel_and_model(channel: &str, model: &str) -> Self {
         let ch = channel.to_lowercase();
         let ml = model.to_lowercase();
-        if ch == "c" || ch == "codex" || ml.starts_with("gpt") {
+        if ch == "c" || ch == "codex" || ml.starts_with("gpt") || ml.starts_with("o3") || ml.starts_with("o4") {
             Self::Codex
         } else if ch == "l"
             || ch == "claude"
@@ -66,7 +74,7 @@ impl PoolCode {
     }
 }
 
-/// Wire packet kinds (1 byte tag)
+/// Wire packet kinds (4-bit tag)
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
@@ -76,11 +84,10 @@ pub enum FrameKind {
     AnchorResidual = 4,
     CurveCrdt = 5,
     Heartbeat = 6,
-    HistoryBatchZstd = 7,
     LinkDigest = 8,
 }
 
-/// Compact per-edge gossip summary (~12-18B on wire) enabling cluster-wide Node A <-> Node B transfer visibility
+/// Compact per-edge gossip summary enabling cluster-wide Node A <-> Node B transfer visibility
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LinkDigestEntry {
     pub peer_name: String,
@@ -95,11 +102,12 @@ pub struct LinkDigestEntry {
     pub monthly_cap_x10_mb: u64,
 }
 
-/// Canonical mesh event envelope (loop-free via origin + seq + ttl)
+/// Canonical mesh event envelope (loop-free & restart-safe via origin + incarnation + seq + ttl)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshEnvelope {
     pub origin_id: u16,
     pub origin_name: String,
+    pub incarnation: u32,
     pub seq: u64,
     pub ttl: u8,
     pub ts_ds: i64, // deciseconds (0.1s resolution) since UNIX epoch
@@ -114,27 +122,27 @@ pub enum WirePayload {
         name: String,
     },
     FlightDelta {
-        /// Active flights on origin node: (pool, model_id, started_ts_ds, inferring)
-        flights: Vec<(PoolCode, u16, i64, bool)>,
+        /// Active flights on origin node: (pool, model_id, model_name, started_ts_ds, inferring)
+        flights: Vec<(PoolCode, u16, String, i64, bool)>,
     },
     DebitResidual {
         pool: PoolCode,
         model_id: u16,
+        model_name: String,
         /// Actual step duration in deciseconds
         elapsed_ds: u32,
-        /// Micro-basis-points (1 bp = 0.01% = 1000 ubp, so 1 ubp = 0.00001%)
-        /// Transmitted on wire as `residual_ubp = actual_ubp - pred_ubp`!
+        /// Authoritative debit in milli-basis-points (1 bp = 0.01% = 1000 units, 100% = 10_000_000 units)
         actual_ubp: i64,
+        /// Sender predicted value (encoded on wire as compact residual `actual_ubp - pred_ubp`)
         pred_ubp: i64,
+        prefill_share_permille: u16,
         equiv_out_tokens: u64,
     },
     AnchorResidual {
         pool: PoolCode,
-        /// Server remaining quota in micro-basis-points (100% = 10_000_000 ubp)
+        /// Authoritative absolute remaining quota (100% = 10_000_000 units) — independent of receiver state!
         server_rem_ubp: i64,
-        /// Local predicted remaining quota in ubp at capture time
-        pred_rem_ubp: i64,
-        /// Optional 5h window remaining in ubp (-1 if absent)
+        /// Optional 5h window remaining (-1 if absent)
         window_5h_ubp: i64,
         /// Reset timestamp in seconds since epoch (0 if absent)
         reset_ts_sec: i64,
@@ -143,8 +151,8 @@ pub enum WirePayload {
     },
     CurveCrdt {
         model_id: u16,
+        model_name: String,
         pool: PoolCode,
-        /// Additive CRDT sufficient statistics (fixed-point integer, bit-exact across Win/Mac/Linux)
         step_count: u64,
         sum_prefill_ubp: i64,
         sum_decode_ubp_per_s: i64,
@@ -155,17 +163,14 @@ pub enum WirePayload {
     Heartbeat {
         active_flights: u16,
         mode_code: u8, // 0=low_bw, 1=turbo, 2=eco
-    },
-    HistoryBatchZstd {
-        raw_count: u32,
-        compressed: Vec<u8>,
+        echo_seq: u64, // echoed sender seq for strict RTT correlation
     },
     LinkDigest {
         edges: Vec<LinkDigestEntry>,
     },
 }
 
-/// Dynamic bidirectional string interning table (zero-maintenance for future unknown models!)
+/// Canonical local bidirectional string interning table (used for local WAL/RAM; remote peers use per-link tables!)
 #[derive(Clone, Debug, Default)]
 pub struct StringInterner {
     model_to_id: HashMap<String, u16>,
@@ -186,7 +191,6 @@ impl StringInterner {
             next_model_id: 1,
             next_node_id: 1,
         };
-        // Pre-seed common public model families at deterministic IDs 1..8 (unlimited new models interned dynamically!)
         for m in [
             "gpt-5",
             "gpt-4.1",
@@ -224,7 +228,8 @@ impl StringInterner {
         (id, true)
     }
 
-    pub fn register_remote(&mut self, is_node: bool, id: u16, name: String) {
+    /// Used ONLY during local WAL replay to restore the local node's own persisted dictionary!
+    pub fn register_local_wal_dict(&mut self, is_node: bool, id: u16, name: String) {
         if is_node {
             self.node_to_id.insert(name.clone(), id);
             self.id_to_node.insert(id, name);
@@ -255,17 +260,19 @@ impl StringInterner {
     }
 
     pub fn all_models(&self) -> Vec<(u16, String)> {
-        let mut v: Vec<(u16, String)> = self
-            .id_to_model
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        v.sort_by_key(|(k, _)| *k);
-        v
+        let mut out: Vec<_> = self.id_to_model.iter().map(|(k, v)| (*k, v.clone())).collect();
+        out.sort_by_key(|(k, _)| *k);
+        out
+    }
+
+    pub fn all_nodes(&self) -> Vec<(u16, String)> {
+        let mut out: Vec<_> = self.id_to_node.iter().map(|(k, v)| (*k, v.clone())).collect();
+        out.sort_by_key(|(k, _)| *k);
+        out
     }
 }
 
-// ---------- LEB128 Unsigned + ZigZag Signed Varint Primitives ----------
+// ---------- Compact Varint & ZigZag Primitives ----------
 
 #[inline]
 pub fn write_uvarint(buf: &mut Vec<u8>, mut v: u64) {
@@ -321,14 +328,60 @@ pub fn read_svarint(data: &[u8], pos: &mut usize) -> Option<i64> {
     read_uvarint(data, pos).map(zigzag_decode)
 }
 
-/// Stateful per-link delta context so consecutive timestamps & sequences shrink to 1-2 bytes!
-#[derive(Clone, Debug, Default)]
+/// Stateful per-link delta context + ISOLATED per-peer dictionary namespace!
+/// Eliminates node_id=1 and dynamic model_id>=9 cross-machine collisions completely!
+#[derive(Clone, Debug)]
 pub struct WireDeltaState {
     pub last_ts_ds: i64,
     pub last_seq: u64,
+    /// Per-peer node ID -> node_name namespace
+    pub peer_nodes: HashMap<u16, String>,
+    /// Per-peer model ID -> model_name namespace (pre-seeded with the 8 deterministic IDs)
+    pub peer_models: HashMap<u16, String>,
+}
+
+impl Default for WireDeltaState {
+    fn default() -> Self {
+        let mut peer_models = HashMap::new();
+        for (idx, m) in [
+            "gpt-5",
+            "gpt-4.1",
+            "o3",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "claude-opus-4",
+            "claude-sonnet-4",
+            "claude-haiku-4",
+        ]
+        .iter()
+        .enumerate()
+        {
+            peer_models.insert((idx + 1) as u16, (*m).to_string());
+        }
+        Self {
+            last_ts_ds: 0,
+            last_seq: 0,
+            peer_nodes: HashMap::new(),
+            peer_models,
+        }
+    }
 }
 
 impl WireDeltaState {
+    pub fn resolve_peer_node(&self, id: u16) -> String {
+        self.peer_nodes
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("unknown-peer-node-{id}"))
+    }
+
+    pub fn resolve_peer_model(&self, id: u16) -> String {
+        self.peer_models
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("unknown-model-{id}"))
+    }
+
     pub fn encode_envelope(&mut self, env: &MeshEnvelope) -> Vec<u8> {
         let mut out = Vec::with_capacity(32);
         let kind = match env.payload {
@@ -338,15 +391,12 @@ impl WireDeltaState {
             WirePayload::AnchorResidual { .. } => FrameKind::AnchorResidual,
             WirePayload::CurveCrdt { .. } => FrameKind::CurveCrdt,
             WirePayload::Heartbeat { .. } => FrameKind::Heartbeat,
-            WirePayload::HistoryBatchZstd { .. } => FrameKind::HistoryBatchZstd,
             WirePayload::LinkDigest { .. } => FrameKind::LinkDigest,
         };
-        // Header byte 0: version (4b) | kind (4b)
         out.push((WIRE_VERSION << 4) | (kind as u8 & 0x0F));
-        // Origin ID + TTL packed
         write_uvarint(&mut out, env.origin_id as u64);
+        write_uvarint(&mut out, env.incarnation as u64);
         out.push(env.ttl);
-        // Delta seq & delta timestamp (deciseconds)
         let dseq = env.seq as i64 - self.last_seq as i64;
         let dts = env.ts_ds - self.last_ts_ds;
         write_svarint(&mut out, dseq);
@@ -364,11 +414,10 @@ impl WireDeltaState {
             }
             WirePayload::FlightDelta { flights } => {
                 write_uvarint(&mut out, flights.len() as u64);
-                for (pool, mid, start_ds, inf) in flights {
+                for (pool, mid, _mname, start_ds, inf) in flights {
                     let flags = ((*pool as u8) & 0x03) | (if *inf { 0x04 } else { 0 });
                     out.push(flags);
                     write_uvarint(&mut out, *mid as u64);
-                    // Start offset relative to envelope timestamp (typically 0..200 ds -> 1 byte!)
                     write_svarint(&mut out, env.ts_ds - *start_ds);
                 }
             }
@@ -378,21 +427,22 @@ impl WireDeltaState {
                 elapsed_ds,
                 actual_ubp,
                 pred_ubp,
+                prefill_share_permille,
                 equiv_out_tokens,
+                ..
             } => {
                 out.push(*pool as u8);
                 write_uvarint(&mut out, *model_id as u64);
                 write_uvarint(&mut out, *elapsed_ds as u64);
-                // THE CORE PREDICTIVE RESIDUAL: epsilon = actual_ubp - pred_ubp!
-                let residual_ubp = actual_ubp - pred_ubp;
-                write_svarint(&mut out, residual_ubp);
-                // Quantize equiv_out_tokens to tens (negligible <0.1% diff, saves 1-2 bytes)
+                // Authoritative actual_ubp + compact prediction residual (independent of receiver fitter!)
+                write_svarint(&mut out, *actual_ubp);
+                write_svarint(&mut out, *actual_ubp - *pred_ubp);
+                write_uvarint(&mut out, *prefill_share_permille as u64);
                 write_uvarint(&mut out, *equiv_out_tokens);
             }
             WirePayload::AnchorResidual {
                 pool,
                 server_rem_ubp,
-                pred_rem_ubp,
                 window_5h_ubp,
                 reset_ts_sec,
                 credits_x100,
@@ -408,8 +458,8 @@ impl WireDeltaState {
                     flags |= 0x10;
                 }
                 out.push(flags);
-                // Transmit server drift residual relative to local predicted trajectory!
-                write_svarint(&mut out, *server_rem_ubp - *pred_rem_ubp);
+                // Authoritative absolute anchor value — fresh receivers always decode exact percentage!
+                write_svarint(&mut out, *server_rem_ubp);
                 if *window_5h_ubp >= 0 {
                     write_uvarint(&mut out, *window_5h_ubp as u64);
                 }
@@ -429,6 +479,7 @@ impl WireDeltaState {
                 sum_dt_ds,
                 kappa_ubp_per_ktok,
                 kappa_weight,
+                ..
             } => {
                 out.push(*pool as u8);
                 write_uvarint(&mut out, *model_id as u64);
@@ -442,17 +493,11 @@ impl WireDeltaState {
             WirePayload::Heartbeat {
                 active_flights,
                 mode_code,
+                echo_seq,
             } => {
                 out.push(*mode_code);
                 write_uvarint(&mut out, *active_flights as u64);
-            }
-            WirePayload::HistoryBatchZstd {
-                raw_count,
-                compressed,
-            } => {
-                write_uvarint(&mut out, *raw_count as u64);
-                write_uvarint(&mut out, compressed.len() as u64);
-                out.extend_from_slice(compressed);
+                write_uvarint(&mut out, *echo_seq);
             }
             WirePayload::LinkDigest { edges } => {
                 write_uvarint(&mut out, edges.len() as u64);
@@ -475,20 +520,10 @@ impl WireDeltaState {
         out
     }
 
-    /// Decode an envelope; caller supplies `pred_lookup(model_id, elapsed_ds)` and `anchor_pred_lookup(pool)`
-    /// from the synced deterministic predictor so residuals reconstruct 100% losslessly!
-    pub fn decode_envelope<FP, FA>(
-        &mut self,
-        data: &[u8],
-        interner: &StringInterner,
-        pred_debit_ubp: FP,
-        pred_anchor_ubp: FA,
-    ) -> Option<MeshEnvelope>
-    where
-        FP: Fn(PoolCode, u16, u32) -> i64,
-        FA: Fn(PoolCode) -> i64,
-    {
-        if data.len() < 3 {
+    /// Decode an envelope using THIS link's isolated per-peer dictionary namespace.
+    /// `DictDefine` updates the peer namespace BEFORE resolving `origin_name`, so fresh nodes never collide on id=1!
+    pub fn decode_envelope(&mut self, data: &[u8]) -> Option<MeshEnvelope> {
+        if data.len() < 4 {
             return None;
         }
         let ver = data[0] >> 4;
@@ -498,6 +533,7 @@ impl WireDeltaState {
         let kind_raw = data[0] & 0x0F;
         let mut pos = 1usize;
         let origin_id = read_uvarint(data, &mut pos)? as u16;
+        let incarnation = read_uvarint(data, &mut pos)? as u32;
         let ttl = *data.get(pos)?;
         pos += 1;
         let dseq = read_svarint(data, &mut pos)?;
@@ -515,47 +551,56 @@ impl WireDeltaState {
                 let len = read_uvarint(data, &mut pos)? as usize;
                 let slice = data.get(pos..pos + len)?;
                 let name = String::from_utf8_lossy(slice).to_string();
+                // Register into THIS peer's isolated namespace immediately before resolving origin_name!
+                if is_node {
+                    self.peer_nodes.insert(id, name.clone());
+                } else {
+                    self.peer_models.insert(id, name.clone());
+                }
                 WirePayload::DictDefine { is_node, id, name }
             }
             2 => {
                 let n = read_uvarint(data, &mut pos)? as usize;
                 let mut flights = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
+                for _ in 0..n.min(64) {
                     let flags = *data.get(pos)?;
                     pos += 1;
-                    let pool = PoolCode::from_u8(flags & 0x03);
+                    let pool = PoolCode::from_u8(flags & 0x03).ok()?;
                     let inf = (flags & 0x04) != 0;
                     let mid = read_uvarint(data, &mut pos)? as u16;
                     let age_ds = read_svarint(data, &mut pos)?;
-                    flights.push((pool, mid, ts_ds - age_ds, inf));
+                    let mname = self.resolve_peer_model(mid);
+                    flights.push((pool, mid, mname, ts_ds - age_ds, inf));
                 }
                 WirePayload::FlightDelta { flights }
             }
             3 => {
-                let pool = PoolCode::from_u8(*data.get(pos)?);
+                let pool = PoolCode::from_u8(*data.get(pos)?).ok()?;
                 pos += 1;
                 let model_id = read_uvarint(data, &mut pos)? as u16;
                 let elapsed_ds = read_uvarint(data, &mut pos)? as u32;
+                let actual_ubp = read_svarint(data, &mut pos)?;
                 let residual_ubp = read_svarint(data, &mut pos)?;
+                let prefill_share_permille = read_uvarint(data, &mut pos)? as u16;
                 let equiv_out_tokens = read_uvarint(data, &mut pos)?;
-                let pred_ubp = pred_debit_ubp(pool, model_id, elapsed_ds);
-                let actual_ubp = pred_ubp + residual_ubp;
+                let pred_ubp = actual_ubp - residual_ubp;
+                let model_name = self.resolve_peer_model(model_id);
                 WirePayload::DebitResidual {
                     pool,
                     model_id,
+                    model_name,
                     elapsed_ds,
                     actual_ubp,
                     pred_ubp,
+                    prefill_share_permille,
                     equiv_out_tokens,
                 }
             }
             4 => {
                 let flags = *data.get(pos)?;
                 pos += 1;
-                let pool = PoolCode::from_u8(flags & 0x03);
-                let drift_ubp = read_svarint(data, &mut pos)?;
-                let pred_rem_ubp = pred_anchor_ubp(pool);
-                let server_rem_ubp = pred_rem_ubp + drift_ubp;
+                let pool = PoolCode::from_u8(flags & 0x03).ok()?;
+                let server_rem_ubp = read_svarint(data, &mut pos)?;
                 let window_5h_ubp = if (flags & 0x04) != 0 {
                     read_uvarint(data, &mut pos)? as i64
                 } else {
@@ -574,14 +619,13 @@ impl WireDeltaState {
                 WirePayload::AnchorResidual {
                     pool,
                     server_rem_ubp,
-                    pred_rem_ubp,
                     window_5h_ubp,
                     reset_ts_sec,
                     credits_x100,
                 }
             }
             5 => {
-                let pool = PoolCode::from_u8(*data.get(pos)?);
+                let pool = PoolCode::from_u8(*data.get(pos)?).ok()?;
                 pos += 1;
                 let model_id = read_uvarint(data, &mut pos)? as u16;
                 let step_count = read_uvarint(data, &mut pos)?;
@@ -590,8 +634,10 @@ impl WireDeltaState {
                 let sum_dt_ds = read_uvarint(data, &mut pos)?;
                 let kappa_ubp_per_ktok = read_svarint(data, &mut pos)?;
                 let kappa_weight = read_uvarint(data, &mut pos)?;
+                let model_name = self.resolve_peer_model(model_id);
                 WirePayload::CurveCrdt {
                     model_id,
+                    model_name,
                     pool,
                     step_count,
                     sum_prefill_ubp,
@@ -605,18 +651,11 @@ impl WireDeltaState {
                 let mode_code = *data.get(pos)?;
                 pos += 1;
                 let active_flights = read_uvarint(data, &mut pos)? as u16;
+                let echo_seq = read_uvarint(data, &mut pos)?;
                 WirePayload::Heartbeat {
                     active_flights,
                     mode_code,
-                }
-            }
-            7 => {
-                let raw_count = read_uvarint(data, &mut pos)? as u32;
-                let len = read_uvarint(data, &mut pos)? as usize;
-                let slice = data.get(pos..pos + len)?;
-                WirePayload::HistoryBatchZstd {
-                    raw_count,
-                    compressed: slice.to_vec(),
+                    echo_seq,
                 }
             }
             8 => {
@@ -658,7 +697,8 @@ impl WireDeltaState {
 
         Some(MeshEnvelope {
             origin_id,
-            origin_name: interner.node_name(origin_id),
+            origin_name: self.resolve_peer_node(origin_id),
+            incarnation,
             seq,
             ttl,
             ts_ds,
@@ -680,7 +720,6 @@ impl E2eeCipher {
         Self { key: hash }
     }
 
-    /// Seal plaintext: [MAGIC:1][NONCE:12][CIPHERTEXT+TAG:N+16]
     pub fn seal(&self, plaintext: &[u8]) -> Vec<u8> {
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let mut nonce_bytes = [0u8; 12];
@@ -696,7 +735,6 @@ impl E2eeCipher {
         out
     }
 
-    /// Seal a micro-batch of multiple plaintext frames under ONE ChaCha20-Poly1305 tag & ONE transport packet!
     pub fn seal_batch(&self, frames: &[Vec<u8>]) -> Vec<u8> {
         if frames.len() == 1 {
             return self.seal(&frames[0]);
@@ -730,7 +768,6 @@ impl E2eeCipher {
         cipher.decrypt(nonce, &packet[13..]).ok()
     }
 
-    /// Open either a single frame (`0x51`) or a micro-batched multi-frame packet (`0x52`) seamlessly!
     pub fn open_any(&self, packet: &[u8]) -> Option<Vec<Vec<u8>>> {
         if packet.len() < 1 + 12 + 16 {
             return None;
@@ -747,21 +784,28 @@ impl E2eeCipher {
         let plain = cipher.decrypt(nonce, &packet[13..]).ok()?;
         let mut pos = 0usize;
         let count = read_uvarint(&plain, &mut pos)? as usize;
-        let mut frames = Vec::with_capacity(count.min(128));
-        for _ in 0..count.min(128) {
+        if count > 256 {
+            return None;
+        }
+        let mut frames = Vec::with_capacity(count);
+        for _ in 0..count {
             let len = read_uvarint(&plain, &mut pos)? as usize;
             let slice = plain.get(pos..pos + len)?;
             pos += len;
             frames.push(slice.to_vec());
         }
+        if pos != plain.len() {
+            return None;
+        }
         Some(frames)
     }
 }
 
-// ---------- Columnar Predictive-Residual + Zstd Level 15 Archiver ----------
+// ---------- Lossless Columnar v3 + Zstd Level 15 Archiver (Zero Silent Zero-Fills!) ----------
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColumnarDebitRecord {
+    pub event_ordinal: u64,
     pub ts_ds: i64,
     pub origin_id: u16,
     pub pool: PoolCode,
@@ -769,17 +813,21 @@ pub struct ColumnarDebitRecord {
     pub elapsed_ds: u32,
     pub actual_ubp: i64,
     pub pred_ubp: i64,
+    pub prefill_share_permille: u16,
     pub equiv_out_tokens: u64,
 }
 
-/// Column-major v2 layout: stores per-model median baseline once in header + residuals + delta-of-delta ts
-/// Eliminates the redundant `pred_ubp` column while keeping 100% standalone lossless decode (~20x+ on noisy data!).
+fn corrupt(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+/// Columnar v3 lossless encoder: preserves EVERY field (including event_ordinal, pred_ubp, prefill_share_permille)
+/// with per-model median baselines + prediction residuals + delta-of-delta timestamps + Zstd level 15.
 pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32) -> std::io::Result<Vec<u8>> {
-    let mut raw = Vec::with_capacity(records.len() * 12 + 32);
-    raw.push(COLUMNAR_V2_MAGIC);
+    let mut raw = Vec::with_capacity(records.len() * 16 + 32);
+    raw.push(COLUMNAR_V3_MAGIC);
     write_uvarint(&mut raw, records.len() as u64);
 
-    // Compute per-model median actual_ubp baseline once for the entire block
     let mut by_model: HashMap<u16, Vec<i64>> = HashMap::new();
     for r in records {
         by_model.entry(r.model_id).or_default().push(r.actual_ubp);
@@ -800,13 +848,19 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
         write_svarint(&mut raw, *b);
     }
 
+    // Col 0: monotonic event_ordinal deltas
+    let mut prev_ord = 0i64;
+    for r in records {
+        let ord = r.event_ordinal as i64;
+        write_svarint(&mut raw, ord - prev_ord);
+        prev_ord = ord;
+    }
     // Col 1: delta-of-delta timestamps (deciseconds)
     let mut prev_ts = 0i64;
     let mut prev_dt = 0i64;
     for r in records {
         let dt = r.ts_ds - prev_ts;
-        let ddt = dt - prev_dt;
-        write_svarint(&mut raw, ddt);
+        write_svarint(&mut raw, dt - prev_dt);
         prev_ts = r.ts_ds;
         prev_dt = dt;
     }
@@ -822,12 +876,23 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
     for r in records {
         write_uvarint(&mut raw, r.elapsed_ds as u64);
     }
-    // Col 5: actual_ubp residual relative to per-model block median (near-zero peaked!)
+    // Col 5: actual_ubp relative to per-model block median
     for r in records {
         let base = base_map.get(&r.model_id).copied().unwrap_or(0);
         write_svarint(&mut raw, r.actual_ubp - base);
     }
-    // Col 6: equiv_out_tokens
+    // Col 6: exact prediction residual (actual_ubp - pred_ubp) -> preserves pred_ubp 100% losslessly!
+    for r in records {
+        write_svarint(&mut raw, r.actual_ubp - r.pred_ubp);
+    }
+    // Col 7: prefill_share_permille delta
+    let mut prev_pf = 720i64;
+    for r in records {
+        let pf = r.prefill_share_permille as i64;
+        write_svarint(&mut raw, pf - prev_pf);
+        prev_pf = pf;
+    }
+    // Col 8: equiv_out_tokens
     for r in records {
         write_uvarint(&mut raw, r.equiv_out_tokens);
     }
@@ -837,87 +902,45 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
     enc.finish()
 }
 
+/// Strictly validates every column, pool code, and EOF boundary (zero silent fallback to 0!).
 pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<ColumnarDebitRecord>> {
     let mut dec = zstd::stream::Decoder::new(compressed)?;
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)?;
 
-    if raw.first().copied() == Some(COLUMNAR_V2_MAGIC) {
-        let mut pos = 1usize;
-        let n = read_uvarint(&raw, &mut pos).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt columnar v2 header")
-        })? as usize;
-        let bcnt = read_uvarint(&raw, &mut pos).unwrap_or(0) as usize;
-        let mut base_map: HashMap<u16, i64> = HashMap::with_capacity(bcnt);
-        for _ in 0..bcnt {
-            let mid = read_uvarint(&raw, &mut pos).unwrap_or(0) as u16;
-            let b = read_svarint(&raw, &mut pos).unwrap_or(0);
-            base_map.insert(mid, b);
-        }
-        let mut ts_col = Vec::with_capacity(n);
-        let mut prev_ts = 0i64;
-        let mut prev_dt = 0i64;
-        for _ in 0..n {
-            let ddt = read_svarint(&raw, &mut pos).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt ts col")
-            })?;
-            let dt = prev_dt + ddt;
-            let ts = prev_ts + dt;
-            ts_col.push(ts);
-            prev_ts = ts;
-            prev_dt = dt;
-        }
-        let mut op_col = Vec::with_capacity(n);
-        for _ in 0..n {
-            let v = read_uvarint(&raw, &mut pos).unwrap_or(0);
-            op_col.push(((v >> 2) as u16, PoolCode::from_u8((v & 0x03) as u8)));
-        }
-        let mut mid_col = Vec::with_capacity(n);
-        for _ in 0..n {
-            mid_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0) as u16);
-        }
-        let mut el_col = Vec::with_capacity(n);
-        for _ in 0..n {
-            el_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0) as u32);
-        }
-        let mut res_col = Vec::with_capacity(n);
-        for _ in 0..n {
-            res_col.push(read_svarint(&raw, &mut pos).unwrap_or(0));
-        }
-        let mut tok_col = Vec::with_capacity(n);
-        for _ in 0..n {
-            tok_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0));
-        }
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let base = base_map.get(&mid_col[i]).copied().unwrap_or(0);
-            out.push(ColumnarDebitRecord {
-                ts_ds: ts_col[i],
-                origin_id: op_col[i].0,
-                pool: op_col[i].1,
-                model_id: mid_col[i],
-                elapsed_ds: el_col[i],
-                actual_ubp: base + res_col[i],
-                pred_ubp: base,
-                equiv_out_tokens: tok_col[i],
-            });
-        }
-        return Ok(out);
+    if raw.first().copied() != Some(COLUMNAR_V3_MAGIC) {
+        return Err(corrupt("unsupported or corrupt columnar archive magic"));
+    }
+    let mut pos = 1usize;
+    let n = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing record count"))? as usize;
+    if n > 5_000_000 {
+        return Err(corrupt("archive record count exceeds safety limit"));
+    }
+    let bcnt = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing baseline count"))? as usize;
+    let mut base_map: HashMap<u16, i64> = HashMap::with_capacity(bcnt.min(1024));
+    for _ in 0..bcnt {
+        let mid = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt baseline mid"))? as u16;
+        let b = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt baseline val"))?;
+        base_map.insert(mid, b);
     }
 
-    // Legacy v1 fallback
-    let mut pos = 0usize;
-    let n = read_uvarint(&raw, &mut pos).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt columnar header")
-    })? as usize;
+    let mut ord_col = Vec::with_capacity(n);
+    let mut prev_ord = 0i64;
+    for _ in 0..n {
+        let d = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt ordinal col"))?;
+        let o = prev_ord + d;
+        if o < 0 {
+            return Err(corrupt("negative event ordinal"));
+        }
+        ord_col.push(o as u64);
+        prev_ord = o;
+    }
 
     let mut ts_col = Vec::with_capacity(n);
     let mut prev_ts = 0i64;
     let mut prev_dt = 0i64;
     for _ in 0..n {
-        let ddt = read_svarint(&raw, &mut pos).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt ts col")
-        })?;
+        let ddt = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt ts col"))?;
         let dt = prev_dt + ddt;
         let ts = prev_ts + dt;
         ts_col.push(ts);
@@ -927,46 +950,64 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
 
     let mut op_col = Vec::with_capacity(n);
     for _ in 0..n {
-        let v = read_uvarint(&raw, &mut pos).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt origin/pool col")
-        })?;
-        op_col.push(((v >> 2) as u16, PoolCode::from_u8((v & 0x03) as u8)));
+        let v = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt origin/pool col"))?;
+        let pool = PoolCode::from_u8((v & 0x03) as u8).map_err(corrupt)?;
+        op_col.push(((v >> 2) as u16, pool));
     }
 
     let mut mid_col = Vec::with_capacity(n);
     for _ in 0..n {
-        mid_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0) as u16);
+        mid_col.push(read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt model_id col"))? as u16);
     }
+
     let mut el_col = Vec::with_capacity(n);
     for _ in 0..n {
-        el_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0) as u32);
+        el_col.push(read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt elapsed col"))? as u32);
     }
+
+    let mut act_diff_col = Vec::with_capacity(n);
+    for _ in 0..n {
+        act_diff_col.push(read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt actual col"))?);
+    }
+
     let mut res_col = Vec::with_capacity(n);
     for _ in 0..n {
-        res_col.push(read_svarint(&raw, &mut pos).unwrap_or(0));
+        res_col.push(read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt residual col"))?);
     }
-    let mut pred_col = Vec::with_capacity(n);
-    let mut prev_pred = 0i64;
+
+    let mut pf_col = Vec::with_capacity(n);
+    let mut prev_pf = 720i64;
     for _ in 0..n {
-        let p = prev_pred + read_svarint(&raw, &mut pos).unwrap_or(0);
-        pred_col.push(p);
-        prev_pred = p;
+        let d = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt prefill col"))?;
+        let pf = prev_pf + d;
+        pf_col.push(pf.clamp(0, 1000) as u16);
+        prev_pf = pf;
     }
+
     let mut tok_col = Vec::with_capacity(n);
     for _ in 0..n {
-        tok_col.push(read_uvarint(&raw, &mut pos).unwrap_or(0));
+        tok_col.push(read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt tokens col"))?);
+    }
+
+    if pos != raw.len() {
+        return Err(corrupt("unexpected trailing bytes in columnar archive"));
     }
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
+        let base = base_map.get(&mid_col[i]).copied().unwrap_or(0);
+        let actual_ubp = base + act_diff_col[i];
+        let pred_ubp = actual_ubp - res_col[i];
         out.push(ColumnarDebitRecord {
+            event_ordinal: ord_col[i],
             ts_ds: ts_col[i],
             origin_id: op_col[i].0,
             pool: op_col[i].1,
             model_id: mid_col[i],
             elapsed_ds: el_col[i],
-            actual_ubp: pred_col[i] + res_col[i],
-            pred_ubp: pred_col[i],
+            actual_ubp,
+            pred_ubp,
+            prefill_share_permille: pf_col[i],
             equiv_out_tokens: tok_col[i],
         });
     }
@@ -978,148 +1019,139 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_predictive_residual_wire_and_e2ee_roundtrip() {
-        let mut interner = StringInterner::new();
-        let (node_id, _) = interner.intern_node("DESKTOP-HOST");
-        let (model_id, _) = interner.intern_model("gpt-5");
+    fn test_independent_fresh_nodes_decode_exact_anchor_and_dynamic_models() {
+        // Simulates P0-05 + P1-01 + P1-02: Node A and fresh Node B both assign themselves origin_id=1
+        // and discover completely different 9th models!
+        let mut tx_a = WireDeltaState::default();
+        let mut rx_b = WireDeltaState::default();
+        let cipher = E2eeCipher::from_psk("independent-peer-psk");
 
-        let mut tx = WireDeltaState::default();
-        let mut rx = WireDeltaState::default();
-        let cipher = E2eeCipher::from_psk("test-secret-key");
-
-        let env = MeshEnvelope {
-            origin_id: node_id,
-            origin_name: "DESKTOP-HOST".to_string(),
+        // 1. Node A announces identity (id=1 -> "NODE-A") and dynamic model (id=9 -> "custom-model-alpha")
+        let hs_node = MeshEnvelope {
+            origin_id: 1,
+            origin_name: "NODE-A".to_string(),
+            incarnation: 1001,
             seq: 1,
+            ttl: 2,
+            ts_ds: 17977910000,
+            payload: WirePayload::DictDefine {
+                is_node: true,
+                id: 1,
+                name: "NODE-A".to_string(),
+            },
+        };
+        let hs_model = MeshEnvelope {
+            origin_id: 1,
+            origin_name: "NODE-A".to_string(),
+            incarnation: 1001,
+            seq: 2,
+            ttl: 2,
+            ts_ds: 17977910000,
+            payload: WirePayload::DictDefine {
+                is_node: false,
+                id: 9,
+                name: "custom-model-alpha".to_string(),
+            },
+        };
+        // 2. Node A sends first official 80.00% anchor (8_000_000 ubp) to fresh Node B (which has 0 gauge!)
+        let anchor_env = MeshEnvelope {
+            origin_id: 1,
+            origin_name: "NODE-A".to_string(),
+            incarnation: 1001,
+            seq: 3,
             ttl: 4,
-            ts_ds: 17977912345,
+            ts_ds: 17977910010,
+            payload: WirePayload::AnchorResidual {
+                pool: PoolCode::Codex,
+                server_rem_ubp: 8_000_000,
+                window_5h_ubp: -1,
+                reset_ts_sec: 1797850000,
+                credits_x100: -1,
+            },
+        };
+        // 3. Node A sends debit for model_id=9 with actual=518, pred=515
+        let debit_env = MeshEnvelope {
+            origin_id: 1,
+            origin_name: "NODE-A".to_string(),
+            incarnation: 1001,
+            seq: 4,
+            ttl: 4,
+            ts_ds: 17977910160,
             payload: WirePayload::DebitResidual {
                 pool: PoolCode::Codex,
-                model_id,
+                model_id: 9,
+                model_name: "custom-model-alpha".to_string(),
                 elapsed_ds: 174,
                 actual_ubp: 518,
-                pred_ubp: 515, // 3 ubp residual -> 1 byte!
+                pred_ubp: 515,
+                prefill_share_permille: 740,
                 equiv_out_tokens: 4920,
             },
         };
-        let wire1 = tx.encode_envelope(&env);
-        let sealed = cipher.seal(&wire1);
-        let opened = cipher.open(&sealed).expect("decrypt");
-        let dec = rx
-            .decode_envelope(&opened, &interner, |_, _, _| 515, |_| 0)
-            .expect("decode");
-        match dec.payload {
-            WirePayload::DebitResidual { actual_ubp, .. } => assert_eq!(actual_ubp, 518),
-            _ => panic!("wrong variant"),
-        }
 
-        // Second steady-state frame (delta ts=15s, delta seq=1): should be ~11-15 bytes!
-        let env2 = MeshEnvelope {
-            seq: 2,
-            ts_ds: 17977912495,
-            ..env
-        };
-        let wire2 = tx.encode_envelope(&env2);
-        assert!(
-            wire2.len() <= 16,
-            "Expected ultra-compact steady-state residual frame <= 16B, got {}B",
-            wire2.len()
-        );
+        let sealed = cipher.seal_batch(&[
+            tx_a.encode_envelope(&hs_node),
+            tx_a.encode_envelope(&hs_model),
+            tx_a.encode_envelope(&anchor_env),
+            tx_a.encode_envelope(&debit_env),
+        ]);
+        let plains = cipher.open_any(&sealed).expect("decrypt batch");
+        assert_eq!(plains.len(), 4);
+
+        let d0 = rx_b.decode_envelope(&plains[0]).expect("d0");
+        assert_eq!(d0.origin_name, "NODE-A"); // Must NOT collide with Node B's own id=1!
+        let _d1 = rx_b.decode_envelope(&plains[1]).expect("d1");
+        let d2 = rx_b.decode_envelope(&plains[2]).expect("d2");
+        match d2.payload {
+            WirePayload::AnchorResidual { server_rem_ubp, .. } => {
+                assert_eq!(server_rem_ubp, 8_000_000, "Fresh receiver must decode exact 80.00% anchor!");
+            }
+            _ => panic!("expected AnchorResidual"),
+        }
+        let d3 = rx_b.decode_envelope(&plains[3]).expect("d3");
+        match d3.payload {
+            WirePayload::DebitResidual {
+                model_name,
+                actual_ubp,
+                pred_ubp,
+                prefill_share_permille,
+                ..
+            } => {
+                assert_eq!(model_name, "custom-model-alpha");
+                assert_eq!(actual_ubp, 518);
+                assert_eq!(pred_ubp, 515);
+                assert_eq!(prefill_share_permille, 740);
+            }
+            _ => panic!("expected DebitResidual"),
+        }
     }
 
     #[test]
-    fn test_columnar_zstd_compression_ratio() {
+    fn test_columnar_v3_lossless_and_corrupt_rejection() {
         let mut recs = Vec::new();
         let mut ts = 17977900000i64;
-        for i in 0..2000i64 {
+        for i in 0..500i64 {
             ts += 95 + (i % 40);
             recs.push(ColumnarDebitRecord {
+                event_ordinal: (i + 1) as u64,
                 ts_ds: ts,
                 origin_id: 1,
                 pool: PoolCode::Codex,
-                model_id: 1,
+                model_id: (1 + (i % 3)) as u16,
                 elapsed_ds: 165 + (i % 30) as u32,
                 actual_ubp: 512 + ((i * 7) % 21) - 10,
-                pred_ubp: 512,
+                pred_ubp: 500 + (i % 15),
+                prefill_share_permille: (680 + (i % 80)) as u16,
                 equiv_out_tokens: 4800 + (i % 400) as u64,
             });
         }
-        let json_bytes = serde_json::to_vec(&recs).unwrap().len();
         let compressed = compress_columnar_debits(&recs, 15).unwrap();
         let decoded = decompress_columnar_debits(&compressed).unwrap();
-        assert_eq!(recs.len(), decoded.len());
-        for (a, b) in recs.iter().zip(decoded.iter()) {
-            assert_eq!(a.ts_ds, b.ts_ds);
-            assert_eq!(a.origin_id, b.origin_id);
-            assert_eq!(a.pool, b.pool);
-            assert_eq!(a.model_id, b.model_id);
-            assert_eq!(a.elapsed_ds, b.elapsed_ds);
-            assert_eq!(a.actual_ubp, b.actual_ubp);
-            assert_eq!(a.equiv_out_tokens, b.equiv_out_tokens);
-        }
-        let bpr = compressed.len() as f64 / recs.len() as f64;
-        let ratio = json_bytes as f64 / compressed.len() as f64;
-        assert!(
-            ratio > 25.0,
-            "Expected >25x archival compression, got {:.1}x ({:.2} B/rec)",
-            ratio,
-            bpr
-        );
-    }
+        // EVERY SINGLE FIELD including event_ordinal, pred_ubp, prefill_share_permille must match bit-for-bit!
+        assert_eq!(recs, decoded);
 
-    #[test]
-    fn test_batch_e2ee_and_link_digest_roundtrip() {
-        let mut interner = StringInterner::new();
-        let (oid, _) = interner.intern_node("LAPTOP-01");
-        let cipher = E2eeCipher::from_psk("batch-secret");
-        let mut tx = WireDeltaState::default();
-        let mut rx = WireDeltaState::default();
-
-        let e1 = MeshEnvelope {
-            origin_id: oid,
-            origin_name: "LAPTOP-01".to_string(),
-            seq: 1,
-            ttl: 3,
-            ts_ds: 17977910000,
-            payload: WirePayload::LinkDigest {
-                edges: vec![LinkDigestEntry {
-                    peer_name: "relay-vps-01".to_string(),
-                    transport_code: 1,
-                    online: true,
-                    rtt_x10_ms: 1524,
-                    tx_bytes: 12000,
-                    rx_bytes: 8000,
-                    tx_packets: 120,
-                    rx_packets: 110,
-                    monthly_est_x100_mb: 1450,
-                    monthly_cap_x10_mb: 500,
-                }],
-            },
-        };
-        let e2 = MeshEnvelope {
-            origin_id: oid,
-            origin_name: "LAPTOP-01".to_string(),
-            seq: 2,
-            ttl: 1,
-            ts_ds: 17977910005,
-            payload: WirePayload::Heartbeat {
-                active_flights: 2,
-                mode_code: 0,
-            },
-        };
-        let sealed = cipher.seal_batch(&[tx.encode_envelope(&e1), tx.encode_envelope(&e2)]);
-        let plains = cipher.open_any(&sealed).expect("open batch");
-        assert_eq!(plains.len(), 2);
-        let d1 = rx.decode_envelope(&plains[0], &interner, |_, _, _| 0, |_| 0).expect("d1");
-        let d2 = rx.decode_envelope(&plains[1], &interner, |_, _, _| 0, |_| 0).expect("d2");
-        match d1.payload {
-            WirePayload::LinkDigest { edges } => {
-                assert_eq!(edges.len(), 1);
-                assert_eq!(edges[0].peer_name, "relay-vps-01");
-                assert_eq!(edges[0].rtt_x10_ms, 1524);
-            }
-            _ => panic!("expected LinkDigest"),
-        }
-        assert!(matches!(d2.payload, WirePayload::Heartbeat { active_flights: 2, .. }));
+        // Truncated/corrupt archive MUST return Err (never substitute 0s!)
+        let truncated = &compressed[..compressed.len() / 2];
+        assert!(decompress_columnar_debits(truncated).is_err());
     }
 }

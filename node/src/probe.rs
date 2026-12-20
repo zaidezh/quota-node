@@ -27,11 +27,33 @@ const FORBIDDEN_FILES: &[&str] = &["auth.json", ".credentials.json", "cookies", 
 #[derive(Default)]
 struct TailCursor {
     offset: u64,
+    /// Incomplete-line byte buffer so partial JSONL writes never lose events (P1-10!)
+    pending_bytes: Vec<u8>,
     model: String,
     last_ev_type: String,
     last_has_tools: bool,
     last_ev_ts: f64,
     prev_step_ts: f64,
+    /// Stable flight start timestamp (never reset on subsequent activity! P1-28)
+    flight_started_at: f64,
+}
+
+/// Extract only complete `\n`-terminated UTF-8 lines, buffering any trailing partial line in `cur.pending_bytes`!
+fn extract_complete_lines(chunk: &[u8], pending: &mut Vec<u8>) -> Vec<String> {
+    pending.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = pending.drain(..=nl).collect();
+        let s = String::from_utf8_lossy(&line_bytes).trim().to_string();
+        if !s.is_empty() {
+            lines.push(s);
+        }
+    }
+    // Safety cap against pathological non-newline binary files
+    if pending.len() > 2 * 1024 * 1024 {
+        pending.clear();
+    }
+    lines
 }
 
 fn now_unix() -> f64 {
@@ -221,19 +243,38 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                 .unwrap_or(0.0);
 
             let is_codex = fname.starts_with("rollout-") && fname.ends_with(".jsonl");
-            let cur = cursors.entry(path.clone()).or_insert_with(|| TailCursor {
-                offset: 0, // Brand-new file discovered live -> read from byte 0!
-                model: if is_codex {
-                    "gpt-5".to_string()
+            let boot_unix = state.read().await.boot_unix;
+            let cur = cursors.entry(path.clone()).or_insert_with(|| {
+                // P0-04: If an old conversation file (>48h/24h old) is reopened after boot, do NOT replay
+                // its pre-boot history from byte 0 as present-day usage!
+                let created_before_boot = meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs_f64() < boot_unix - 10.0)
+                    .unwrap_or(size > 4096);
+                let init_offset = if created_before_boot && size > 65536 {
+                    // Start near tail (skip old pre-boot history; parse_codex_lines also enforces ev_ts >= boot_unix - 120)
+                    size.saturating_sub(32768)
                 } else {
-                    "gemini-2.5-pro".to_string()
-                },
-                last_ev_ts: now_u,
-                ..Default::default()
+                    0
+                };
+                TailCursor {
+                    offset: init_offset,
+                    model: if is_codex {
+                        "gpt-5".to_string()
+                    } else {
+                        "gemini-2.5-pro".to_string()
+                    },
+                    last_ev_ts: now_u,
+                    flight_started_at: now_u,
+                    ..Default::default()
+                }
             });
 
             if size < cur.offset {
                 cur.offset = 0;
+                cur.pending_bytes.clear();
             }
             if size > cur.offset {
                 if let Ok(mut fh) = File::open(&path) {
@@ -242,12 +283,14 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                         if fh.read_to_end(&mut buf).is_ok() {
                             bytes_read_batch += buf.len() as u64;
                             cur.offset += buf.len() as u64;
-                            let text = String::from_utf8_lossy(&buf);
-                            let mut st = state.write().await;
-                            if is_codex {
-                                parse_codex_lines(&text, cur, now_u, &mut st);
-                            } else {
-                                parse_agy_lines(&text, cur, now_u, &mut st);
+                            let lines = extract_complete_lines(&buf, &mut cur.pending_bytes);
+                            if !lines.is_empty() {
+                                let mut st = state.write().await;
+                                if is_codex {
+                                    parse_codex_lines(&lines, cur, now_u, boot_unix, &mut st);
+                                } else {
+                                    parse_agy_lines(&lines, cur, now_u, boot_unix, &mut st);
+                                }
                             }
                         }
                     }
@@ -261,6 +304,9 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                 let open = cur.last_ev_type != "event_msg:task_complete"
                     && cur.last_ev_type != "event_msg:turn_aborted";
                 if open && (0.0..=35.0).contains(&age) {
+                    if cur.flight_started_at <= 0.0 || now_u - cur.flight_started_at > 600.0 {
+                        cur.flight_started_at = latest_act;
+                    }
                     let self_node = state.read().await.config.node_id.clone();
                     new_flights.push(ActiveFlight {
                         flight_id: format!("local:codex:{}", fname),
@@ -269,11 +315,13 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                         pool: PoolCode::Codex,
                         channel: "codex".to_string(),
                         model: cur.model.clone(),
-                        started_at: latest_act,
+                        started_at: cur.flight_started_at,
                         last_seen: now_u,
                         inferring: true,
                     });
                     next_active_files.push(path);
+                } else {
+                    cur.flight_started_at = 0.0;
                 }
             } else {
                 let turn_open = matches!(
@@ -286,6 +334,9 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                 );
                 let limit = if turn_open { 35.0 } else { 3.0 };
                 if (0.0..=limit).contains(&age) {
+                    if cur.flight_started_at <= 0.0 || now_u - cur.flight_started_at > 600.0 {
+                        cur.flight_started_at = latest_act;
+                    }
                     let pool = PoolCode::from_channel_and_model("agy", &cur.model);
                     let self_node = state.read().await.config.node_id.clone();
                     new_flights.push(ActiveFlight {
@@ -295,11 +346,13 @@ pub async fn run_probe_loop(state: Arc<RwLock<NodeState>>, mut force_rx: mpsc::R
                         pool,
                         channel: "agy".to_string(),
                         model: cur.model.clone(),
-                        started_at: latest_act,
+                        started_at: cur.flight_started_at,
                         last_seen: now_u,
                         inferring,
                     });
                     next_active_files.push(path);
+                } else {
+                    cur.flight_started_at = 0.0;
                 }
             }
         }
@@ -406,8 +459,8 @@ fn seed_dir_eof(
     }
 }
 
-fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut NodeState) {
-    for line in text.lines() {
+fn parse_codex_lines(lines: &[String], cur: &mut TailCursor, now_u: f64, boot_unix: f64, st: &mut NodeState) {
+    for line in lines {
         let s = line.trim();
         if !s.starts_with('{') {
             continue;
@@ -426,11 +479,11 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
         } else {
             format!("{ot}:{pt}")
         };
-        if let Some(ts) = obj
+        let ev_ts_opt = obj
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(parse_iso_ts)
-        {
+            .and_then(parse_iso_ts);
+        if let Some(ts) = ev_ts_opt {
             if ts > cur.last_ev_ts {
                 cur.last_ev_ts = ts;
             }
@@ -440,6 +493,11 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
                 cur.model = m.to_string();
             }
         } else if ot == "event_msg" && pt == "token_count" {
+            // P0-04: Skip historical pre-boot records when reopening an older conversation file!
+            let ev_t = ev_ts_opt.unwrap_or(now_u);
+            if ev_ts_opt.is_some() && ev_t < boot_unix - 120.0 {
+                continue;
+            }
             // Check embedded official Codex rate_limits (0-network passive anchor!)
             if let Some(rl) = pl.and_then(|p| p.get("rate_limits")) {
                 if let Some(sec) = rl.get("secondary") {
@@ -458,7 +516,8 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
                         let self_node = st.config.node_id.clone();
                         st.record_anchor(
                             AnchorRecord {
-                                ts_sec: now_u,
+                                event_ordinal: 0,
+                                ts_sec: ev_t,
                                 pool: PoolCode::Codex,
                                 rem_pct,
                                 server_rem_int: Some(rem_pct.round()),
@@ -468,6 +527,7 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
                                 credits,
                                 origin_node: self_node,
                             },
+                            true,
                             true,
                         );
                     }
@@ -489,14 +549,14 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
                     let pre_eout = 0.16 * uncached as f64 + 0.02 * ca_t as f64;
                     let share_pm = ((pre_eout / eout.max(1.0)) * 1000.0).round() as i64;
                     let dt = if cur.prev_step_ts > 0.0 {
-                        (now_u - cur.prev_step_ts).clamp(1.5, 90.0)
+                        (ev_t - cur.prev_step_ts).clamp(1.5, 90.0)
                     } else {
                         12.0
                     };
-                    cur.prev_step_ts = now_u;
-                    cur.last_ev_ts = now_u;
+                    cur.prev_step_ts = ev_t;
+                    cur.last_ev_ts = ev_t;
                     st.record_local_debit(
-                        now_u,
+                        ev_t,
                         PoolCode::Codex,
                         &cur.model,
                         eout.round() as u64,
@@ -509,8 +569,8 @@ fn parse_codex_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut Node
     }
 }
 
-fn parse_agy_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut NodeState) {
-    for line in text.lines() {
+fn parse_agy_lines(lines: &[String], cur: &mut TailCursor, now_u: f64, boot_unix: f64, st: &mut NodeState) {
+    for line in lines {
         let s = line.trim();
         if !s.starts_with('{') {
             continue;
@@ -530,6 +590,16 @@ fn parse_agy_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut NodeSt
         }
         cur.last_ev_ts = now_u;
         if lt == "PLANNER_RESPONSE" {
+            let ev_t_opt = obj
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .and_then(parse_iso_ts);
+            // P0-04: Skip pre-boot historical responses when reopening an old transcript!
+            if let Some(ev_t) = ev_t_opt {
+                if ev_t < boot_unix - 120.0 {
+                    continue;
+                }
+            }
             let in_u = obj.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
             let ca = obj
                 .get("cache_read_tokens")
@@ -540,12 +610,7 @@ fn parse_agy_lines(text: &str, cur: &mut TailCursor, now_u: f64, st: &mut NodeSt
                 let eout = ou as f64 + 0.16 * in_u as f64 + 0.02 * ca as f64;
                 let pre_eout = 0.16 * in_u as f64 + 0.02 * ca as f64;
                 let share_pm = ((pre_eout / eout.max(1.0)) * 1000.0).round() as i64;
-                // created_at is step START time -> elapsed = now_u - created_at; record checkout at observed_t = now_u!
-                let ev_t = obj
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_iso_ts)
-                    .unwrap_or(now_u - 12.0);
+                let ev_t = ev_t_opt.unwrap_or(now_u - 12.0);
                 let dt = (now_u - ev_t).clamp(1.5, 120.0);
                 cur.prev_step_ts = now_u;
                 let pool = PoolCode::from_channel_and_model("agy", &cur.model);
@@ -649,6 +714,7 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
     if let Some((pct, rt_str, rt_sec)) = gem_w {
         st.record_anchor(
             AnchorRecord {
+                event_ordinal: 0,
                 ts_sec: now_u2,
                 pool: PoolCode::Gemini,
                 rem_pct: pct,
@@ -660,11 +726,13 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
                 origin_node: self_node.clone(),
             },
             true,
+            true,
         );
     }
     if let Some((pct, rt_str, rt_sec)) = cld_w {
         st.record_anchor(
             AnchorRecord {
+                event_ordinal: 0,
                 ts_sec: now_u2,
                 pool: PoolCode::Claude,
                 rem_pct: pct,
@@ -676,7 +744,28 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
                 origin_node: self_node,
             },
             true,
+            true,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_partial_jsonl_line_buffering() {
+        let mut pending = Vec::new();
+        // First write is split mid-JSON without newline
+        let l1 = extract_complete_lines(br#"{"type":"event_msg","val":1"#, &mut pending);
+        assert!(l1.is_empty());
+        // Second write completes the first line and starts a second partial line
+        let l2 = extract_complete_lines(b"}\n{\"type\":\"second\"", &mut pending);
+        assert_eq!(l2, vec![r#"{"type":"event_msg","val":1}"#]);
+        // Third write finishes the second line
+        let l3 = extract_complete_lines(b",\"ok\":true}\n", &mut pending);
+        assert_eq!(l3, vec![r#"{"type":"second","ok":true}"#]);
+        assert!(pending.is_empty());
     }
 }
 

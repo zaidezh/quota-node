@@ -139,7 +139,10 @@ impl Default for NodeConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "quota-node".to_string());
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("quota-node-{}", &generate_random_psk()[..8]));
         let data_dir = default_data_dir().to_string_lossy().to_string();
         Self {
             node_id: host.clone(),
@@ -227,15 +230,31 @@ pub fn default_config_path() -> PathBuf {
     default_data_dir().join("node.toml")
 }
 
-pub fn load_or_create_config(path: &Path) -> NodeConfig {
-    if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(cfg) = toml::from_str::<NodeConfig>(&raw) {
-            return cfg;
+/// Loads an existing config strictly; ONLY creates defaults if the file does not exist (`NotFound`).
+/// Malformed TOML or unreadable files are NEVER overwritten!
+pub fn load_or_create_config(path: &Path) -> Result<NodeConfig, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => toml::from_str::<NodeConfig>(&raw).map_err(|e| {
+            format!(
+                "Invalid TOML in '{}' ({e}). Original file was preserved untouched.",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = NodeConfig::default();
+            save_config(path, &cfg).map_err(|se| {
+                format!(
+                    "Failed to create default config at '{}': {se}",
+                    path.display()
+                )
+            })?;
+            Ok(cfg)
         }
+        Err(e) => Err(format!(
+            "Failed to read config '{}': {e}",
+            path.display()
+        )),
     }
-    let cfg = NodeConfig::default();
-    let _ = save_config(path, &cfg);
-    cfg
 }
 
 pub fn save_config(path: &Path, cfg: &NodeConfig) -> std::io::Result<()> {
@@ -245,7 +264,32 @@ pub fn save_config(path: &Path, cfg: &NodeConfig) -> std::io::Result<()> {
     let text = toml::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text)?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_data()?;
+    }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_malformed_config_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("qnode_cfg_test_{}", &generate_random_psk()[..8]));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("node.toml");
+        let broken = "node_id = \"my-node\"\nlinks = [broken_toml\n";
+        fs::write(&p, broken).unwrap();
+
+        let res = load_or_create_config(&p);
+        assert!(res.is_err(), "Malformed config must return Err");
+        let after = fs::read_to_string(&p).unwrap();
+        assert_eq!(after, broken, "Malformed config file must be preserved byte-for-byte");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

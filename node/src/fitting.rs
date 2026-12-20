@@ -14,28 +14,42 @@ use std::collections::HashMap;
 pub const UBP_PER_BP: i64 = 1000;
 pub const UBP_PER_PCT: i64 = 100_000;
 
+/// Per-origin grow-only sufficient stats (element-wise max on step_count = true associative/commutative/idempotent CRDT!)
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OriginFitStats {
+    pub step_count: u64,
+    pub sum_prefill_ubp: i64,
+    pub sum_decode_ubp_per_s: i64,
+    pub sum_dt_ds: u64,
+}
+
 /// CRDT-mergeable per-model profile (fixed-point integer arithmetic for bit-exact cross-OS determinism!)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelFitProfile {
     pub model: String,
     pub short_name: String,
     pub pool: PoolCode,
-    /// Additive CRDT sufficient statistics for intra-step Prefill+Decode curve
+    /// Prior weight & prior values kept strictly separate from observed_samples (P2-12)
+    pub prior_weight: u64,
+    pub prior_prefill_ubp: i64,
+    pub prior_decode_ubp_per_s: i64,
+    pub prior_dt_ds: u64,
+    /// Origin-indexed G-Counter sufficient statistics (guarantees associativity, commutativity, idempotence!)
+    pub by_origin: HashMap<String, OriginFitStats>,
+    /// Observed step count across all origins (excludes prior_weight)
     pub step_count: u64,
     pub sum_prefill_ubp: i64,
     pub sum_decode_ubp_per_s: i64,
     pub sum_dt_ds: u64,
-    /// Active fixed-point curve parameters (used identically by encoder & decoder!)
+    /// Active fixed-point curve parameters
     pub prefill_ubp: i64,
     pub decode_ubp_per_s: i64,
     pub mean_dt_ds: u64,
-    /// Single-price kappa: micro-basis-points per 1,000 equiv_out_tokens (100_000 ubp/ktok = 100 bp/ktok = 1%/ktok)
-    /// Example: flagship model kappa ~ 0.105 bp/ktok = 105 ubp/ktok
+    /// Single-price kappa: milli-bp per 1,000 equiv_out_tokens
     pub kappa_ubp_per_ktok: i64,
     pub kappa_weight: u64,
-    /// "seeded" | "calibrating" | "locked"
+    /// "calibrating" | "locked"
     pub status: String,
-    /// Cumulative residual telemetry (for codec & fitting diagnostics)
     pub abs_residual_sum_ubp: u64,
     pub residual_samples: u64,
 }
@@ -61,21 +75,26 @@ impl ModelFitProfile {
         let dec_u = (decode_bps * UBP_PER_BP as f64).round() as i64;
         let dt_ds = (mean_dt * 10.0_f64).round() as u64;
         let kap_u = (kappa_bp_per_ktok * UBP_PER_BP as f64).round() as i64;
-        let init_n = if seeded { 8u64 } else { 2u64 };
+        let init_n = if seeded { 4u64 } else { 2u64 };
 
         Self {
             model: model.to_string(),
             short_name: auto_short_model_name(model),
             pool,
-            step_count: init_n,
-            sum_prefill_ubp: pre_u * init_n as i64,
-            sum_decode_ubp_per_s: dec_u * init_n as i64,
-            sum_dt_ds: dt_ds * init_n,
+            prior_weight: init_n,
+            prior_prefill_ubp: pre_u,
+            prior_decode_ubp_per_s: dec_u,
+            prior_dt_ds: dt_ds,
+            by_origin: HashMap::new(),
+            step_count: 0,
+            sum_prefill_ubp: 0,
+            sum_decode_ubp_per_s: 0,
+            sum_dt_ds: 0,
             prefill_ubp: pre_u,
             decode_ubp_per_s: dec_u,
             mean_dt_ds: dt_ds,
             kappa_ubp_per_ktok: kap_u,
-            kappa_weight: if seeded { 6 } else { 1 },
+            kappa_weight: if seeded { 4 } else { 1 },
             status: if seeded {
                 "locked".to_string()
             } else {
@@ -121,8 +140,14 @@ impl ModelFitProfile {
         (prefill_rate_bps + decode_rate_bps) * 36.0
     }
 
-    /// Deterministic fixed-point online observation update (Prefill+Decode split)
-    pub fn observe_step(&mut self, actual_ubp: i64, elapsed_ds: u32, prefill_share_permille: i64) {
+    /// Deterministic fixed-point online observation update keyed by origin (P1-06 + P2-12)
+    pub fn observe_step_for_origin(
+        &mut self,
+        origin: &str,
+        actual_ubp: i64,
+        elapsed_ds: u32,
+        prefill_share_permille: i64,
+    ) {
         let pred = self.predict_step_ubp(elapsed_ds);
         let err = (actual_ubp - pred).unsigned_abs();
         self.abs_residual_sum_ubp = self.abs_residual_sum_ubp.saturating_add(err);
@@ -134,70 +159,53 @@ impl ModelFitProfile {
         let dec_obs_total = (actual_ubp - pre_obs).max(0);
         let dec_obs_per_s = (dec_obs_total * 10) / (dt_ds as i64).max(1);
 
-        // Exponential cap on sufficient statistics window (max effective weight 64 so model adapts to regime shifts!)
-        if self.step_count >= 64 {
-            self.step_count = 48;
-            self.sum_prefill_ubp = self.prefill_ubp * 48;
-            self.sum_decode_ubp_per_s = self.decode_ubp_per_s * 48;
-            self.sum_dt_ds = self.mean_dt_ds * 48;
-        }
-        self.step_count += 1;
-        self.sum_prefill_ubp += pre_obs;
-        self.sum_decode_ubp_per_s += dec_obs_per_s;
-        self.sum_dt_ds += dt_ds;
+        let entry = self.by_origin.entry(origin.to_string()).or_default();
+        entry.step_count = entry.step_count.saturating_add(1);
+        entry.sum_prefill_ubp = entry.sum_prefill_ubp.saturating_add(pre_obs);
+        entry.sum_decode_ubp_per_s = entry.sum_decode_ubp_per_s.saturating_add(dec_obs_per_s);
+        entry.sum_dt_ds = entry.sum_dt_ds.saturating_add(dt_ds);
         self.recompute_means();
     }
 
-    /// Commutative, associative CRDT merge of remote sufficient statistics after offline partition!
-    pub fn merge_crdt(
-        &mut self,
-        remote_n: u64,
-        remote_sum_pre: i64,
-        remote_sum_dec: i64,
-        remote_sum_dt: u64,
-        remote_kappa: i64,
-        remote_kw: u64,
-    ) {
-        if remote_n > 0 {
-            let total_n = self.step_count.saturating_add(remote_n).max(1);
-            let combined_pre = self.sum_prefill_ubp.saturating_add(remote_sum_pre);
-            let combined_dec = self.sum_decode_ubp_per_s.saturating_add(remote_sum_dec);
-            let combined_dt = self.sum_dt_ds.saturating_add(remote_sum_dt);
-            if total_n > 96 {
-                // Re-normalize to bounded window preserving exact blended ratio
-                self.prefill_ubp = combined_pre / total_n as i64;
-                self.decode_ubp_per_s = combined_dec / total_n as i64;
-                self.mean_dt_ds = combined_dt / total_n;
-                self.step_count = 64;
-                self.sum_prefill_ubp = self.prefill_ubp * 64;
-                self.sum_decode_ubp_per_s = self.decode_ubp_per_s * 64;
-                self.sum_dt_ds = self.mean_dt_ds * 64;
-            } else {
-                self.step_count = total_n;
-                self.sum_prefill_ubp = combined_pre;
-                self.sum_decode_ubp_per_s = combined_dec;
-                self.sum_dt_ds = combined_dt;
-                self.recompute_means();
-            }
+    /// True join-semilattice CRDT merge (commutative, associative, AND idempotent!)
+    pub fn merge_origin_crdt(&mut self, origin: &str, remote: OriginFitStats) {
+        let entry = self.by_origin.entry(origin.to_string()).or_default();
+        if remote.step_count > entry.step_count {
+            *entry = remote;
         }
-        if remote_kw > 0 && remote_kappa > 0 {
-            let tot_w = self.kappa_weight.saturating_add(remote_kw).max(1);
-            let blended = ((self.kappa_ubp_per_ktok as i128 * self.kappa_weight as i128)
-                + (remote_kappa as i128 * remote_kw as i128))
-                / tot_w as i128;
-            self.kappa_ubp_per_ktok = blended.clamp(10, 5000) as i64;
-            self.kappa_weight = tot_w.min(64);
-            if self.kappa_weight >= 4 {
-                self.status = "locked".to_string();
-            }
+        self.recompute_means();
+    }
+
+    pub fn merge_profile_crdt(&mut self, other: &ModelFitProfile) {
+        for (orig, st) in &other.by_origin {
+            self.merge_origin_crdt(orig, st.clone());
         }
     }
 
     fn recompute_means(&mut self) {
-        let n = self.step_count.max(1) as i64;
-        self.prefill_ubp = (self.sum_prefill_ubp / n).clamp(10, 50_000);
-        self.decode_ubp_per_s = (self.sum_decode_ubp_per_s / n).clamp(1, 5_000);
-        self.mean_dt_ds = (self.sum_dt_ds / self.step_count.max(1)).clamp(15, 900);
+        let mut obs_n = 0u64;
+        let mut obs_pre = 0i128;
+        let mut obs_dec = 0i128;
+        let mut obs_dt = 0u128;
+        for st in self.by_origin.values() {
+            obs_n = obs_n.saturating_add(st.step_count);
+            obs_pre += st.sum_prefill_ubp as i128;
+            obs_dec += st.sum_decode_ubp_per_s as i128;
+            obs_dt += st.sum_dt_ds as u128;
+        }
+        self.step_count = obs_n;
+        self.sum_prefill_ubp = obs_pre.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        self.sum_decode_ubp_per_s = obs_dec.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        self.sum_dt_ds = obs_dt.min(u64::MAX as u128) as u64;
+
+        let tot_n = obs_n.saturating_add(self.prior_weight).max(1) as i128;
+        let tot_pre = obs_pre + (self.prior_prefill_ubp as i128 * self.prior_weight as i128);
+        let tot_dec = obs_dec + (self.prior_decode_ubp_per_s as i128 * self.prior_weight as i128);
+        let tot_dt = obs_dt + (self.prior_dt_ds as u128 * self.prior_weight as u128);
+
+        self.prefill_ubp = ((tot_pre / tot_n) as i64).clamp(10, 50_000);
+        self.decode_ubp_per_s = ((tot_dec / tot_n) as i64).clamp(1, 5_000);
+        self.mean_dt_ds = ((tot_dt / tot_n as u128) as u64).clamp(15, 900);
         if self.step_count >= 5 && self.status == "calibrating" && self.kappa_weight >= 3 {
             self.status = "locked".to_string();
         }
@@ -311,6 +319,7 @@ impl ConsensusFitter {
 
     pub fn observe_step_and_record_residual(
         &mut self,
+        origin: &str,
         model: &str,
         pool: PoolCode,
         actual_ubp: i64,
@@ -335,7 +344,7 @@ impl ConsensusFitter {
             } else {
                 5
             };
-            prof.observe_step(actual_ubp, elapsed_ds, prefill_share_permille);
+            prof.observe_step_for_origin(origin, actual_ubp, elapsed_ds, prefill_share_permille);
             (residual, b)
         };
         self.residual_hist[b] += 1;
@@ -427,23 +436,39 @@ mod tests {
     }
 
     #[test]
-    fn test_crdt_merge_commutativity_and_new_model_calibration() {
+    fn test_crdt_associativity_commutativity_idempotence_and_calibration() {
         let mut a = ModelFitProfile::from_prior("gpt-7.0-nova", PoolCode::Codex);
         let mut b = ModelFitProfile::from_prior("gpt-7.0-nova", PoolCode::Codex);
-        a.observe_step(620, 150, 750);
-        b.observe_step(580, 140, 750);
+        let mut c = ModelFitProfile::from_prior("gpt-7.0-nova", PoolCode::Codex);
+        for _ in 0..80 {
+            a.observe_step_for_origin("node-a", 1000, 150, 750);
+            b.observe_step_for_origin("node-b", 3000, 150, 750);
+            c.observe_step_for_origin("node-c", 5000, 150, 750);
+        }
 
-        let mut ab = a.clone();
-        ab.merge_crdt(b.step_count, b.sum_prefill_ubp, b.sum_decode_ubp_per_s, b.sum_dt_ds, b.kappa_ubp_per_ktok, b.kappa_weight);
-        let mut ba = b.clone();
-        ba.merge_crdt(a.step_count, a.sum_prefill_ubp, a.sum_decode_ubp_per_s, a.sum_dt_ds, a.kappa_ubp_per_ktok, a.kappa_weight);
-        assert_eq!(ab.prefill_ubp, ba.prefill_ubp);
-        assert_eq!(ab.decode_ubp_per_s, ba.decode_ubp_per_s);
+        // Associativity: (A merge B) merge C == A merge (B merge C) even with >64 steps per node!
+        let mut ab_c = a.clone();
+        ab_c.merge_profile_crdt(&b);
+        ab_c.merge_profile_crdt(&c);
+
+        let mut bc = b.clone();
+        bc.merge_profile_crdt(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge_profile_crdt(&bc);
+
+        assert_eq!(ab_c.prefill_ubp, a_bc.prefill_ubp);
+        assert_eq!(ab_c.decode_ubp_per_s, a_bc.decode_ubp_per_s);
+        assert_eq!(ab_c.step_count, a_bc.step_count);
+
+        // Idempotence: merging A into ab_c again changes NOTHING!
+        let before = (ab_c.prefill_ubp, ab_c.decode_ubp_per_s, ab_c.step_count);
+        ab_c.merge_profile_crdt(&a);
+        assert_eq!((ab_c.prefill_ubp, ab_c.decode_ubp_per_s, ab_c.step_count), before);
 
         // Multi-machine concurrent calibration converges new model kappa
         let mut fitter = ConsensusFitter::default();
         let mut map = HashMap::new();
-        map.insert("gpt-7.0-nova".to_string(), 100.0); // 100 ktok -> true kappa 200 ubp/ktok -> 20_000 ubp
+        map.insert("gpt-7.0-nova".to_string(), 100.0);
         for _ in 0..8 {
             fitter.reconcile_causal_window(PoolCode::Codex, &map, 20_000);
         }

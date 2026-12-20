@@ -12,7 +12,7 @@ use crate::config::{default_config_path, load_or_create_config, NodeRole};
 use crate::mesh::{run_mesh_supervisor, run_stdio_peer_loop};
 use crate::probe::run_probe_loop;
 use crate::state::NodeState;
-use crate::storage::AppendOnlyStore;
+use crate::storage::{AppendOnlyStore, WalEvent};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +31,7 @@ async fn main() {
     let mut cfg_path = default_config_path();
     let mut stdio_peer_mode = false;
     let mut http_bind_override: Option<String> = None;
+    let mut data_dir_override: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -42,6 +43,10 @@ async fn main() {
                 http_bind_override = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir_override = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--stdio-peer" | "--stdio-relay" => {
                 stdio_peer_mode = true;
                 i += 1;
@@ -50,59 +55,89 @@ async fn main() {
         }
     }
 
-    let mut cfg = load_or_create_config(&cfg_path);
+    // P0-03: Strict config loading — never overwrite a malformed node.toml!
+    let mut cfg = match load_or_create_config(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[quota-node] FATAL: {e}");
+            std::process::exit(2);
+        }
+    };
     if let Some(hb) = http_bind_override {
         cfg.api_bind = hb;
     }
+    if let Some(dd) = data_dir_override {
+        cfg.data_dir = dd;
+    }
+
     let now_u = now_unix();
-    let store = AppendOnlyStore::open(&cfg.data_path(), now_u);
+    // P1-14: Single-writer exclusive lock on data_dir (prevents daemon + --stdio-peer from corrupting same WAL!)
+    let store = match AppendOnlyStore::open(&cfg.data_path(), now_u, true) {
+        Ok(s) => s,
+        Err(e) => {
+            if stdio_peer_mode {
+                // If daemon already owns data_dir, run ephemeral isolated peer store so SSH tunnel still works safely!
+                let ephem = std::env::temp_dir().join(format!("quota-node-stdio-{}", std::process::id()));
+                eprintln!(
+                    "[quota-node] primary data_dir busy ({e}); using isolated stdio peer store at {}",
+                    ephem.display()
+                );
+                AppendOnlyStore::open(&ephem, now_u, true).unwrap_or_else(|e2| {
+                    eprintln!("[quota-node] FATAL: failed to open stdio store: {e2}");
+                    std::process::exit(3);
+                })
+            } else {
+                eprintln!("[quota-node] FATAL: data_dir lock failed ({e})");
+                std::process::exit(3);
+            }
+        }
+    };
+
     let mut node_state = NodeState::new(cfg.clone(), store, now_u);
 
-    // 1. Replay append-only WAL & compressed columnar Zstd archives in strict chronological order!
-    let (mut wal_debits, mut wal_anchors) = node_state.store.replay_all(&mut node_state.interner);
-    wal_anchors.sort_by(|a, b| a.ts_sec.partial_cmp(&b.ts_sec).unwrap_or(std::cmp::Ordering::Equal));
-    wal_debits.sort_by_key(|d| d.ts_ds);
-    let mut ai = 0usize;
-    let mut di = 0usize;
-    while ai < wal_anchors.len() || di < wal_debits.len() {
-        let take_anchor = match (wal_anchors.get(ai), wal_debits.get(di)) {
-            (Some(a), Some(d)) => a.ts_sec <= (d.ts_ds as f64 / 10.0),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if take_anchor {
-            let a = wal_anchors[ai].clone();
-            ai += 1;
-            node_state.record_anchor(a, false);
-        } else {
-            let d = wal_debits[di].clone();
-            di += 1;
-            let m = node_state.interner.model_name(d.model_id);
-            let o = node_state.interner.node_name(d.origin_id);
-            let is_loc = o == node_state.config.node_id;
-            node_state.apply_debit_to_ram(
-                d.ts_ds as f64 / 10.0,
-                &o,
-                is_loc,
-                d.pool,
-                &m,
-                d.actual_ubp,
-                d.pred_ubp,
-                d.actual_ubp - d.pred_ubp,
-                d.equiv_out_tokens,
-                d.elapsed_ds as f64 / 10.0,
-            );
+    // P0-01 + P0-02 + P0-06 + P1-07: Replay unified CRC32-verified ordinal-ordered event stream
+    // AND re-run online fitting on replayed debits so model parameters match across restarts!
+    let ordered_events = node_state.store.replay_all_ordered(&mut node_state.interner);
+    for ev in ordered_events {
+        match ev {
+            WalEvent::Anchor(a) => {
+                node_state.record_anchor(a, false, false);
+            }
+            WalEvent::Debit(d) => {
+                let m = node_state.interner.model_name(d.model_id);
+                let o = node_state.interner.node_name(d.origin_id);
+                let is_loc = o == node_state.config.node_id;
+                node_state.fitter.observe_step_and_record_residual(
+                    &o,
+                    &m,
+                    d.pool,
+                    d.actual_ubp,
+                    d.elapsed_ds,
+                    d.prefill_share_permille as i64,
+                );
+                node_state.uncompacted_debits.push(d.clone());
+                node_state.apply_debit_to_ram(
+                    d.ts_ds as f64 / 10.0,
+                    &o,
+                    is_loc,
+                    d.pool,
+                    &m,
+                    d.actual_ubp,
+                    d.pred_ubp,
+                    d.actual_ubp - d.pred_ubp,
+                    d.equiv_out_tokens,
+                    d.elapsed_ds as f64 / 10.0,
+                );
+            }
         }
     }
-    // Discard WAL re-staging produced during replay so replay never duplicates records on disk!
     node_state.store.clear_staged();
 
     let shared = Arc::new(RwLock::new(node_state));
     let (force_tx, force_rx) = mpsc::channel::<()>(8);
     let (relay_tx, _) = broadcast::channel::<(String, crate::codec::MeshEnvelope)>(256);
 
-    // 3. Background Append-Only WAL Flusher (flushes small batched appends every 4s ONLY when dirty!)
+    // Background Append-Only WAL Flusher (durable sync_data only when dirty!)
     {
         let st = shared.clone();
         tokio::spawn(async move {
@@ -110,12 +145,14 @@ async fn main() {
             loop {
                 iv.tick().await;
                 let mut g = st.write().await;
-                let _ = g.store.flush_wal();
+                if let Err(e) = g.store.flush_wal() {
+                    eprintln!("[quota-node] WAL flush error: {e}");
+                }
             }
         });
     }
 
-    // 4. OS Kernel Zero-Polling Probe Loop (active when Probe role enabled)
+    // OS Kernel FS Watcher Loop (active when Probe role enabled)
     if cfg.has_role(NodeRole::Probe) {
         let st = shared.clone();
         tokio::spawn(async move {
@@ -123,7 +160,7 @@ async fn main() {
         });
     }
 
-    // 5. Decentralized Mesh Supervisor
+    // Decentralized Mesh Supervisor
     {
         let st = shared.clone();
         let rtx = relay_tx.clone();
@@ -133,14 +170,13 @@ async fn main() {
     }
 
     if stdio_peer_mode {
-        // Headless SSH stdio peer/relay mode (zero open ports!)
         run_stdio_peer_loop(shared.clone(), relay_tx).await;
         let mut g = shared.write().await;
         let _ = g.store.flush_wal();
         return;
     }
 
-    // 6. Local OS-Native Zero-Port IPC Server (Windows Named Pipe / Unix Domain Socket)
+    // Local OS-Native Zero-Port IPC Server (Windows Named Pipe / Unix Domain Socket)
     let api_bind = cfg.api_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
     let ctx = ApiCtx {
@@ -168,7 +204,6 @@ async fn main() {
         cfg.data_dir
     );
 
-    // Optional local HTTP server ONLY when explicitly enabled in config or --http-bind
     if !api_bind.is_empty() {
         let app = build_router(ctx);
         let listener = tokio::net::TcpListener::bind(&api_bind)

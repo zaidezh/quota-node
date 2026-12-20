@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Clock,
@@ -201,8 +201,10 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [hours, setHours] = useState<number>(24);
   const [history, setHistory] = useState<HistoryBundle | null>(null);
   const [nodeTelemetry, setNodeTelemetry] = useState<NodeTelemetryPayload | null>(null);
+  const [nodeError, setNodeError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const historyReqSeq = useRef(0);
 
   const [openaiName, setOpenaiName] = useState(config.openaiName);
   const [googleName, setGoogleName] = useState(config.googleName);
@@ -213,9 +215,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   }, [config.openaiName, config.googleName]);
 
   const loadHistory = useCallback(async (h: number) => {
+    const seq = ++historyReqSeq.current;
     try {
       const b = await invoke<HistoryBundle>("get_history", { hours: h });
-      setHistory(b);
+      if (seq === historyReqSeq.current) {
+        setHistory(b);
+      }
     } catch {
       // keep previous chart data
     }
@@ -230,9 +235,11 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       });
       if (data && data.node) {
         setNodeTelemetry(data);
+        setNodeError(null);
       }
-    } catch {
-      // keep previous snapshot
+    } catch (e) {
+      setNodeTelemetry(null);
+      setNodeError(String(e));
     }
   }, []);
 
@@ -263,39 +270,65 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     default_proxy?: string;
     anchor_lease_sec?: number;
   }) => {
-    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
-      method: "PUT",
-      path: "/api/node/config",
-      body: patch,
-    });
-    if (data && data.node) setNodeTelemetry(data);
+    try {
+      const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+        method: "PUT",
+        path: "/api/node/config",
+        body: patch,
+      });
+      if (data && data.node) {
+        setNodeTelemetry(data);
+        setNodeError(null);
+      }
+    } catch (e) {
+      setNodeError(String(e));
+    }
   };
 
   const handleUpsertLink = async (link: MeshLinkItem) => {
-    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
-      method: "POST",
-      path: "/api/node/links",
-      body: link,
-    });
-    if (data && data.node) setNodeTelemetry(data);
+    try {
+      const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+        method: "POST",
+        path: "/api/node/links",
+        body: link,
+      });
+      if (data && data.node) {
+        setNodeTelemetry(data);
+        setNodeError(null);
+      }
+    } catch (e) {
+      setNodeError(String(e));
+    }
   };
 
   const handleDeleteLink = async (id: string) => {
-    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
-      method: "DELETE",
-      path: `/api/node/links/${encodeURIComponent(id)}`,
-      body: null,
-    });
-    if (data && data.node) setNodeTelemetry(data);
+    try {
+      const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+        method: "DELETE",
+        path: `/api/node/links/${encodeURIComponent(id)}`,
+        body: null,
+      });
+      if (data && data.node) {
+        setNodeTelemetry(data);
+        setNodeError(null);
+      }
+    } catch (e) {
+      setNodeError(String(e));
+    }
   };
 
   const handleCompactArchive = async () => {
-    await invoke("node_api_request", {
-      method: "POST",
-      path: "/api/node/archive/compact",
-      body: null,
-    });
-    await loadNodeTelemetry();
+    try {
+      await invoke("node_api_request", {
+        method: "POST",
+        path: "/api/node/archive/compact",
+        body: null,
+      });
+      setNodeError(null);
+      await loadNodeTelemetry();
+    } catch (e) {
+      setNodeError(String(e));
+    }
   };
 
   const toggleLang = () => {
@@ -624,21 +657,31 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         )}
       </main>
 
-      {/* Calm Dark-Cockpit Footer Bar */}
+      {/* Honest Dark-Cockpit Footer Bar (P1-26: never shows fake green dot or fake version when offline!) */}
       <footer className="shrink-0 h-[30px] px-5 border-t border-white/[0.06] bg-[#101318] flex items-center justify-between text-[11px] font-mono text-[#7D8799] tabular-nums">
-        <div className="flex items-center gap-4">
-          <span className="inline-flex items-center gap-1.5 text-[#9AA3B2]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#3DD598]" />
-            {nodeTelemetry?.node.display_name ?? "LOCAL"}
-          </span>
-          <span>{t.ipcZeroPort}</span>
-          <span>
-            {onlineLinksCount}/{totalLinksCount} {t.online}
-          </span>
+        <div className="flex items-center gap-4 min-w-0">
+          {snapshot.source !== "none" && nodeTelemetry ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 text-[#9AA3B2]">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#3DD598]" />
+                {nodeTelemetry.node.display_name}
+              </span>
+              <span>{t.ipcZeroPort}</span>
+              <span>
+                {onlineLinksCount}/{totalLinksCount} {t.online}
+              </span>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-[#E58E52] truncate">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#E58E52] shrink-0" />
+              {t.offline}
+              {(snapshot.error || nodeError) && ` · ${snapshot.error || nodeError}`}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-4">
-          <span>{nodeTelemetry?.node.e2ee_cipher ?? "ChaCha20-Poly1305"}</span>
-          <span>v{nodeTelemetry?.node.version ?? "0.6.0"}</span>
+        <div className="flex items-center gap-4 shrink-0">
+          <span>{nodeTelemetry?.node.e2ee_cipher ?? "—"}</span>
+          <span>{nodeTelemetry ? `v${nodeTelemetry.node.version}` : "—"}</span>
         </div>
       </footer>
     </div>

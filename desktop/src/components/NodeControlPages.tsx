@@ -19,7 +19,7 @@ import type {
 import type { I18nDict } from "../i18n";
 
 const ALL_ROLES: NodeRole[] = ["probe", "ui", "backup", "relay"];
-const ALL_TOPICS: SyncTopic[] = ["flights", "debits", "anchors", "curves", "history"];
+const ALL_TOPICS: SyncTopic[] = ["flights", "debits", "anchors", "curves"];
 const ALL_TRANSPORTS: LinkTransport[] = ["lan_udp", "ssh_stdio", "wss", "tcp_e2ee"];
 const ALL_PROFILES: SyncProfile[] = ["turbo", "low_bw", "eco"];
 
@@ -101,7 +101,7 @@ export const MeshTransferPage: React.FC<{
   const [newTransport, setNewTransport] = useState<LinkTransport>("ssh_stdio");
   const [newEndpoint, setNewEndpoint] = useState("");
   const [newRemoteCmd, setNewRemoteCmd] = useState("");
-  const [newProxy, setNewProxy] = useState("system");
+  const [newProxy, setNewProxy] = useState("default");
   const [newProfile, setNewProfile] = useState<SyncProfile>("low_bw");
   const [newCapMb, setNewCapMb] = useState("50");
   const [newRelay, setNewRelay] = useState(true);
@@ -189,13 +189,17 @@ export const MeshTransferPage: React.FC<{
 
   const submitNewLink = async () => {
     if (!newPeer.trim() || !newEndpoint.trim()) return;
+    const uid =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().slice(0, 8)
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     await onUpsertLink({
-      id: `link-${newPeer.trim().toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now() % 1000}`,
+      id: `link-${uid}`,
       peer_name: newPeer.trim(),
       transport: newTransport,
       endpoint: newEndpoint.trim(),
       remote_cmd: newRemoteCmd.trim() || null,
-      proxy: newProxy.trim() || "system",
+      proxy: newProxy.trim() || "default",
       profile: newProfile,
       enabled: true,
       send_topics: newTopics,
@@ -210,9 +214,9 @@ export const MeshTransferPage: React.FC<{
     setShowAdd(false);
   };
 
-  const payloadRatio = codec.payload_compression_ratio ?? codec.compression_ratio ?? 0;
-  const totalWireRatio = codec.total_wire_ratio ?? codec.compression_ratio ?? 0;
-  const avgPlain = codec.avg_plain_bytes ?? codec.avg_frame_bytes ?? 0;
+  const payloadRatio = codec.payload_compression_ratio ?? codec.compression_ratio ?? null;
+  const totalWireRatio = codec.total_wire_ratio ?? codec.compression_ratio ?? null;
+  const avgPlain = codec.avg_plain_bytes ?? codec.avg_frame_bytes ?? null;
   const onlineCount = links.filter((l) => l.online).length;
   const cappedEstMb = links
     .filter((l) => l.monthly_cap_mb > 0)
@@ -273,14 +277,16 @@ export const MeshTransferPage: React.FC<{
           <div className="text-[11px] font-medium text-[#9AA3B2]">{t.payloadRatio}</div>
           <div className="mt-2 flex items-baseline gap-1.5 font-mono tabular-nums">
             <span className="text-[32px] font-bold tracking-[-0.03em] text-[#EDF0F5] leading-none">
-              {payloadRatio.toFixed(1)}
+              {payloadRatio !== null ? payloadRatio.toFixed(1) : "—"}
             </span>
-            <span className="text-[16px] font-semibold text-[#E6B84C]">×</span>
+            {payloadRatio !== null && (
+              <span className="text-[16px] font-semibold text-[#E6B84C]">×</span>
+            )}
           </div>
           <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#7D8799] tabular-nums">
-            <span>{avgPlain.toFixed(1)} B/frame</span>
+            <span>{avgPlain !== null ? `${avgPlain.toFixed(1)} B/frame` : "—"}</span>
             <span>
-              {t.wireWithHdr} {totalWireRatio.toFixed(1)}×
+              {t.wireWithHdr} {totalWireRatio !== null ? `${totalWireRatio.toFixed(1)}×` : "—"}
             </span>
           </div>
         </ArchPanel>
@@ -863,7 +869,7 @@ export const EngineStoragePage: React.FC<{
       ? storage.archive_compression_ratio
       : storage.archive_total_compressed_bytes > 0
         ? storage.archive_total_raw_est_bytes / storage.archive_total_compressed_bytes
-        : 0;
+        : null;
 
   const meanErrBp = useMemo(() => {
     const weighted = fitting.models.filter((m) => m.residual_samples > 0);
@@ -885,9 +891,11 @@ export const EngineStoragePage: React.FC<{
           <div className="text-[11px] font-medium text-[#9AA3B2]">{t.archiveRatio}</div>
           <div className="mt-2 flex items-baseline gap-1.5 font-mono tabular-nums">
             <span className="text-[32px] font-bold tracking-[-0.03em] text-[#EDF0F5] leading-none">
-              {archiveRatio > 0 ? archiveRatio.toFixed(1) : "--.-"}
+              {archiveRatio !== null ? archiveRatio.toFixed(1) : "—"}
             </span>
-            <span className="text-[16px] font-semibold text-[#3DD598]">×</span>
+            {archiveRatio !== null && (
+              <span className="text-[16px] font-semibold text-[#3DD598]">×</span>
+            )}
           </div>
           <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#7D8799] tabular-nums">
             <span>{fmtBytes(storage.archive_total_compressed_bytes)}</span>
