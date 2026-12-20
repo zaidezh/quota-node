@@ -1,0 +1,146 @@
+//! Black-box checks with isolated configuration, credentials-free fixtures and no TCP listener.
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    time::{sleep, timeout},
+};
+
+struct Fixture {
+    dir: PathBuf,
+    endpoint: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let id = rand::random::<u64>();
+        let dir = std::env::temp_dir().join(format!("qnode-{id}"));
+        fs::create_dir(&dir).unwrap();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\qnode-test-{id}");
+        #[cfg(unix)]
+        let endpoint = dir.join("test.sock").to_string_lossy().into_owned();
+        let settings = json!({"node_id":"test","display_name":"test","data_dir":dir,"ipc_endpoint":endpoint,"roles":[]});
+        fs::write(dir.join("node.toml"), toml::to_string(&settings).unwrap()).unwrap();
+        Self { dir, endpoint }
+    }
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quota-node"));
+        cmd.arg("--config")
+            .arg(self.dir.join("node.toml"))
+            .env("USERPROFILE", &self.dir)
+            .env("HOME", &self.dir)
+            .env("PATH", &self.dir)
+            .kill_on_drop(true);
+        cmd
+    }
+    async fn ipc(&self, req: Value) -> Value {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                #[cfg(windows)]
+                let stream =
+                    tokio::net::windows::named_pipe::ClientOptions::new().open(&self.endpoint);
+                #[cfg(unix)]
+                let stream = tokio::net::UnixStream::connect(&self.endpoint).await;
+                if let Ok(mut conn) = stream {
+                    conn.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(conn).read_line(&mut line).await.unwrap();
+                    return serde_json::from_str(&line).unwrap();
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("daemon IPC timed out")
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn corrupt_wal_fails_before_worker_startup() {
+    let fx = Fixture::new();
+    let wal = fx.dir.join("wal.qlog");
+    fs::write(&wal, b"bad").unwrap();
+    let out = timeout(Duration::from_secs(8), fx.command().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wal.qlog magic"));
+    assert_eq!(fs::read(&wal).unwrap(), b"bad");
+}
+
+#[tokio::test]
+async fn live_ipc_probe_toggle_and_stdio_bridge() {
+    let fx = Fixture::new();
+    let sessions = fx.dir.join(".codex").join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    let telemetry = json!({"method":"GET","path":"/api/node/telemetry"});
+    assert_eq!(fx.ipc(telemetry.clone()).await["ok"], true);
+    let rejected = fx
+        .ipc(json!({"method":"PUT","path":"/api/node/config","body":{"roles":["invalid"]}}))
+        .await;
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["error"].is_string());
+    let mut bridge = fx
+        .command()
+        .arg("--stdio-peer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    let handshake = timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(handshake.starts_with("QW1:"));
+    drop(bridge.stdin.take());
+    assert!(timeout(Duration::from_secs(5), bridge.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert!(daemon.try_wait().unwrap().is_none());
+    let roles = |r: Vec<&str>| json!({"method":"PUT","path":"/api/node/config","body":{"roles":r}});
+    assert_eq!(fx.ipc(roles(vec!["probe"])).await["ok"], true);
+    let path = sessions.join("rollout-test.jsonl");
+    let write = || {
+        use std::io::Write;
+        let line = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":100}}}});
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+                .unwrap(),
+            "{line}"
+        )
+        .unwrap();
+    };
+    sleep(Duration::from_millis(250)).await;
+    write();
+    let live = json!({"method":"GET","path":"/live"});
+    timeout(Duration::from_secs(6), async {
+        loop {
+            if fx.ipc(live.clone()).await["data"]["codex"]["calls_1h"] == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("probe did not start");
+    assert_eq!(fx.ipc(roles(vec![])).await["ok"], true);
+    write();
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(fx.ipc(live).await["data"]["codex"]["calls_1h"], 1);
+    daemon.kill().await.unwrap();
+}

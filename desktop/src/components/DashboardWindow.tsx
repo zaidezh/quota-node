@@ -666,7 +666,8 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3DD598]" />
                 {nodeTelemetry.node.display_name}
               </span>
-              <span>{t.ipcZeroPort}</span>
+              <span>{(activeTab === "quota" ? snapshot.transport : nodeTelemetry.transport) === "HTTP" ? "HTTP" : t.ipcZeroPort}</span>
+              {nodeError && <span role="alert" className="truncate text-[#E58E52]" title={nodeError}>{nodeError}</span>}
               <span>
                 {onlineLinksCount}/{totalLinksCount} {t.online}
               </span>

@@ -5,7 +5,7 @@
 use crate::codec::{ColumnarDebitRecord, MeshEnvelope, PoolCode, StringInterner, WirePayload};
 use crate::config::NodeConfig;
 use crate::fitting::{ConsensusFitter, OriginFitStats, UBP_PER_BP, UBP_PER_PCT};
-use crate::storage::{AnchorRecord, AppendOnlyStore};
+use crate::storage::{AnchorRecord, AppendOnlyStore, CurveRecord, WalEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -143,13 +143,18 @@ pub struct ProbeMetrics {
     pub watched_dirs: Vec<String>,
     pub kernel_fs_events: u64,
     pub bytes_tailed: u64,
+    pub oversized_lines_dropped: u64,
     pub official_probes_run: u64,
     pub official_probes_skipped_by_lease: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct OriginDedupState {
-    pub incarnation: u32,
+    windows: VecDeque<(u32, SeqWindow)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SeqWindow {
     pub max_seq: u64,
     pub seen_mask: u128, // bit 0 = max_seq, bit k = max_seq - k
 }
@@ -160,12 +165,20 @@ impl OriginDedupState {
         if seq == 0 {
             return true;
         }
-        if incarnation != self.incarnation {
-            self.incarnation = incarnation;
-            self.max_seq = seq;
-            self.seen_mask = 1u128;
-            return true;
+        if let Some((_, window)) = self.windows.iter_mut().find(|(id, _)| *id == incarnation) {
+            return window.mark(seq);
         }
+        if self.windows.len() == 4 {
+            self.windows.pop_front();
+        }
+        let mut window = SeqWindow::default();
+        window.mark(seq);
+        self.windows.push_back((incarnation, window));
+        true
+    }
+}
+impl SeqWindow {
+    fn mark(&mut self, seq: u64) -> bool {
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
             self.seen_mask = if shift >= 128 {
@@ -201,7 +214,9 @@ pub struct NodeState {
     /// Last event timestamp seen per peer node
     pub node_watermarks: HashMap<String, f64>,
     pub pools: [PoolGauge; 3],
+    calibration: [Option<(f64, f64)>; 3],
     pub local_flights: Vec<ActiveFlight>,
+    last_flight_snapshot: f64,
     pub remote_flights: HashMap<String, Vec<ActiveFlight>>,
     pub debits: VecDeque<DebitRow>,
     /// Full uncompacted debit records for transactional compaction
@@ -254,8 +269,14 @@ impl NodeState {
             seq_counter: 0,
             dedup_table: HashMap::new(),
             node_watermarks: HashMap::new(),
-            pools: [PoolGauge::default(), PoolGauge::default(), PoolGauge::default()],
+            calibration: [None; 3],
+            pools: [
+                PoolGauge::default(),
+                PoolGauge::default(),
+                PoolGauge::default(),
+            ],
             local_flights: Vec::new(),
+            last_flight_snapshot: 0.0,
             remote_flights: HashMap::new(),
             debits: VecDeque::with_capacity(8192),
             uncompacted_debits: Vec::with_capacity(1024),
@@ -273,6 +294,30 @@ impl NodeState {
             outbound_queue: VecDeque::with_capacity(256),
             outbound_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn recover(&mut self) -> std::io::Result<()> {
+        let ordered_events = self.store.replay_all_ordered(&mut self.interner)?.events;
+        for ev in ordered_events {
+            let archived = matches!(ev, WalEvent::Archived(_));
+            match ev {
+                WalEvent::Curve(c) => {
+                    self.fitter
+                        .get_or_create(&c.model, c.pool)
+                        .merge_origin_crdt(&c.origin, c.stats);
+                }
+                WalEvent::Anchor(a) => {
+                    self.record_anchor(a, false, false);
+                }
+                WalEvent::Debit(d) | WalEvent::Archived(d) => {
+                    self.observe_debit(&d);
+                    if !archived {
+                        self.uncompacted_debits.push(d);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn push_outbound(&mut self, env: MeshEnvelope) {
@@ -294,6 +339,55 @@ impl NodeState {
             && !g.last_anchor_origin.is_empty()
     }
 
+    // Live observations and recovery must train and display the same persisted values.
+    fn observe_debit(&mut self, d: &ColumnarDebitRecord) {
+        let model = self.interner.model_name(d.model_id);
+        let origin = self.interner.node_name(d.origin_id);
+        self.fitter.observe_step_and_record_residual(
+            &origin,
+            &model,
+            d.pool,
+            d.actual_ubp,
+            d.elapsed_ds,
+            i64::from(d.prefill_share_permille),
+        );
+        self.apply_debit_to_ram(
+            d.ts_ds as f64 / 10.0,
+            &origin,
+            origin == self.config.node_id,
+            d.pool,
+            &model,
+            d.actual_ubp,
+            d.pred_ubp,
+            d.actual_ubp - d.pred_ubp,
+            d.equiv_out_tokens,
+            d.elapsed_ds as f64 / 10.0,
+        );
+    }
+
+    pub fn record_debit(
+        &mut self,
+        origin: &str,
+        model: &str,
+        mut rec: ColumnarDebitRecord,
+    ) -> (u16, u16) {
+        let (oid, new_origin) = self.interner.intern_node(origin);
+        let (mid, new_model) = self.interner.intern_model(model);
+        if new_origin {
+            self.store.stage_dict_define(true, oid, origin);
+        }
+        if new_model {
+            self.store.stage_dict_define(false, mid, model);
+        }
+        rec.origin_id = oid;
+        rec.model_id = mid;
+        rec.event_ordinal = self.store.alloc_ordinal();
+        self.store.stage_debit(&rec);
+        self.observe_debit(&rec);
+        self.uncompacted_debits.push(rec);
+        (oid, mid)
+    }
+
     /// Ingest a local debit, fit curve, compute predictive residual, stage to WAL & enqueue mesh broadcast!
     pub fn record_local_debit(
         &mut self,
@@ -304,74 +398,31 @@ impl NodeState {
         elapsed_sec: f64,
         prefill_share_permille: i64,
     ) {
-        let (mid, is_new_model) = self.interner.intern_model(model);
-        let (oid, _) = self.interner.intern_node(&self.config.node_id);
         let elapsed_ds = (elapsed_sec * 10.0).round().clamp(15.0, 900.0) as u32;
-
-        if is_new_model {
-            self.store.stage_dict_define(false, mid, model);
-            let seq = self.next_seq();
-            let inc = self.incarnation;
-            let self_name = self.config.node_id.clone();
-            self.push_outbound(MeshEnvelope {
-                origin_id: oid,
-                origin_name: self_name,
-                incarnation: inc,
-                seq,
-                ttl: 4,
-                ts_ds: (now_u * 10.0).round() as i64,
-                payload: WirePayload::DictDefine {
-                    is_node: false,
-                    id: mid,
-                    name: model.to_string(),
-                },
-            });
-        }
-
         let actual_ubp = {
             let prof = self.fitter.get_or_create(model, pool);
             prof.estimate_ubp_from_tokens(equiv_out_tokens).max(1)
         };
         let pred_ubp = self.fitter.predict_step_ubp(model, pool, elapsed_ds);
         let self_node = self.config.node_id.clone();
-        let residual_ubp = self.fitter.observe_step_and_record_residual(
-            &self_node,
-            model,
-            pool,
-            actual_ubp,
-            elapsed_ds,
-            prefill_share_permille,
-        );
-
-        let ord = self.store.alloc_ordinal();
         let pf_u16 = prefill_share_permille.clamp(150, 920) as u16;
-        let rec = ColumnarDebitRecord {
-            event_ordinal: ord,
-            ts_ds: (now_u * 10.0).round() as i64,
-            origin_id: oid,
-            pool,
-            model_id: mid,
-            elapsed_ds,
-            actual_ubp,
-            pred_ubp,
-            prefill_share_permille: pf_u16,
-            equiv_out_tokens,
-        };
-        self.store.stage_debit(&rec);
-        self.uncompacted_debits.push(rec.clone());
-        self.apply_debit_to_ram(
-            now_u,
+        let ts_ds = (now_u * 10.0).round() as i64;
+        let (oid, mid) = self.record_debit(
             &self_node,
-            true,
-            pool,
             model,
-            actual_ubp,
-            pred_ubp,
-            residual_ubp,
-            equiv_out_tokens,
-            elapsed_sec,
+            ColumnarDebitRecord {
+                event_ordinal: 0,
+                ts_ds,
+                origin_id: 0,
+                pool,
+                model_id: 0,
+                elapsed_ds,
+                actual_ubp,
+                pred_ubp,
+                prefill_share_permille: pf_u16,
+                equiv_out_tokens,
+            },
         );
-
         let seq = self.next_seq();
         let inc = self.incarnation;
         self.push_outbound(MeshEnvelope {
@@ -380,7 +431,7 @@ impl NodeState {
             incarnation: inc,
             seq,
             ttl: 4,
-            ts_ds: rec.ts_ds,
+            ts_ds,
             payload: WirePayload::DebitResidual {
                 pool,
                 model_id: mid,
@@ -437,31 +488,44 @@ impl NodeState {
         while self.debits.len() > 6000 {
             self.debits.pop_front();
         }
-        self.push_series_point(t, if pool == PoolCode::Codex { "codex_debit" } else { "agy_debit" });
+        self.push_series_point(
+            t,
+            if pool == PoolCode::Codex {
+                "codex_debit"
+            } else {
+                "agy_debit"
+            },
+        );
         self.store.metrics.total_debits_in_ram = self.debits.len();
     }
 
-    /// Record an official server quota anchor (rejects stale anchors from rolling back current gauge & suppresses redundant idle WAL writes!)
+    /// Every accepted reading advances the lease and is durable, even after a debit at the same balance.
     pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) {
         let idx = anchor.pool as usize;
-        let prev_t = self.pools[idx].last_anchor_ts;
-        let prev_rem = self.pools[idx].last_anchor_rem_pct;
-
-        // P1-13: Reject stale anchors older than the latest accepted anchor so late network frames never roll back state!
-        if prev_t > 0.0 && anchor.ts_sec + 0.5 < prev_t {
+        if !anchor.ts_sec.is_finite()
+            || !anchor.rem_pct.is_finite()
+            || anchor.credits.is_some_and(|c| !c.is_finite())
+            || anchor.window_5h_pct.is_some_and(|p| !p.is_finite())
+        {
             return;
         }
-
-        // P1-20: Suppress redundant WAL staging when live poll returns an identical unchanged reading within 15m
-        let unchanged = prev_rem
-            .map(|pr| (pr - anchor.rem_pct).abs() < 1e-4)
-            .unwrap_or(false)
-            && self.pools[idx].window_5h_pct == anchor.window_5h_pct
-            && self.pools[idx].reset_ts_sec == anchor.reset_ts_sec
-            && prev_t > 0.0
-            && (anchor.ts_sec - prev_t) < 900.0;
-
-        // Non-overlapping causal reconciliation across (prev_t, anchor.ts_sec] (P1-13)
+        if !persist {
+            self.persisted_anchors.push(anchor.clone());
+        }
+        if anchor.ts_sec < self.pools[idx].last_anchor_ts {
+            return;
+        }
+        // The display/lease watermark advances on every accepted reading. Keep a
+        // separate causal boundary so unchanged polls cannot consume observations.
+        let (prev_t, prev_rem) = match self.calibration[idx] {
+            Some((t, r)) => (t, Some(r)),
+            None => (anchor.ts_sec, None),
+        };
+        if prev_rem.is_none_or(|r| {
+            anchor.rem_pct > r || (anchor.ts_sec - prev_t >= 45.0 && r - anchor.rem_pct > 0.08)
+        }) {
+            self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct));
+        }
         if let Some(pr) = prev_rem {
             let dt = anchor.ts_sec - prev_t;
             let drop_pct = pr - anchor.rem_pct;
@@ -477,9 +541,14 @@ impl NodeState {
                     }
                 }
                 let delta_server_ubp = (drop_pct * UBP_PER_PCT as f64).round() as i64;
-                let (cloud_ubp, _clean) =
+                let (cloud_ubp, clean) =
                     self.fitter
                         .reconcile_causal_window(anchor.pool, &model_ktok, delta_server_ubp);
+                if clean && persist {
+                    for model in model_ktok.keys() {
+                        self.broadcast_curve(model, anchor.ts_sec);
+                    }
+                }
                 if cloud_ubp > 25_000 {
                     self.cloud_bursts.push_back(CloudBurst {
                         t: anchor.ts_sec,
@@ -515,17 +584,11 @@ impl NodeState {
         g.last_anchor_origin = anchor.origin_node.clone();
         g.last_anchor_rem_pct = Some(anchor.rem_pct);
 
-        if persist && !unchanged {
+        if persist {
             if anchor.event_ordinal == 0 {
                 anchor.event_ordinal = self.store.alloc_ordinal();
             }
             self.store.stage_anchor(&anchor);
-            self.persisted_anchors.push(anchor.clone());
-            if self.persisted_anchors.len() > 512 {
-                let drain_n = self.persisted_anchors.len() - 512;
-                self.persisted_anchors.drain(0..drain_n);
-            }
-        } else if !persist {
             self.persisted_anchors.push(anchor.clone());
         }
         self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
@@ -538,7 +601,7 @@ impl NodeState {
             },
         );
 
-        if broadcast && !unchanged {
+        if broadcast {
             let (oid, _) = self.interner.intern_node(&self.config.node_id);
             let seq = self.next_seq();
             let inc = self.incarnation;
@@ -567,21 +630,51 @@ impl NodeState {
         }
     }
 
+    fn broadcast_curve(&mut self, model: &str, ts: f64) {
+        let origin_name = self.config.node_id.clone();
+        let Some(profile) = self.fitter.profiles.get(model) else {
+            return;
+        };
+        let Some(stats) = profile.by_origin.get(&origin_name) else {
+            return;
+        };
+        let payload = WirePayload::CurveCrdt {
+            model_id: self.interner.intern_model(model).0,
+            model_name: model.to_owned(),
+            pool: profile.pool,
+            step_count: stats.step_count,
+            sum_prefill_ubp: stats.sum_prefill_ubp,
+            sum_decode_ubp_per_s: stats.sum_decode_ubp_per_s,
+            sum_dt_ds: stats.sum_dt_ds,
+            kappa_ubp_per_ktok: profile.kappa_ubp_per_ktok,
+            kappa_weight: profile.kappa_weight,
+        };
+        let seq = self.next_seq();
+        let origin_id = self.interner.intern_node(&origin_name).0;
+        self.push_outbound(MeshEnvelope {
+            origin_id,
+            origin_name,
+            incarnation: self.incarnation,
+            seq,
+            ttl: 4,
+            ts_ds: (ts * 10.0).round() as i64,
+            payload,
+        });
+    }
+
     pub fn update_local_flights(&mut self, now_u: f64, flights: Vec<ActiveFlight>) {
         let changed = self.local_flights.len() != flights.len()
-            || self
-                .local_flights
-                .iter()
-                .zip(flights.iter())
-                .any(|(a, b)| {
-                    a.flight_id != b.flight_id
-                        || a.pool != b.pool
-                        || a.model != b.model
-                        || a.inferring != b.inferring
-                });
+            || self.local_flights.iter().zip(flights.iter()).any(|(a, b)| {
+                a.flight_id != b.flight_id
+                    || a.pool != b.pool
+                    || a.model != b.model
+                    || a.inferring != b.inferring
+            });
         self.local_flights = flights;
 
-        if changed {
+        if changed || (!self.local_flights.is_empty() && now_u - self.last_flight_snapshot >= 20.0)
+        {
+            self.last_flight_snapshot = now_u;
             let self_id = self.config.node_id.clone();
             let (oid, _) = self.interner.intern_node(&self_id);
             let inc = self.incarnation;
@@ -630,7 +723,9 @@ impl NodeState {
     /// Ingest an incoming mesh envelope (loop-free, restart-safe via incarnation+128-seq sliding window,
     /// using per-peer resolved origin_name & model_name so fresh nodes NEVER collide on id=1 or dynamic model IDs!).
     pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
-        if env.origin_name == self.config.node_id || env.origin_name.starts_with("unknown-peer-node-") {
+        if env.origin_name == self.config.node_id
+            || env.origin_name.starts_with("unknown-peer-node-")
+        {
             self.codec_stats.dedup_dropped += 1;
             return false;
         }
@@ -692,49 +787,21 @@ impl NodeState {
                 equiv_out_tokens,
                 ..
             } => {
-                let (oid, is_new_o) = self.interner.intern_node(&env.origin_name);
-                if is_new_o {
-                    self.store.stage_dict_define(true, oid, &env.origin_name);
-                }
-                let (mid, is_new_m) = self.interner.intern_model(model_name);
-                if is_new_m {
-                    self.store.stage_dict_define(false, mid, model_name);
-                }
-                let residual_ubp = actual_ubp - pred_ubp;
-                let ord = self.store.alloc_ordinal();
-                let rec = ColumnarDebitRecord {
-                    event_ordinal: ord,
-                    ts_ds: env.ts_ds,
-                    origin_id: oid,
-                    pool: *pool,
-                    model_id: mid,
-                    elapsed_ds: *elapsed_ds,
-                    actual_ubp: *actual_ubp,
-                    pred_ubp: *pred_ubp,
-                    prefill_share_permille: *prefill_share_permille,
-                    equiv_out_tokens: *equiv_out_tokens,
-                };
-                self.store.stage_debit(&rec);
-                self.uncompacted_debits.push(rec);
-                self.fitter.observe_step_and_record_residual(
+                self.record_debit(
                     &env.origin_name,
                     model_name,
-                    *pool,
-                    *actual_ubp,
-                    *elapsed_ds,
-                    *prefill_share_permille as i64,
-                );
-                self.apply_debit_to_ram(
-                    env.ts_ds as f64 / 10.0,
-                    &env.origin_name,
-                    false,
-                    *pool,
-                    model_name,
-                    *actual_ubp,
-                    *pred_ubp,
-                    residual_ubp,
-                    *equiv_out_tokens,
-                    *elapsed_ds as f64 / 10.0,
+                    ColumnarDebitRecord {
+                        event_ordinal: 0,
+                        ts_ds: env.ts_ds,
+                        origin_id: 0,
+                        pool: *pool,
+                        model_id: 0,
+                        elapsed_ds: *elapsed_ds,
+                        actual_ubp: *actual_ubp,
+                        pred_ubp: *pred_ubp,
+                        prefill_share_permille: *prefill_share_permille,
+                        equiv_out_tokens: *equiv_out_tokens,
+                    },
                 );
             }
             WirePayload::AnchorResidual {
@@ -783,16 +850,28 @@ impl NodeState {
                 sum_dt_ds,
                 ..
             } => {
+                let stats = OriginFitStats {
+                    step_count: *step_count,
+                    sum_prefill_ubp: *sum_prefill_ubp,
+                    sum_decode_ubp_per_s: *sum_decode_ubp_per_s,
+                    sum_dt_ds: *sum_dt_ds,
+                };
                 let prof = self.fitter.get_or_create(model_name, *pool);
-                prof.merge_origin_crdt(
-                    &env.origin_name,
-                    OriginFitStats {
-                        step_count: *step_count,
-                        sum_prefill_ubp: *sum_prefill_ubp,
-                        sum_decode_ubp_per_s: *sum_decode_ubp_per_s,
-                        sum_dt_ds: *sum_dt_ds,
-                    },
-                );
+                if prof
+                    .by_origin
+                    .get(&env.origin_name)
+                    .is_none_or(|current| stats > *current)
+                {
+                    prof.merge_origin_crdt(&env.origin_name, stats.clone());
+                    let event_ordinal = self.store.alloc_ordinal();
+                    self.store.stage_curve(CurveRecord {
+                        event_ordinal,
+                        origin: env.origin_name.clone(),
+                        model: model_name.clone(),
+                        pool: *pool,
+                        stats,
+                    });
+                }
             }
             WirePayload::LinkDigest { edges } => {
                 for e in edges {
@@ -827,7 +906,15 @@ impl NodeState {
                     );
                 }
             }
-            WirePayload::Heartbeat { .. } => {}
+            WirePayload::Heartbeat { active_flights, .. } => {
+                if *active_flights == 0 {
+                    self.remote_flights.remove(&env.origin_name);
+                } else if let Some(list) = self.remote_flights.get_mut(&env.origin_name) {
+                    for f in list {
+                        f.last_seen = now_u;
+                    }
+                }
+            }
         }
         true
     }
@@ -854,20 +941,32 @@ impl NodeState {
     }
 
     /// Evaluate live Predict-Update rate for a pool (local vs linked peer vs unlinked cloud)
-    fn compute_pool_rates(&self, pool: PoolCode, now_u: f64) -> (f64, f64, f64, f64, f64, f64, u64, u64, bool, bool) {
+    fn compute_pool_rates(
+        &self,
+        pool: PoolCode,
+        now_u: f64,
+    ) -> (f64, f64, f64, f64, f64, f64, u64, u64, bool, bool) {
         let mut local_inflight = false;
         let mut peer_inflight = false;
         let mut local_pred_rate = 0.0f64;
         let mut peer_pred_rate = 0.0f64;
 
+        let predicted_rate = |flight: &ActiveFlight| {
+            let age = (now_u - flight.started_at).max(0.0);
+            self.fitter
+                .profiles
+                .get(&flight.model)
+                .map(|profile| profile.eval_inflight_rate_pct_per_hr(age))
+                .unwrap_or_else(|| {
+                    crate::fitting::ModelFitProfile::from_prior(&flight.model, pool)
+                        .eval_inflight_rate_pct_per_hr(age)
+                })
+        };
         for f in &self.local_flights {
             if f.pool == pool {
                 local_inflight = true;
                 if f.inferring {
-                    let age = (now_u - f.started_at).max(0.0);
-                    if let Some(p) = self.fitter.profiles.get(&f.model) {
-                        local_pred_rate += p.eval_inflight_rate_pct_per_hr(age);
-                    }
+                    local_pred_rate += predicted_rate(f);
                 }
             }
         }
@@ -876,10 +975,7 @@ impl NodeState {
                 if f.pool == pool && (now_u - f.last_seen) <= 45.0 {
                     peer_inflight = true;
                     if f.inferring {
-                        let age = (now_u - f.started_at).max(0.0);
-                        if let Some(p) = self.fitter.profiles.get(&f.model) {
-                            peer_pred_rate += p.eval_inflight_rate_pct_per_hr(age);
-                        }
+                        peer_pred_rate += predicted_rate(f);
                     }
                 }
             }
@@ -897,7 +993,7 @@ impl NodeState {
         for d in self.debits.iter().rev() {
             let age = now_u - d.t;
             if age > 86400.0 {
-                break;
+                continue;
             }
             if d.pool != pool || age < -2.0 {
                 continue;
@@ -932,7 +1028,8 @@ impl NodeState {
             }
             let age = now_u - cb.t;
             if age >= 0.0 && age <= 120.0 {
-                cloud_rate += (cb.delta_pct / cb.duration_sec.max(15.0)) * 3600.0 * (-age / 45.0).exp();
+                cloud_rate +=
+                    (cb.delta_pct / cb.duration_sec.max(15.0)) * 3600.0 * (-age / 45.0).exp();
             }
         }
 
@@ -1001,7 +1098,11 @@ impl NodeState {
                 self.compute_pool_rates(pool, now_u);
             let h_reset = if g.reset_ts_sec > 0 {
                 let diff = (g.reset_ts_sec as f64 - now_u) / 3600.0;
-                if diff > 0.0 { Some(diff) } else { None }
+                if diff > 0.0 {
+                    Some(diff)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1058,7 +1159,7 @@ impl NodeState {
                     "rx_packets": ls.rx_packets,
                     "rx_bytes": ls.rx_wire_bytes,
                     "active_flights": ls.active_flights,
-                    "models": ls.models.split(',').filter(|s| !s.trim().is_empty()).collect::<Vec<_>>(),
+                    "models": ls.models.split(',').map(str::trim).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -1128,9 +1229,9 @@ impl NodeState {
             (self.store.metrics.wal_bytes_written_session as f64 / 1024.0) * (3600.0 / uptime_sec);
         let total_plain = self.codec_stats.plain_bytes_tx + self.codec_stats.plain_bytes_rx;
         let total_wire = self.codec_stats.wire_bytes_tx + self.codec_stats.wire_bytes_rx;
-        let total_hdr =
-            self.codec_stats.header_est_bytes_tx + self.codec_stats.header_est_bytes_rx;
-        let total_json = self.codec_stats.json_equiv_bytes_tx + self.codec_stats.json_equiv_bytes_rx;
+        let total_hdr = self.codec_stats.header_est_bytes_tx + self.codec_stats.header_est_bytes_rx;
+        let total_json =
+            self.codec_stats.json_equiv_bytes_tx + self.codec_stats.json_equiv_bytes_rx;
         let total_frames = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
         // Honest nullable measurements when zero samples exist (P1-26: never emit fabricated 11.8x defaults!)
         let payload_ratio: Option<f64> = if total_plain > 0 {
@@ -1253,7 +1354,13 @@ impl NodeState {
         for lk in &self.config.links {
             let st = self.link_stats.get(&lk.id);
             let age = st
-                .map(|s| if s.last_seen_unix > 0.0 { (now_u - s.last_seen_unix).max(0.0) } else { 9999.0 })
+                .map(|s| {
+                    if s.last_seen_unix > 0.0 {
+                        (now_u - s.last_seen_unix).max(0.0)
+                    } else {
+                        9999.0
+                    }
+                })
                 .unwrap_or(9999.0);
             let tx_b = st.map(|s| s.tx_wire_bytes).unwrap_or(0);
             let rx_b = st.map(|s| s.rx_wire_bytes).unwrap_or(0);

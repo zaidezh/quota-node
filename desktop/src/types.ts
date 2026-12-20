@@ -94,6 +94,7 @@ export interface PeerNodeSummary {
 }
 
 export interface TelemetrySnapshot {
+  transport?: "IPC" | "HTTP" | null;
   source: "live_mem" | "local_file" | "none";
   fetchedAtMs: number;
   updatedAt?: string | null;
@@ -209,6 +210,7 @@ export interface ClusterEdgeItem {
 }
 
 export interface NodeTelemetryPayload {
+  transport: "IPC" | "HTTP";
   t: number;
   uptime_sec: number;
   node: {

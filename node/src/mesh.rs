@@ -11,6 +11,7 @@
 
 use crate::codec::{
     E2eeCipher, LinkDigestEntry, MeshEnvelope, PoolCode, WireDeltaState, WirePayload,
+    SEND_BATCH_FRAMES,
 };
 use crate::config::{LinkConfig, LinkTransport, SyncProfile, SyncTopic};
 use crate::fitting::UBP_PER_BP;
@@ -79,11 +80,15 @@ pub fn estimate_json_equiv_bytes(payload: &WirePayload) -> u64 {
     }
 }
 
-fn update_monthly_budget(ls: &mut LinkLiveStats, boot_unix: f64, now_u: f64, overhead_per_pkt: u64) {
+fn update_monthly_budget(
+    ls: &mut LinkLiveStats,
+    boot_unix: f64,
+    now_u: f64,
+    overhead_per_pkt: u64,
+) {
     let elapsed = (now_u - boot_unix).max(60.0);
-    let total_bytes = ls.tx_wire_bytes
-        + ls.rx_wire_bytes
-        + (ls.tx_packets + ls.rx_packets) * overhead_per_pkt;
+    let total_bytes =
+        ls.tx_wire_bytes + ls.rx_wire_bytes + (ls.tx_packets + ls.rx_packets) * overhead_per_pkt;
     let est_mb = (total_bytes as f64 / (1024.0 * 1024.0)) * (SECONDS_PER_MONTH / elapsed);
     ls.monthly_est_mb = est_mb;
     ls.budget_throttled = ls.monthly_cap_mb > 0.0 && est_mb >= ls.monthly_cap_mb * 0.85;
@@ -134,11 +139,19 @@ pub async fn run_mesh_supervisor(
                     for lk in &g.config.links {
                         let st_opt = g.link_stats.get(&lk.id);
                         let age = st_opt
-                            .map(|s| if s.last_seen_unix > 0.0 { (now_u - s.last_seen_unix).max(0.0) } else { 9999.0 })
+                            .map(|s| {
+                                if s.last_seen_unix > 0.0 {
+                                    (now_u - s.last_seen_unix).max(0.0)
+                                } else {
+                                    9999.0
+                                }
+                            })
                             .unwrap_or(9999.0);
                         edges.push(LinkDigestEntry {
                             peer_name: lk.peer_name.clone(),
-                            transport_code: transport_to_code(&format!("{:?}", lk.transport).to_lowercase()),
+                            transport_code: transport_to_code(
+                                &format!("{:?}", lk.transport).to_lowercase(),
+                            ),
                             online: st_opt.map(|s| s.online && age < 120.0).unwrap_or(false),
                             rtt_x10_ms: st_opt
                                 .and_then(|s| s.rtt_ms)
@@ -177,96 +190,12 @@ pub async fn run_mesh_supervisor(
         });
     }
 
-    // 2. Native E2EE Binary UDP Listener (STRICTLY ON-DEMAND: only binds when udp_bind is set or a lan_udp link exists!)
+    // 2. Reconcile listener ownership independently of outbound link workers.
     {
         let st = state.clone();
         let tx = relay_tx.clone();
         tokio::spawn(async move {
-            let bind_addr = {
-                let g = st.read().await;
-                if !g.config.udp_bind.is_empty() {
-                    g.config.udp_bind.clone()
-                } else if g
-                    .config
-                    .links
-                    .iter()
-                    .any(|l| l.enabled && l.transport == LinkTransport::LanUdp)
-                {
-                    "0.0.0.0:31750".to_string()
-                } else {
-                    String::new()
-                }
-            };
-            if bind_addr.is_empty() {
-                return;
-            }
-            let Ok(sock) = UdpSocket::bind(&bind_addr).await else {
-                eprintln!("[quota-node] UDP mesh bind warning on {bind_addr}");
-                return;
-            };
-            let sock = Arc::new(sock);
-            let mut rx_states: HashMap<String, WireDeltaState> = HashMap::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let Ok((n, addr)) = sock.recv_from(&mut buf).await else {
-                    continue;
-                };
-                let pkt = &buf[..n];
-                let (psk, now_u) = {
-                    let g = st.read().await;
-                    (g.config.cluster_psk.clone(), now_unix())
-                };
-                let cipher = E2eeCipher::from_psk(&psk);
-                let Some(plains) = cipher.open_any(pkt) else {
-                    continue;
-                };
-                let addr_key = addr.to_string();
-                let delta = rx_states.entry(addr_key.clone()).or_default();
-                // P1-04: Reset UDP delta baseline per datagram so packet loss never corrupts subsequent timestamps/seqs!
-                delta.last_ts_ds = 0;
-                delta.last_seq = 0;
-                let mut last_ts_ds = 0i64;
-                let mut last_hb_seq = 0u64;
-                let mut need_ack = false;
-                for (idx, plain) in plains.iter().enumerate() {
-                    if let Some(env) = delta.decode_envelope(plain) {
-                        if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                            last_ts_ds = env.ts_ds;
-                            last_hb_seq = env.seq;
-                            need_ack = true;
-                        }
-                        let wire_share = if idx == 0 { n as u64 } else { 0 };
-                        let hdr_share = if idx == 0 { L3_L4_OVERHEAD_UDP } else { 0 };
-                        handle_inbound_envelope(&st, &tx, &addr_key, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
-                    }
-                }
-                if need_ack {
-                    // P1-17: Acknowledge ONLY Heartbeats with matching echo_seq so RTT never reads stale data ACKs!
-                    let ack_env = {
-                        let mut g = st.write().await;
-                        let self_id = g.config.node_id.clone();
-                        let (oid, _) = g.interner.intern_node(&self_id);
-                        let seq = g.next_seq();
-                        let inc = g.incarnation;
-                        MeshEnvelope {
-                            origin_id: oid,
-                            origin_name: g.config.node_id.clone(),
-                            incarnation: inc,
-                            seq,
-                            ttl: 1,
-                            ts_ds: last_ts_ds,
-                            payload: WirePayload::Heartbeat {
-                                active_flights: g.local_flights.len() as u16,
-                                mode_code: 1,
-                                echo_seq: last_hb_seq,
-                            },
-                        }
-                    };
-                    let mut ack_delta = WireDeltaState::default();
-                    let ack_wire = cipher.seal(&ack_delta.encode_envelope(&ack_env));
-                    let _ = sock.send_to(&ack_wire, addr).await;
-                }
-            }
+            run_udp_listener(st, tx, format!("{}:31750", std::net::Ipv4Addr::UNSPECIFIED)).await;
         });
     }
 
@@ -346,6 +275,125 @@ pub async fn run_mesh_supervisor(
     }
 }
 
+async fn run_udp_listener(
+    st: Arc<RwLock<NodeState>>,
+    tx: broadcast::Sender<(String, MeshEnvelope)>,
+    default_bind: String,
+) {
+    loop {
+        let bind_addr = {
+            let g = st.read().await;
+            if !g.config.udp_bind.is_empty() {
+                g.config.udp_bind.clone()
+            } else if g
+                .config
+                .links
+                .iter()
+                .any(|l| l.enabled && l.transport == LinkTransport::LanUdp)
+            {
+                default_bind.clone()
+            } else {
+                String::new()
+            }
+        };
+        if bind_addr.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let Ok(sock) = UdpSocket::bind(&bind_addr).await else {
+            eprintln!("[quota-node] UDP mesh bind warning on {bind_addr}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        let sock = Arc::new(sock);
+        let mut rx_states: HashMap<String, WireDeltaState> = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        let mut reconcile = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            let received = tokio::select! {
+                res=sock.recv_from(&mut buf)=>res,
+                _=reconcile.tick()=>{
+                    let g=st.read().await;
+                    if g.config.udp_bind.is_empty()
+                        && !g.config.links.iter().any(|l| l.enabled && l.transport == LinkTransport::LanUdp) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Ok((n, addr)) = received else {
+                continue;
+            };
+            let pkt = &buf[..n];
+            let (psk, now_u) = {
+                let g = st.read().await;
+                (g.config.cluster_psk.clone(), now_unix())
+            };
+            let cipher = E2eeCipher::from_psk(&psk);
+            let Some(plains) = cipher.open_any(pkt) else {
+                continue;
+            };
+            let addr_key = addr.to_string();
+            let delta = rx_states.entry(addr_key.clone()).or_default();
+            // P1-04: Reset UDP delta baseline per datagram so packet loss never corrupts subsequent timestamps/seqs!
+            delta.last_ts_ds = 0;
+            delta.last_seq = 0;
+            let mut last_ts_ds = 0i64;
+            let mut last_hb_seq = 0u64;
+            let mut need_ack = false;
+            for (idx, plain) in plains.iter().enumerate() {
+                if let Some(env) = delta.decode_envelope(plain) {
+                    if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                        last_ts_ds = env.ts_ds;
+                        last_hb_seq = env.seq;
+                        need_ack = true;
+                    }
+                    let wire_share = if idx == 0 { n as u64 } else { 0 };
+                    let hdr_share = if idx == 0 { L3_L4_OVERHEAD_UDP } else { 0 };
+                    handle_inbound_envelope(
+                        &st,
+                        &tx,
+                        &addr_key,
+                        &env,
+                        plain.len() as u64,
+                        wire_share,
+                        hdr_share,
+                        idx == 0,
+                        now_u,
+                    )
+                    .await;
+                }
+            }
+            if need_ack {
+                // P1-17: Acknowledge ONLY Heartbeats with matching echo_seq so RTT never reads stale data ACKs!
+                let ack_env = {
+                    let mut g = st.write().await;
+                    let self_id = g.config.node_id.clone();
+                    let (oid, _) = g.interner.intern_node(&self_id);
+                    let seq = g.next_seq();
+                    let inc = g.incarnation;
+                    MeshEnvelope {
+                        origin_id: oid,
+                        origin_name: g.config.node_id.clone(),
+                        incarnation: inc,
+                        seq,
+                        ttl: 1,
+                        ts_ds: last_ts_ds,
+                        payload: WirePayload::Heartbeat {
+                            active_flights: g.local_flights.len() as u16,
+                            mode_code: 1,
+                            echo_seq: last_hb_seq,
+                        },
+                    }
+                };
+                let mut ack_delta = WireDeltaState::default();
+                let ack_wire = cipher.seal_batch(&ack_delta.encode_link(&[ack_env]));
+                let _ = sock.send_to(&ack_wire, addr).await;
+            }
+        }
+    }
+}
+
 pub async fn handle_inbound_envelope(
     state: &Arc<RwLock<NodeState>>,
     relay_tx: &broadcast::Sender<(String, MeshEnvelope)>,
@@ -387,7 +435,14 @@ pub async fn handle_inbound_envelope(
                 .find(|l| l.id == source_link_id)
                 .map(|l| l.relay_forward)
                 .unwrap_or(true);
-            if fresh && env.ttl > 1 && relay_enabled {
+            if fresh
+                && env.ttl > 1
+                && relay_enabled
+                && !matches!(
+                    env.payload,
+                    WirePayload::DictDefine { .. } | WirePayload::Heartbeat { .. }
+                )
+            {
                 g.codec_stats.relayed_frames += 1;
                 should_relay = true;
             }
@@ -405,6 +460,9 @@ pub async fn handle_inbound_envelope(
                 enabled: true,
                 ..Default::default()
             });
+        if ls.peer_name.is_empty() {
+            ls.peer_name = env.origin_name.clone();
+        }
         ls.online = true;
         ls.last_seen_unix = now_u;
         if count_packet {
@@ -413,6 +471,15 @@ pub async fn handle_inbound_envelope(
         ls.rx_wire_bytes += wire_bytes;
         if let WirePayload::FlightDelta { ref flights } = env.payload {
             ls.active_flights = flights.len();
+            let mut models: Vec<_> = flights.iter().map(|f| f.2.as_str()).collect();
+            models.sort_unstable();
+            models.dedup();
+            ls.models = models.join(", ");
+        } else if let WirePayload::Heartbeat { active_flights, .. } = env.payload {
+            ls.active_flights = active_flights as usize;
+            if active_flights == 0 {
+                ls.models.clear();
+            }
         }
         update_monthly_budget(ls, boot_u, now_u, header_overhead);
     }
@@ -452,10 +519,7 @@ pub async fn ingest_legacy_json_frame(
         for (i, item) in arr.iter().enumerate() {
             if let Some(tup) = item.as_array() {
                 let ch = tup.first().and_then(|v| v.as_str()).unwrap_or("c");
-                let model = tup
-                    .get(1)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("gpt-5");
+                let model = tup.get(1).and_then(|v| v.as_str()).unwrap_or("gpt-5");
                 let started = tup.get(2).and_then(|v| v.as_f64()).unwrap_or(now_u);
                 let inf = tup.get(3).and_then(|v| v.as_i64()).unwrap_or(1) != 0;
                 let pool = PoolCode::from_channel_and_model(ch, model);
@@ -486,20 +550,29 @@ pub async fn ingest_legacy_json_frame(
             if let Some(tup) = item.as_array() {
                 let t = tup.first().and_then(|v| v.as_f64()).unwrap_or(now_u);
                 let ch = tup.get(1).and_then(|v| v.as_str()).unwrap_or("c");
-                let model = tup
-                    .get(2)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("gpt-5");
+                let model = tup.get(2).and_then(|v| v.as_str()).unwrap_or("gpt-5");
                 let bp = tup.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let elapsed = tup.get(4).and_then(|v| v.as_f64()).unwrap_or(12.0);
                 let pool = PoolCode::from_channel_and_model(ch, model);
                 let ubp = (bp * UBP_PER_BP as f64).round() as i64;
                 let el_ds = (elapsed * 10.0).round().clamp(15.0, 900.0) as u32;
                 let pred = g.fitter.predict_step_ubp(model, pool, el_ds);
-                let res = g
-                    .fitter
-                    .observe_step_and_record_residual(&peer_id, model, pool, ubp, el_ds, 720);
-                g.apply_debit_to_ram(t, &peer_id, false, pool, model, ubp, pred, res, 0, elapsed);
+                g.record_debit(
+                    &peer_id,
+                    model,
+                    crate::codec::ColumnarDebitRecord {
+                        event_ordinal: 0,
+                        ts_ds: (t * 10.0).round() as i64,
+                        origin_id: 0,
+                        pool,
+                        model_id: 0,
+                        elapsed_ds: el_ds,
+                        actual_ubp: ubp,
+                        pred_ubp: pred,
+                        prefill_share_permille: 720,
+                        equiv_out_tokens: 0,
+                    },
+                );
             }
         }
     }
@@ -545,13 +618,34 @@ async fn run_single_link_worker(
     }
 }
 
+fn consume_echo(pending: &mut u64, echo: u64) -> bool {
+    if echo == 0 || echo != *pending {
+        return false;
+    }
+    *pending = 0;
+    true
+}
+
 fn heartbeat_interval(profile: &SyncProfile, throttled: bool, idle: bool) -> Duration {
     let base_sec = match profile {
         SyncProfile::Turbo => 2,
-        SyncProfile::LowBw => if idle { 60 } else { 30 },
+        SyncProfile::LowBw => {
+            if idle {
+                60
+            } else {
+                30
+            }
+        }
         SyncProfile::Eco => 90,
     };
-    Duration::from_secs(if throttled { base_sec.max(90) } else { base_sec })
+    if !idle {
+        return Duration::from_secs(base_sec.min(20));
+    }
+    Duration::from_secs(if throttled {
+        base_sec.max(90)
+    } else {
+        base_sec
+    })
 }
 
 fn effective_coalesce_ms(link: &LinkConfig) -> u64 {
@@ -565,14 +659,14 @@ fn effective_coalesce_ms(link: &LinkConfig) -> u64 {
     }
 }
 
-async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<MeshEnvelope> {
+pub async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<MeshEnvelope> {
     let mut g = state.write().await;
     let self_id = g.config.node_id.clone();
     let (oid, _) = g.interner.intern_node(&self_id);
     let inc = g.incarnation;
     let ts_ds = (now_unix() * 10.0).round() as i64;
     let mut out = Vec::new();
-    let seq0 = g.next_seq();
+    let seq0 = 0;
     out.push(MeshEnvelope {
         origin_id: oid,
         origin_name: self_id.clone(),
@@ -594,7 +688,7 @@ async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<MeshEn
         .filter(|(id, _)| *id > 8)
         .collect();
     for (mid, mname) in dyn_models {
-        let seq = g.next_seq();
+        let seq = 0;
         out.push(MeshEnvelope {
             origin_id: oid,
             origin_name: self_id.clone(),
@@ -622,10 +716,8 @@ async fn run_udp_link(
     };
     let mut hb_iv = heartbeat_interval(&link.profile, false, true);
     let mut hb_timer = tokio::time::interval(hb_iv);
-    let mut ack_buf = [0u8; 512];
-    for hs_env in build_dict_handshake_envs(&state).await {
-        send_udp_envelope(&state, &sock, &link, &hs_env).await;
-    }
+    let mut ack_buf = [0u8; 4096];
+    let mut tx_delta = WireDeltaState::default();
 
     loop {
         tokio::select! {
@@ -634,14 +726,14 @@ async fn run_udp_link(
                     if src_id == link.id || !topic_allowed(&link.send_topics, &env.payload) {
                         continue;
                     }
-                    send_udp_envelope(&state, &sock, &link, &env).await;
+                    send_udp_envelope(&state, &sock, &link, &mut tx_delta, &env).await;
                 }
             }
             _ = hb_timer.tick() => {
                 let (env, throttled) = build_heartbeat_env(&state, &link.id, 0).await;
                 let expected_seq = env.seq;
                 let t0 = Instant::now();
-                send_udp_envelope(&state, &sock, &link, &env).await;
+                send_udp_envelope(&state, &sock, &link, &mut tx_delta, &env).await;
                 // Drain until matching echo_seq or 600ms timeout (P1-17)
                 let deadline = Instant::now() + Duration::from_millis(600);
                 let psk = state.read().await.config.cluster_psk.clone();
@@ -652,9 +744,9 @@ async fn run_udp_link(
                     };
                     if let Some(plains) = cipher.open_any(&ack_buf[..n]) {
                         let mut d = WireDeltaState::default();
-                        if let Some(ack) = plains.first().and_then(|p| d.decode_envelope(p)) {
+                        if let Some(ack) = plains.iter().filter_map(|p|d.decode_envelope(p)).last() {
                             if let WirePayload::Heartbeat { echo_seq, .. } = ack.payload {
-                                if echo_seq == expected_seq {
+                                if echo_seq != 0 && echo_seq == expected_seq {
                                     let rtt = t0.elapsed().as_secs_f64() * 1000.0;
                                     let mut g = state.write().await;
                                     let now_u = now_unix();
@@ -689,21 +781,27 @@ async fn send_udp_envelope(
     state: &Arc<RwLock<NodeState>>,
     sock: &UdpSocket,
     link: &LinkConfig,
+    tx_delta: &mut WireDeltaState,
     env: &MeshEnvelope,
 ) {
     let psk = state.read().await.config.cluster_psk.clone();
     let cipher = E2eeCipher::from_psk(&psk);
     // P1-04: Self-contained UDP datagram (independent of previous dropped UDP packets!)
-    let mut fresh_delta = WireDeltaState::default();
-    let plain = fresh_delta.encode_envelope(env);
-    let sealed = cipher.seal(&plain);
+    if matches!(env.payload, WirePayload::DictDefine { .. }) {
+        return;
+    }
+    let frames = tx_delta.encode_datagram(env);
+    if frames.is_empty() || frames.len() > 256 {
+        return;
+    }
+    let sealed = cipher.seal_batch(&frames);
     if sock.send_to(&sealed, &link.endpoint).await.is_ok() {
         let mut g = state.write().await;
         let now_u = now_unix();
         let boot_u = g.boot_unix;
-        g.codec_stats.frames_tx += 1;
+        g.codec_stats.frames_tx += frames.len() as u64;
         g.codec_stats.packets_tx += 1;
-        g.codec_stats.plain_bytes_tx += plain.len() as u64;
+        g.codec_stats.plain_bytes_tx += frames.iter().map(|p| p.len() as u64).sum::<u64>();
         g.codec_stats.wire_bytes_tx += sealed.len() as u64;
         g.codec_stats.header_est_bytes_tx += L3_L4_OVERHEAD_UDP;
         g.codec_stats.json_equiv_bytes_tx += estimate_json_equiv_bytes(&env.payload);
@@ -773,7 +871,10 @@ async fn run_ssh_stdio_link(
 
         // Send full DictDefine handshake (self node + dynamic models) immediately!
         let hs_envs = build_dict_handshake_envs(&state).await;
-        if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs).await.is_err() {
+        if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs)
+            .await
+            .is_err()
+        {
             let _ = child.kill().await;
             continue;
         }
@@ -808,7 +909,7 @@ async fn run_ssh_stdio_link(
                                         for (idx, plain) in plains.iter().enumerate() {
                                             if let Some(env) = rx_delta.decode_envelope(plain) {
                                                 if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                                    if echo_seq == 0 || echo_seq == last_hb_seq {
+                                                    if consume_echo(&mut last_hb_seq, echo_seq) {
                                                         let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
                                                         if rtt < 10000.0 {
                                                             let mut g = state.write().await;
@@ -886,7 +987,7 @@ async fn run_ssh_stdio_link(
 
 async fn write_ssh_qwire_batch(
     state: &Arc<RwLock<NodeState>>,
-    stdin: &mut tokio::process::ChildStdin,
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
     link_id: &str,
     tx_delta: &mut WireDeltaState,
     envs: &[MeshEnvelope],
@@ -896,34 +997,42 @@ async fn write_ssh_qwire_batch(
     }
     let psk = state.read().await.config.cluster_psk.clone();
     let cipher = E2eeCipher::from_psk(&psk);
-    let mut plains = Vec::with_capacity(envs.len());
-    let mut plain_total = 0u64;
-    let mut json_total = 0u64;
-    for env in envs {
-        let p = tx_delta.encode_envelope(env);
-        plain_total += p.len() as u64;
-        json_total += estimate_json_equiv_bytes(&env.payload);
-        plains.push(p);
-    }
-    let sealed = cipher.seal_batch(&plains);
-    let line = format!("QW1:{}\n", B64.encode(&sealed));
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
-    let mut g = state.write().await;
-    let now_u = now_unix();
-    let boot_u = g.boot_unix;
-    g.codec_stats.frames_tx += envs.len() as u64;
-    g.codec_stats.packets_tx += 1;
-    g.codec_stats.plain_bytes_tx += plain_total;
-    // Count actual serialized SSH line bytes (including Base64 expansion — P1-18!)
-    let wire_line_bytes = line.len() as u64;
-    g.codec_stats.wire_bytes_tx += wire_line_bytes;
-    g.codec_stats.header_est_bytes_tx += L3_L4_OVERHEAD_TCP;
-    g.codec_stats.json_equiv_bytes_tx += json_total;
-    if let Some(ls) = g.link_stats.get_mut(link_id) {
-        ls.tx_packets += 1;
-        ls.tx_wire_bytes += wire_line_bytes;
-        update_monthly_budget(ls, boot_u, now_u, L3_L4_OVERHEAD_TCP);
+    let mut json_total = envs
+        .iter()
+        .map(|e| estimate_json_equiv_bytes(&e.payload))
+        .sum::<u64>();
+    for plains in tx_delta.encode_link(envs).chunks(SEND_BATCH_FRAMES) {
+        let plain_total = plains.iter().map(|p| p.len() as u64).sum::<u64>();
+        let sealed = cipher.seal_batch(plains);
+        let line = format!("QW1:{}\n", B64.encode(&sealed));
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        let mut g = state.write().await;
+        let now_u = now_unix();
+        let boot_u = g.boot_unix;
+        g.codec_stats.frames_tx += plains.len() as u64;
+        g.codec_stats.packets_tx += 1;
+        g.codec_stats.plain_bytes_tx += plain_total;
+        // Count actual serialized SSH line bytes (including Base64 expansion — P1-18!)
+        let wire_line_bytes = line.len() as u64;
+        g.codec_stats.wire_bytes_tx += wire_line_bytes;
+        g.codec_stats.header_est_bytes_tx += L3_L4_OVERHEAD_TCP;
+        g.codec_stats.json_equiv_bytes_tx += json_total;
+        json_total = 0;
+        {
+            let ls = g
+                .link_stats
+                .entry(link_id.to_owned())
+                .or_insert_with(|| LinkLiveStats {
+                    link_id: link_id.to_owned(),
+                    transport: "ssh_stdio".into(),
+                    enabled: true,
+                    ..Default::default()
+                });
+            ls.tx_packets += 1;
+            ls.tx_wire_bytes += wire_line_bytes;
+            update_monthly_budget(ls, boot_u, now_u, L3_L4_OVERHEAD_TCP);
+        }
     }
     Ok(())
 }
@@ -935,7 +1044,7 @@ async fn run_wss_link(
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
-    loop {
+    'connect: loop {
         let eff_proxy = state.read().await.config.effective_proxy(&link.proxy);
         let url_str = if link.endpoint.starts_with("ws://") || link.endpoint.starts_with("wss://") {
             link.endpoint.clone()
@@ -973,13 +1082,14 @@ async fn run_wss_link(
         {
             let psk = state.read().await.config.cluster_psk.clone();
             let cipher = E2eeCipher::from_psk(&psk);
-            let hs_plains: Vec<Vec<u8>> = build_dict_handshake_envs(&state)
-                .await
-                .iter()
-                .map(|e| tx_delta.encode_envelope(e))
-                .collect();
-            let sealed = cipher.seal_batch(&hs_plains);
-            let _ = ws_tx.send(Message::Binary(sealed.into())).await;
+            let envs = build_dict_handshake_envs(&state).await;
+            for sealed in cipher.seal_link_batches(&mut tx_delta, &envs) {
+                if ws_tx.send(Message::Binary(sealed.into())).await.is_err() {
+                    mark_link_error(&state, &link.id, "dictionary handshake failed").await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue 'connect;
+                }
+            }
         }
 
         loop {
@@ -994,7 +1104,7 @@ async fn run_wss_link(
                                 for (idx, plain) in plains.iter().enumerate() {
                                     if let Some(env) = rx_delta.decode_envelope(plain) {
                                         if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                            if echo_seq == 0 || echo_seq == last_hb_seq {
+                                            if consume_echo(&mut last_hb_seq, echo_seq) {
                                                 let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
                                                 if rtt < 10000.0 {
                                                     let mut g = state.write().await;
@@ -1024,17 +1134,18 @@ async fn run_wss_link(
                             continue;
                         }
                         let psk = state.read().await.config.cluster_psk.clone();
-                        let plain = tx_delta.encode_envelope(&env);
-                        let sealed = E2eeCipher::from_psk(&psk).seal(&plain);
+                        let frames = tx_delta.encode_link(std::slice::from_ref(&env));
+                        if frames.is_empty() { continue; }
+                        let sealed = E2eeCipher::from_psk(&psk).seal_batch(&frames);
                         if ws_tx.send(Message::Binary(sealed.clone().into())).await.is_err() {
                             break;
                         }
                         let mut g = state.write().await;
                         let now_u = now_unix();
                         let boot_u = g.boot_unix;
-                        g.codec_stats.frames_tx += 1;
+                        g.codec_stats.frames_tx += frames.len() as u64;
                         g.codec_stats.packets_tx += 1;
-                        g.codec_stats.plain_bytes_tx += plain.len() as u64;
+                        g.codec_stats.plain_bytes_tx += frames.iter().map(|p| p.len() as u64).sum::<u64>();
                         g.codec_stats.wire_bytes_tx += sealed.len() as u64;
                         g.codec_stats.header_est_bytes_tx += L3_L4_OVERHEAD_TCP;
                         g.codec_stats.json_equiv_bytes_tx += estimate_json_equiv_bytes(&env.payload);
@@ -1051,17 +1162,18 @@ async fn run_wss_link(
                     let idle = state.read().await.local_flights.is_empty();
                     last_hb_sent = Instant::now();
                     let psk = state.read().await.config.cluster_psk.clone();
-                    let plain = tx_delta.encode_envelope(&env);
-                    let sealed = E2eeCipher::from_psk(&psk).seal(&plain);
+                    let frames = tx_delta.encode_link(std::slice::from_ref(&env));
+                    if frames.is_empty() { continue; }
+                    let sealed = E2eeCipher::from_psk(&psk).seal_batch(&frames);
                     if ws_tx.send(Message::Binary(sealed.clone().into())).await.is_err() {
                         break;
                     }
                     let mut g = state.write().await;
                     let now_u = now_unix();
                     let boot_u = g.boot_unix;
-                    g.codec_stats.frames_tx += 1;
+                    g.codec_stats.frames_tx += frames.len() as u64;
                     g.codec_stats.packets_tx += 1;
-                    g.codec_stats.plain_bytes_tx += plain.len() as u64;
+                    g.codec_stats.plain_bytes_tx += frames.iter().map(|p| p.len() as u64).sum::<u64>();
                     g.codec_stats.wire_bytes_tx += sealed.len() as u64;
                     g.codec_stats.header_est_bytes_tx += L3_L4_OVERHEAD_TCP;
                     g.codec_stats.json_equiv_bytes_tx += estimate_json_equiv_bytes(&env.payload);
@@ -1105,7 +1217,10 @@ async fn connect_tcp_with_proxy(
         return TcpStream::connect((target_host, target_port)).await;
     }
 
-    if let Some(rest) = low.strip_prefix("socks5://").or_else(|| low.strip_prefix("socks5h://")) {
+    if let Some(rest) = low
+        .strip_prefix("socks5://")
+        .or_else(|| low.strip_prefix("socks5h://"))
+    {
         let proxy_addr = rest.trim_end_matches('/');
         let mut s = TcpStream::connect(proxy_addr).await?;
         // SOCKS5 greeting: version=5, 1 auth method (0=no auth)
@@ -1113,7 +1228,10 @@ async fn connect_tcp_with_proxy(
         let mut rep = [0u8; 2];
         s.read_exact(&mut rep).await?;
         if rep[0] != 0x05 || rep[1] != 0x00 {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "socks5 auth failed"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "socks5 auth failed",
+            ));
         }
         // CONNECT domain request
         let hb = target_host.as_bytes();
@@ -1125,22 +1243,36 @@ async fn connect_tcp_with_proxy(
         let mut head = [0u8; 4];
         s.read_exact(&mut head).await?;
         if head[1] != 0x00 {
-            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "socks5 connect failed"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "socks5 connect failed",
+            ));
         }
         // Drain bound addr
         match head[3] {
-            0x01 => { let mut b = [0u8; 6]; s.read_exact(&mut b).await?; }
-            0x03 => {
-                let mut l = [0u8; 1]; s.read_exact(&mut l).await?;
-                let mut b = vec![0u8; l[0] as usize + 2]; s.read_exact(&mut b).await?;
+            0x01 => {
+                let mut b = [0u8; 6];
+                s.read_exact(&mut b).await?;
             }
-            0x04 => { let mut b = [0u8; 18]; s.read_exact(&mut b).await?; }
+            0x03 => {
+                let mut l = [0u8; 1];
+                s.read_exact(&mut l).await?;
+                let mut b = vec![0u8; l[0] as usize + 2];
+                s.read_exact(&mut b).await?;
+            }
+            0x04 => {
+                let mut b = [0u8; 18];
+                s.read_exact(&mut b).await?;
+            }
             _ => {}
         }
         return Ok(s);
     }
 
-    if let Some(rest) = low.strip_prefix("http://").or_else(|| low.strip_prefix("https://")) {
+    if let Some(rest) = low
+        .strip_prefix("http://")
+        .or_else(|| low.strip_prefix("https://"))
+    {
         let proxy_addr = rest.trim_end_matches('/');
         let mut s = TcpStream::connect(proxy_addr).await?;
         let req = format!(
@@ -1151,7 +1283,10 @@ async fn connect_tcp_with_proxy(
         let n = s.read(&mut buf).await?;
         let resp = String::from_utf8_lossy(&buf[..n]);
         if !resp.contains(" 200") {
-            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "http proxy CONNECT rejected"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "http proxy CONNECT rejected",
+            ));
         }
         return Ok(s);
     }
@@ -1219,30 +1354,43 @@ async fn mark_link_error(state: &Arc<RwLock<NodeState>>, link_id: &str, err: &st
     }
 }
 
-/// Headless `--stdio-peer` server mode (run over SSH on VPS or remote laptop with ZERO open ports!)
-pub async fn run_stdio_peer_loop(
+/// SSH only transports encrypted lines. The daemon owns all state and workers.
+pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut stream = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
+    #[cfg(unix)]
+    let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
+    stream.write_all(b"QWIRE-STDIO\n").await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    tokio::select! {
+        r=tokio::io::copy(&mut stdin,&mut wr)=>r?,
+        r=tokio::io::copy(&mut rd,&mut stdout)=>r?,
+    };
+    stdout.flush().await
+}
+
+pub async fn run_stdio_peer_loop<
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+>(
     state: Arc<RwLock<NodeState>>,
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
+    mut stdin_lines: tokio::io::Lines<R>,
+    mut stdout: W,
 ) {
+    let link_id = format!("stdio-{}", rand::random::<u64>());
     let mut relay_rx = relay_tx.subscribe();
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
     let mut tx_delta = WireDeltaState::default();
     let mut rx_delta = WireDeltaState::default();
 
-    // Send full node + dynamic model dictionary handshake so upstream registers our exact node_id!
+    let handshake = build_dict_handshake_envs(&state).await;
+    if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &handshake)
+        .await
+        .is_err()
     {
-        let psk = state.read().await.config.cluster_psk.clone();
-        let cipher = E2eeCipher::from_psk(&psk);
-        let hs_plains: Vec<Vec<u8>> = build_dict_handshake_envs(&state)
-            .await
-            .iter()
-            .map(|e| tx_delta.encode_envelope(e))
-            .collect();
-        let sealed = cipher.seal_batch(&hs_plains);
-        let out_line = format!("QW1:{}\n", B64.encode(&sealed));
-        let _ = stdout.write_all(out_line.as_bytes()).await;
-        let _ = stdout.flush().await;
+        return;
     }
 
     loop {
@@ -1265,15 +1413,12 @@ pub async fn run_stdio_peer_loop(
                                             }
                                             let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
                                             let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                                            handle_inbound_envelope(&state, &relay_tx, "stdio-upstream", &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
+                                            handle_inbound_envelope(&state, &relay_tx, &link_id, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
                                         }
                                     }
                                     if let Some(echo) = ack_hb_seq {
-                                        let (ack_env, _) = build_heartbeat_env(&state, "stdio-upstream", echo).await;
-                                        let sealed = cipher.seal(&tx_delta.encode_envelope(&ack_env));
-                                        let out_line = format!("QW1:{}\n", B64.encode(&sealed));
-                                        if stdout.write_all(out_line.as_bytes()).await.is_err() { break; }
-                                        let _ = stdout.flush().await;
+                                        let (ack_env, _) = build_heartbeat_env(&state, &link_id, echo).await;
+                                        if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[ack_env]).await.is_err() { break; }
                                     }
                                 }
                             }
@@ -1284,16 +1429,194 @@ pub async fn run_stdio_peer_loop(
             }
             res = relay_rx.recv() => {
                 if let Ok((src_id, env)) = res {
-                    if src_id == "stdio-upstream" {
+                    if src_id == link_id {
                         continue;
                     }
-                    let psk = state.read().await.config.cluster_psk.clone();
-                    let sealed = E2eeCipher::from_psk(&psk).seal(&tx_delta.encode_envelope(&env));
-                    let out_line = format!("QW1:{}\n", B64.encode(&sealed));
-                    if stdout.write_all(out_line.as_bytes()).await.is_err() { break; }
-                    let _ = stdout.flush().await;
+                    if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[env]).await.is_err() { break; }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regression::{envelope, TestDir};
+
+    #[test]
+    fn only_the_pending_nonzero_echo_can_measure_rtt() {
+        let mut pending = 5;
+        assert!(!consume_echo(&mut pending, 0));
+        assert!(!consume_echo(&mut pending, 4));
+        assert!(consume_echo(&mut pending, 5));
+        assert!(!consume_echo(&mut pending, 5));
+        assert!(!consume_echo(&mut pending, 0));
+    }
+
+    fn flight(model: &str) -> MeshEnvelope {
+        envelope(
+            8,
+            WirePayload::FlightDelta {
+                flights: vec![(PoolCode::Codex, 9, model.into(), 9000, true)],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn relay_reassigns_colliding_ids_and_udp_recovers_without_handshake() {
+        let dir = TestDir::new();
+        let st = Arc::new(RwLock::new(dir.boot()));
+        let (tx, mut rx) = broadcast::channel(8);
+        let mut incoming = WireDeltaState::default();
+        for frame in WireDeltaState::default().encode_link(&[flight("foreign")]) {
+            let env = incoming.decode_envelope(&frame).unwrap();
+            handle_inbound_envelope(&st, &tx, "in", &env, 1, 1, 1, true, 1000.0).await;
+        }
+        let (_, relayed) = rx.try_recv().unwrap();
+        assert_eq!(relayed.ttl, 2);
+        let mut direct = flight("direct");
+        direct.origin_name = "local".into();
+        let mut tx = WireDeltaState::default();
+        let mut rx = WireDeltaState::default();
+        let cipher = E2eeCipher::from_psk("test");
+        let mut ids = Vec::new();
+        for e in [&direct, &relayed, &direct] {
+            let packets = cipher.seal_link_batches(&mut tx, std::slice::from_ref(e));
+            let mut decoded = None;
+            for packet in packets {
+                for frame in cipher.open_any(&packet).unwrap() {
+                    decoded = rx.decode_envelope(&frame);
+                }
+            }
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.origin_name, e.origin_name);
+            let WirePayload::FlightDelta { flights } = decoded.payload else {
+                panic!()
+            };
+            assert_eq!(
+                flights[0].2,
+                if e.origin_name == "local" {
+                    "direct"
+                } else {
+                    "foreign"
+                }
+            );
+            ids.push((decoded.origin_id, flights[0].1));
+        }
+        assert_ne!(ids[0].0, ids[1].0);
+        assert_ne!(ids[0].1, ids[1].1);
+        assert_eq!(ids[0], ids[2]);
+        let mut fresh = WireDeltaState::default();
+        let mut udp = WireDeltaState::default();
+        let _lost = udp.encode_datagram(&relayed);
+        let _other = udp.encode_datagram(&direct);
+        let decoded = udp
+            .encode_datagram(&relayed)
+            .iter()
+            .filter_map(|p| fresh.decode_envelope(p))
+            .last()
+            .unwrap();
+        assert_eq!(decoded.origin_name, "remote");
+        assert_ne!(udp.encode_datagram(&direct), udp.encode_datagram(&relayed));
+        assert!(
+            matches!(decoded.payload,WirePayload::FlightDelta{flights} if flights[0].2=="foreign")
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_handshake_chunking_and_base64_accounting() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        for i in 0..300 {
+            node.interner.intern_model(&format!("dynamic-{i}"));
+        }
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let st = Arc::new(RwLock::new(node));
+        let hs = build_dict_handshake_envs(&st).await;
+        let mut wire = Vec::new();
+        let mut tx = WireDeltaState::default();
+        write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &hs)
+            .await
+            .unwrap();
+        let mut rx = WireDeltaState::default();
+        let mut counts = Vec::new();
+        for line in std::str::from_utf8(&wire).unwrap().lines() {
+            let packet = B64.decode(line.strip_prefix("QW1:").unwrap()).unwrap();
+            let batch = cipher.open_any(&packet).unwrap();
+            counts.push(batch.len());
+            for frame in batch {
+                assert!(rx.decode_envelope(&frame).is_some());
+            }
+        }
+        assert_eq!(counts, [128, 128, 45]);
+        assert_eq!(rx.peer_models.len(), 308);
+        let ack = build_heartbeat_env(&st, "test", 17).await.0;
+        write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[ack])
+            .await
+            .unwrap();
+        write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[flight("other")])
+            .await
+            .unwrap();
+        let g = st.read().await;
+        assert_eq!(g.codec_stats.wire_bytes_tx, wire.len() as u64);
+        assert_eq!(g.link_stats["test"].tx_wire_bytes, wire.len() as u64);
+        assert_eq!(g.link_stats["test"].tx_packets, 5);
+    }
+
+    #[tokio::test]
+    async fn listener_binds_when_first_udp_link_is_added() {
+        use std::net::Ipv4Addr;
+        let dir = TestDir::new();
+        let st = Arc::new(RwLock::new(dir.boot()));
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        let listener = tokio::spawn(run_udp_listener(
+            st.clone(),
+            broadcast::channel(8).0,
+            addr.to_string(),
+        ));
+        tokio::task::yield_now().await;
+        assert!(!listener.is_finished());
+        drop(probe);
+        st.write().await.config.links.push(LinkConfig::default());
+        let cipher = E2eeCipher::from_psk(&st.read().await.config.cluster_psk);
+        let hb = envelope(
+            5,
+            WirePayload::Heartbeat {
+                active_flights: 0,
+                mode_code: 0,
+                echo_seq: 0,
+            },
+        );
+        let wire = cipher.seal_batch(&WireDeltaState::default().encode_datagram(&hb));
+        let mut buf = [0; 1024];
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                client.send_to(&wire, addr).await.unwrap();
+                if let Ok(Ok((n, _))) =
+                    tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf))
+                        .await
+                {
+                    let mut rx = WireDeltaState::default();
+                    let frames = cipher.open_any(&buf[..n]).unwrap();
+                    let ack = frames
+                        .iter()
+                        .filter_map(|f| rx.decode_envelope(f))
+                        .last()
+                        .unwrap();
+                    assert!(matches!(
+                        ack.payload,
+                        WirePayload::Heartbeat { echo_seq: 5, .. }
+                    ));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        listener.abort();
+        let _ = listener.await;
     }
 }

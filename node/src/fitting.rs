@@ -14,8 +14,8 @@ use std::collections::HashMap;
 pub const UBP_PER_BP: i64 = 1000;
 pub const UBP_PER_PCT: i64 = 100_000;
 
-/// Per-origin grow-only sufficient stats (element-wise max on step_count = true associative/commutative/idempotent CRDT!)
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+/// Per-origin grow-only sufficient stats (lexicographic maximum = true associative/commutative/idempotent CRDT!)
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginFitStats {
     pub step_count: u64,
     pub sum_prefill_ubp: i64,
@@ -24,7 +24,7 @@ pub struct OriginFitStats {
 }
 
 /// CRDT-mergeable per-model profile (fixed-point integer arithmetic for bit-exact cross-OS determinism!)
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelFitProfile {
     pub model: String,
     pub short_name: String,
@@ -120,7 +120,7 @@ impl ModelFitProfile {
 
     /// Evaluate instantaneous in-flight burn rate (in %/hour) at age `age_sec` since step start
     pub fn eval_inflight_rate_pct_per_hr(&self, age_sec: f64) -> f64 {
-        if age_sec < 0.0 || age_sec > 90.0 {
+        if age_sec < 0.0 {
             return 0.0;
         }
         let pre_bp = self.prefill_ubp as f64 / UBP_PER_BP as f64;
@@ -131,11 +131,8 @@ impl ModelFitProfile {
         } else {
             0.0
         };
-        let decode_rate_bps = if age_sec <= 45.0 {
-            dec_bps
-        } else {
-            dec_bps * (-(age_sec - 45.0) / 15.0).exp()
-        };
+        // Flight liveness is checked by the caller. Continuous decoding does not expire by age.
+        let decode_rate_bps = dec_bps;
         // 1 bp/s = 0.01 %/s = 36.0 %/h
         (prefill_rate_bps + decode_rate_bps) * 36.0
     }
@@ -170,12 +167,13 @@ impl ModelFitProfile {
     /// True join-semilattice CRDT merge (commutative, associative, AND idempotent!)
     pub fn merge_origin_crdt(&mut self, origin: &str, remote: OriginFitStats) {
         let entry = self.by_origin.entry(origin.to_string()).or_default();
-        if remote.step_count > entry.step_count {
+        if remote > *entry {
             *entry = remote;
         }
         self.recompute_means();
     }
 
+    #[cfg(test)]
     pub fn merge_profile_crdt(&mut self, other: &ModelFitProfile) {
         for (orig, st) in &other.by_origin {
             self.merge_origin_crdt(orig, st.clone());
@@ -234,7 +232,12 @@ pub fn auto_short_model_name(raw: &str) -> String {
         .collect();
     let ver = parts
         .iter()
-        .find(|p| p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        .find(|p| {
+            p.chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        })
         .copied();
     let skip = [
         "gpt", "gemini", "claude", "high", "medium", "low", "xhigh", "pro", "preview", "latest",
@@ -244,7 +247,11 @@ pub fn auto_short_model_name(raw: &str) -> String {
         .find(|p| {
             let pl = p.to_lowercase();
             !skip.contains(&pl.as_str())
-                && !p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && !p
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
         })
         .copied()
         .or_else(|| parts.last().copied())
@@ -270,7 +277,7 @@ pub fn auto_short_model_name(raw: &str) -> String {
 }
 
 /// Multi-machine Causal-Complete Window Consensus Fitter
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConsensusFitter {
     pub profiles: HashMap<String, ModelFitProfile>,
     /// Residual histogram buckets (absolute residual in bp: [<0.02, 0.02-0.05, 0.05-0.1, 0.1-0.25, 0.25-0.5, >0.5])
@@ -368,7 +375,9 @@ impl ConsensusFitter {
         }
         let mut pred_total_ubp = 0.0f64;
         let mut norm_sq = 0.0f64;
-        for (m, &ktok) in model_ktok {
+        let mut models: Vec<_> = model_ktok.iter().collect();
+        models.sort_by_key(|(name, _)| *name);
+        for (m, &ktok) in models {
             if ktok <= 0.0 {
                 continue;
             }
@@ -385,11 +394,17 @@ impl ConsensusFitter {
         let err_ubp = delta_server_ubp as f64 - pred_total_ubp;
         // Huber dirty-window gate: if server dropped > 1.8x predicted AND excess > 0.35% (35_000 ubp),
         // an unlinked cloud/web device burned quota during this interval -> isolate cloud delta & do NOT corrupt kappa!
-        let has_calibrating = model_ktok
-            .keys()
-            .any(|m| self.profiles.get(m).map(|p| p.status == "calibrating").unwrap_or(true));
+        let has_calibrating = model_ktok.keys().any(|m| {
+            self.profiles
+                .get(m)
+                .map(|p| p.status == "calibrating")
+                .unwrap_or(true)
+        });
 
-        if !has_calibrating && err_ubp > 35_000.0 && (delta_server_ubp as f64) > pred_total_ubp * 1.85 {
+        if !has_calibrating
+            && err_ubp > 35_000.0
+            && (delta_server_ubp as f64) > pred_total_ubp * 1.85
+        {
             self.dirty_windows_rejected += 1;
             return (err_ubp.round() as i64, false);
         }
@@ -463,7 +478,10 @@ mod tests {
         // Idempotence: merging A into ab_c again changes NOTHING!
         let before = (ab_c.prefill_ubp, ab_c.decode_ubp_per_s, ab_c.step_count);
         ab_c.merge_profile_crdt(&a);
-        assert_eq!((ab_c.prefill_ubp, ab_c.decode_ubp_per_s, ab_c.step_count), before);
+        assert_eq!(
+            (ab_c.prefill_ubp, ab_c.decode_ubp_per_s, ab_c.step_count),
+            before
+        );
 
         // Multi-machine concurrent calibration converges new model kappa
         let mut fitter = ConsensusFitter::default();
@@ -475,5 +493,31 @@ mod tests {
         let k = fitter.profiles["gpt-7.0-nova"].kappa_ubp_per_ktok;
         assert!((k - 200).abs() <= 15, "Expected kappa ~200, got {}", k);
         assert_eq!(fitter.profiles["gpt-7.0-nova"].status, "locked");
+    }
+
+    #[test]
+    fn equal_count_same_origin_is_a_total_order() {
+        let stats = |pre, dec| OriginFitStats {
+            step_count: 2,
+            sum_prefill_ubp: pre,
+            sum_decode_ubp_per_s: dec,
+            sum_dt_ds: 90,
+        };
+        let mut a = ModelFitProfile::from_prior("model", PoolCode::Codex);
+        let mut b = a.clone();
+        let mut c = a.clone();
+        a.merge_origin_crdt("origin", stats(10, 3));
+        b.merge_origin_crdt("origin", stats(11, 1));
+        c.merge_origin_crdt("origin", stats(11, 2));
+        let mut left = a.clone();
+        left.merge_profile_crdt(&b);
+        b.merge_profile_crdt(&a);
+        assert_eq!(left, b);
+        left.merge_profile_crdt(&c);
+        c.merge_profile_crdt(&b);
+        a.merge_profile_crdt(&c);
+        a.merge_profile_crdt(&c);
+        assert_eq!(left, a);
+        assert_eq!(a.by_origin["origin"], stats(11, 2));
     }
 }

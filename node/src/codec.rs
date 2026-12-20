@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
+pub const SEND_BATCH_FRAMES: usize = 128;
 pub const WIRE_MAGIC: u8 = 0x51; // 'Q' single frame
 pub const WIRE_MAGIC_BATCH: u8 = 0x52; // 'R' micro-batched multi-frame E2EE packet
 pub const WIRE_VERSION: u8 = 2; // v2 adds incarnation + authoritative values + per-peer dict namespaces
+pub const MAX_ARCHIVE_BLOCK_RECORDS: usize = 250_000;
 pub const COLUMNAR_V3_MAGIC: u8 = 0xC3;
 
 /// Pool channel compact 2-bit code
@@ -39,14 +41,6 @@ impl PoolCode {
         }
     }
 
-    pub fn from_u8_lossy(v: u8) -> Self {
-        match v {
-            0 => Self::Codex,
-            1 => Self::Gemini,
-            _ => Self::Claude,
-        }
-    }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -58,7 +52,12 @@ impl PoolCode {
     pub fn from_channel_and_model(channel: &str, model: &str) -> Self {
         let ch = channel.to_lowercase();
         let ml = model.to_lowercase();
-        if ch == "c" || ch == "codex" || ml.starts_with("gpt") || ml.starts_with("o3") || ml.starts_with("o4") {
+        if ch == "c"
+            || ch == "codex"
+            || ml.starts_with("gpt")
+            || ml.starts_with("o3")
+            || ml.starts_with("o4")
+        {
             Self::Codex
         } else if ch == "l"
             || ch == "claude"
@@ -260,13 +259,21 @@ impl StringInterner {
     }
 
     pub fn all_models(&self) -> Vec<(u16, String)> {
-        let mut out: Vec<_> = self.id_to_model.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut out: Vec<_> = self
+            .id_to_model
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         out.sort_by_key(|(k, _)| *k);
         out
     }
 
     pub fn all_nodes(&self) -> Vec<(u16, String)> {
-        let mut out: Vec<_> = self.id_to_node.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut out: Vec<_> = self
+            .id_to_node
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         out.sort_by_key(|(k, _)| *k);
         out
     }
@@ -296,6 +303,9 @@ pub fn read_uvarint(data: &[u8], pos: &mut usize) -> Option<u64> {
     while *pos < data.len() {
         let byte = data[*pos];
         *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         result |= ((byte & 0x7F) as u64) << shift;
         if (byte & 0x80) == 0 {
             return Some(result);
@@ -332,6 +342,8 @@ pub fn read_svarint(data: &[u8], pos: &mut usize) -> Option<i64> {
 /// Eliminates node_id=1 and dynamic model_id>=9 cross-machine collisions completely!
 #[derive(Clone, Debug)]
 pub struct WireDeltaState {
+    tx_nodes: HashMap<String, u16>,
+    tx_models: HashMap<String, u16>,
     pub last_ts_ds: i64,
     pub last_seq: u64,
     /// Per-peer node ID -> node_name namespace
@@ -362,6 +374,11 @@ impl Default for WireDeltaState {
             last_ts_ds: 0,
             last_seq: 0,
             peer_nodes: HashMap::new(),
+            tx_nodes: HashMap::new(),
+            tx_models: peer_models
+                .iter()
+                .map(|(&id, name)| (name.clone(), id))
+                .collect(),
             peer_models,
         }
     }
@@ -375,11 +392,105 @@ impl WireDeltaState {
             .unwrap_or_else(|| format!("unknown-peer-node-{id}"))
     }
 
-    pub fn resolve_peer_model(&self, id: u16) -> String {
-        self.peer_models
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("unknown-model-{id}"))
+    // A received numeric ID has no meaning on another connection. Allocate
+    // from resolved names and put link-local definitions before the first use.
+    pub fn encode_link(&mut self, envs: &[MeshEnvelope]) -> Vec<Vec<u8>> {
+        self.encode_for_link(envs, false)
+    }
+
+    pub fn encode_datagram(&mut self, env: &MeshEnvelope) -> Vec<Vec<u8>> {
+        self.last_ts_ds = 0;
+        self.last_seq = 0;
+        self.encode_for_link(std::slice::from_ref(env), true)
+    }
+
+    fn encode_for_link(&mut self, envs: &[MeshEnvelope], refresh: bool) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for original in envs {
+            let mut env = original.clone();
+            let mut defs = Vec::new();
+            let mut intern = |node: bool, name: &str| -> Option<u16> {
+                let map = if node {
+                    &mut self.tx_nodes
+                } else {
+                    &mut self.tx_models
+                };
+                if let Some(&id) = map.get(name) {
+                    if refresh && (node || id > 8) {
+                        let announced = defs.iter().any(|p| {
+                            matches!(p, WirePayload::DictDefine { is_node, id: other, .. }
+                                if *is_node == node && *other == id)
+                        });
+                        if !announced {
+                            defs.push(WirePayload::DictDefine {
+                                is_node: node,
+                                id,
+                                name: name.to_owned(),
+                            });
+                        }
+                    }
+                    return Some(id);
+                }
+                let id = u16::try_from(map.len() + 1).ok()?;
+                map.insert(name.to_owned(), id);
+                defs.push(WirePayload::DictDefine {
+                    is_node: node,
+                    id,
+                    name: name.to_owned(),
+                });
+                Some(id)
+            };
+            let Some(oid) = intern(true, &env.origin_name) else {
+                continue;
+            };
+            env.origin_id = oid;
+            let send = match &mut env.payload {
+                WirePayload::DictDefine { is_node, name, .. } => {
+                    intern(*is_node, name);
+                    false
+                }
+                WirePayload::FlightDelta { flights } => {
+                    flights.iter_mut().all(|(_, mid, name, _, _)| {
+                        if let Some(id) = intern(false, name) {
+                            *mid = id;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                }
+                WirePayload::DebitResidual {
+                    model_id,
+                    model_name,
+                    ..
+                }
+                | WirePayload::CurveCrdt {
+                    model_id,
+                    model_name,
+                    ..
+                } => {
+                    if let Some(id) = intern(false, model_name) {
+                        *model_id = id;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            };
+            for payload in defs {
+                frames.push(self.encode_envelope(&MeshEnvelope {
+                    ttl: 1,
+                    seq: 0,
+                    payload,
+                    ..env.clone()
+                }));
+            }
+            if send {
+                frames.push(self.encode_envelope(&env));
+            }
+        }
+        frames
     }
 
     pub fn encode_envelope(&mut self, env: &MeshEnvelope) -> Vec<u8> {
@@ -532,8 +643,8 @@ impl WireDeltaState {
         }
         let kind_raw = data[0] & 0x0F;
         let mut pos = 1usize;
-        let origin_id = read_uvarint(data, &mut pos)? as u16;
-        let incarnation = read_uvarint(data, &mut pos)? as u32;
+        let origin_id = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
+        let incarnation = u32::try_from(read_uvarint(data, &mut pos)?).ok()?;
         let ttl = *data.get(pos)?;
         pos += 1;
         let dseq = read_svarint(data, &mut pos)?;
@@ -547,7 +658,7 @@ impl WireDeltaState {
             1 => {
                 let is_node = *data.get(pos)? != 0;
                 pos += 1;
-                let id = read_uvarint(data, &mut pos)? as u16;
+                let id = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
                 let len = read_uvarint(data, &mut pos)? as usize;
                 let slice = data.get(pos..pos + len)?;
                 let name = String::from_utf8_lossy(slice).to_string();
@@ -567,9 +678,9 @@ impl WireDeltaState {
                     pos += 1;
                     let pool = PoolCode::from_u8(flags & 0x03).ok()?;
                     let inf = (flags & 0x04) != 0;
-                    let mid = read_uvarint(data, &mut pos)? as u16;
+                    let mid = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
                     let age_ds = read_svarint(data, &mut pos)?;
-                    let mname = self.resolve_peer_model(mid);
+                    let mname = self.peer_models.get(&mid)?.clone();
                     flights.push((pool, mid, mname, ts_ds - age_ds, inf));
                 }
                 WirePayload::FlightDelta { flights }
@@ -577,14 +688,17 @@ impl WireDeltaState {
             3 => {
                 let pool = PoolCode::from_u8(*data.get(pos)?).ok()?;
                 pos += 1;
-                let model_id = read_uvarint(data, &mut pos)? as u16;
-                let elapsed_ds = read_uvarint(data, &mut pos)? as u32;
+                let model_id = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
+                let elapsed_ds = u32::try_from(read_uvarint(data, &mut pos)?).ok()?;
                 let actual_ubp = read_svarint(data, &mut pos)?;
                 let residual_ubp = read_svarint(data, &mut pos)?;
-                let prefill_share_permille = read_uvarint(data, &mut pos)? as u16;
+                let prefill_share_permille = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
+                if prefill_share_permille > 1000 {
+                    return None;
+                }
                 let equiv_out_tokens = read_uvarint(data, &mut pos)?;
                 let pred_ubp = actual_ubp - residual_ubp;
-                let model_name = self.resolve_peer_model(model_id);
+                let model_name = self.peer_models.get(&model_id)?.clone();
                 WirePayload::DebitResidual {
                     pool,
                     model_id,
@@ -627,14 +741,14 @@ impl WireDeltaState {
             5 => {
                 let pool = PoolCode::from_u8(*data.get(pos)?).ok()?;
                 pos += 1;
-                let model_id = read_uvarint(data, &mut pos)? as u16;
+                let model_id = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
                 let step_count = read_uvarint(data, &mut pos)?;
                 let sum_prefill_ubp = read_svarint(data, &mut pos)?;
                 let sum_decode_ubp_per_s = read_svarint(data, &mut pos)?;
                 let sum_dt_ds = read_uvarint(data, &mut pos)?;
                 let kappa_ubp_per_ktok = read_svarint(data, &mut pos)?;
                 let kappa_weight = read_uvarint(data, &mut pos)?;
-                let model_name = self.resolve_peer_model(model_id);
+                let model_name = self.peer_models.get(&model_id)?.clone();
                 WirePayload::CurveCrdt {
                     model_id,
                     model_name,
@@ -650,7 +764,7 @@ impl WireDeltaState {
             6 => {
                 let mode_code = *data.get(pos)?;
                 pos += 1;
-                let active_flights = read_uvarint(data, &mut pos)? as u16;
+                let active_flights = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
                 let echo_seq = read_uvarint(data, &mut pos)?;
                 WirePayload::Heartbeat {
                     active_flights,
@@ -670,7 +784,7 @@ impl WireDeltaState {
                     pos += 1;
                     let transport_code = flags & 0x0F;
                     let online = (flags & 0x80) != 0;
-                    let rtt_x10_ms = read_uvarint(data, &mut pos)? as u32;
+                    let rtt_x10_ms = u32::try_from(read_uvarint(data, &mut pos)?).ok()?;
                     let tx_bytes = read_uvarint(data, &mut pos)?;
                     let rx_bytes = read_uvarint(data, &mut pos)?;
                     let tx_packets = read_uvarint(data, &mut pos)?;
@@ -735,11 +849,23 @@ impl E2eeCipher {
         out
     }
 
+    pub fn seal_link_batches(
+        &self,
+        tx: &mut WireDeltaState,
+        envs: &[MeshEnvelope],
+    ) -> Vec<Vec<u8>> {
+        tx.encode_link(envs)
+            .chunks(SEND_BATCH_FRAMES)
+            .map(|chunk| self.seal_batch(chunk))
+            .collect()
+    }
+
     pub fn seal_batch(&self, frames: &[Vec<u8>]) -> Vec<u8> {
         if frames.len() == 1 {
             return self.seal(&frames[0]);
         }
-        let mut combined = Vec::with_capacity(frames.iter().map(|f| f.len() + 3).sum::<usize>() + 4);
+        let mut combined =
+            Vec::with_capacity(frames.iter().map(|f| f.len() + 3).sum::<usize>() + 4);
         write_uvarint(&mut combined, frames.len() as u64);
         for f in frames {
             write_uvarint(&mut combined, f.len() as u64);
@@ -823,7 +949,15 @@ fn corrupt(msg: &str) -> std::io::Error {
 
 /// Columnar v3 lossless encoder: preserves EVERY field (including event_ordinal, pred_ubp, prefill_share_permille)
 /// with per-model median baselines + prediction residuals + delta-of-delta timestamps + Zstd level 15.
-pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32) -> std::io::Result<Vec<u8>> {
+pub fn compress_columnar_debits(
+    records: &[ColumnarDebitRecord],
+    zstd_level: i32,
+) -> std::io::Result<Vec<u8>> {
+    if records.len() > MAX_ARCHIVE_BLOCK_RECORDS
+        || records.iter().any(|r| r.prefill_share_permille > 1000)
+    {
+        return Err(corrupt("invalid archive size or prefill"));
+    }
     let mut raw = Vec::with_capacity(records.len() * 16 + 32);
     raw.push(COLUMNAR_V3_MAGIC);
     write_uvarint(&mut raw, records.len() as u64);
@@ -851,7 +985,10 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
     // Col 0: monotonic event_ordinal deltas
     let mut prev_ord = 0i64;
     for r in records {
-        let ord = r.event_ordinal as i64;
+        let ord = i64::try_from(r.event_ordinal).map_err(|_| corrupt("ordinal overflow"))?;
+        if ord <= prev_ord {
+            return Err(corrupt("non-increasing ordinal"));
+        }
         write_svarint(&mut raw, ord - prev_ord);
         prev_ord = ord;
     }
@@ -859,14 +996,24 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
     let mut prev_ts = 0i64;
     let mut prev_dt = 0i64;
     for r in records {
-        let dt = r.ts_ds - prev_ts;
-        write_svarint(&mut raw, dt - prev_dt);
+        let dt = r
+            .ts_ds
+            .checked_sub(prev_ts)
+            .ok_or_else(|| corrupt("column overflow"))?;
+        write_svarint(
+            &mut raw,
+            dt.checked_sub(prev_dt)
+                .ok_or_else(|| corrupt("column overflow"))?,
+        );
         prev_ts = r.ts_ds;
         prev_dt = dt;
     }
     // Col 2: packed pool + origin_id
     for r in records {
-        write_uvarint(&mut raw, ((r.origin_id as u64) << 2) | (r.pool as u64 & 0x03));
+        write_uvarint(
+            &mut raw,
+            ((r.origin_id as u64) << 2) | (r.pool as u64 & 0x03),
+        );
     }
     // Col 3: model_ids
     for r in records {
@@ -878,12 +1025,22 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
     }
     // Col 5: actual_ubp relative to per-model block median
     for r in records {
-        let base = base_map.get(&r.model_id).copied().unwrap_or(0);
-        write_svarint(&mut raw, r.actual_ubp - base);
+        let base = base_map[&r.model_id];
+        write_svarint(
+            &mut raw,
+            r.actual_ubp
+                .checked_sub(base)
+                .ok_or_else(|| corrupt("column overflow"))?,
+        );
     }
     // Col 6: exact prediction residual (actual_ubp - pred_ubp) -> preserves pred_ubp 100% losslessly!
     for r in records {
-        write_svarint(&mut raw, r.actual_ubp - r.pred_ubp);
+        write_svarint(
+            &mut raw,
+            r.actual_ubp
+                .checked_sub(r.pred_ubp)
+                .ok_or_else(|| corrupt("column overflow"))?,
+        );
     }
     // Col 7: prefill_share_permille delta
     let mut prev_pf = 720i64;
@@ -904,7 +1061,9 @@ pub fn compress_columnar_debits(records: &[ColumnarDebitRecord], zstd_level: i32
 
 /// Strictly validates every column, pool code, and EOF boundary (zero silent fallback to 0!).
 pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<ColumnarDebitRecord>> {
-    let mut dec = zstd::stream::Decoder::new(compressed)?;
+    // Even maximal varints and one baseline per record fit within this bound.
+    let mut dec =
+        zstd::stream::Decoder::new(compressed)?.take((MAX_ARCHIVE_BLOCK_RECORDS * 112 + 32) as u64);
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)?;
 
@@ -912,25 +1071,39 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
         return Err(corrupt("unsupported or corrupt columnar archive magic"));
     }
     let mut pos = 1usize;
-    let n = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing record count"))? as usize;
-    if n > 5_000_000 {
+    let n = usize::try_from(
+        read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing record count"))?,
+    )
+    .map_err(|_| corrupt("record count overflow"))?;
+    if n > MAX_ARCHIVE_BLOCK_RECORDS {
         return Err(corrupt("archive record count exceeds safety limit"));
     }
-    let bcnt = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing baseline count"))? as usize;
+    let bcnt = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing baseline count"))?;
+    if bcnt > n as u64 {
+        return Err(corrupt("invalid baseline count"));
+    }
+    let bcnt = bcnt as usize;
     let mut base_map: HashMap<u16, i64> = HashMap::with_capacity(bcnt.min(1024));
     for _ in 0..bcnt {
-        let mid = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt baseline mid"))? as u16;
+        let mid = u16::try_from(
+            read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt baseline mid"))?,
+        )
+        .map_err(|_| corrupt("column out of range"))?;
         let b = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt baseline val"))?;
-        base_map.insert(mid, b);
+        if base_map.insert(mid, b).is_some() {
+            return Err(corrupt("duplicate baseline"));
+        }
     }
 
     let mut ord_col = Vec::with_capacity(n);
     let mut prev_ord = 0i64;
     for _ in 0..n {
         let d = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt ordinal col"))?;
-        let o = prev_ord + d;
-        if o < 0 {
-            return Err(corrupt("negative event ordinal"));
+        let o = prev_ord
+            .checked_add(d)
+            .ok_or_else(|| corrupt("column overflow"))?;
+        if o <= prev_ord {
+            return Err(corrupt("non-increasing ordinal"));
         }
         ord_col.push(o as u64);
         prev_ord = o;
@@ -941,8 +1114,12 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
     let mut prev_dt = 0i64;
     for _ in 0..n {
         let ddt = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt ts col"))?;
-        let dt = prev_dt + ddt;
-        let ts = prev_ts + dt;
+        let dt = prev_dt
+            .checked_add(ddt)
+            .ok_or_else(|| corrupt("column overflow"))?;
+        let ts = prev_ts
+            .checked_add(dt)
+            .ok_or_else(|| corrupt("column overflow"))?;
         ts_col.push(ts);
         prev_ts = ts;
         prev_dt = dt;
@@ -952,22 +1129,36 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
     for _ in 0..n {
         let v = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt origin/pool col"))?;
         let pool = PoolCode::from_u8((v & 0x03) as u8).map_err(corrupt)?;
-        op_col.push(((v >> 2) as u16, pool));
+        op_col.push((
+            u16::try_from(v >> 2).map_err(|_| corrupt("origin overflow"))?,
+            pool,
+        ));
     }
 
     let mut mid_col = Vec::with_capacity(n);
     for _ in 0..n {
-        mid_col.push(read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt model_id col"))? as u16);
+        mid_col.push(
+            u16::try_from(
+                read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt model_id col"))?,
+            )
+            .map_err(|_| corrupt("column out of range"))?,
+        );
     }
 
     let mut el_col = Vec::with_capacity(n);
     for _ in 0..n {
-        el_col.push(read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt elapsed col"))? as u32);
+        el_col.push(
+            u32::try_from(
+                read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt elapsed col"))?,
+            )
+            .map_err(|_| corrupt("column out of range"))?,
+        );
     }
 
     let mut act_diff_col = Vec::with_capacity(n);
     for _ in 0..n {
-        act_diff_col.push(read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt actual col"))?);
+        act_diff_col
+            .push(read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt actual col"))?);
     }
 
     let mut res_col = Vec::with_capacity(n);
@@ -979,8 +1170,13 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
     let mut prev_pf = 720i64;
     for _ in 0..n {
         let d = read_svarint(&raw, &mut pos).ok_or_else(|| corrupt("corrupt prefill col"))?;
-        let pf = prev_pf + d;
-        pf_col.push(pf.clamp(0, 1000) as u16);
+        let pf = prev_pf
+            .checked_add(d)
+            .ok_or_else(|| corrupt("column overflow"))?;
+        if !(0..=1000).contains(&pf) {
+            return Err(corrupt("invalid prefill"));
+        }
+        pf_col.push(u16::try_from(pf).map_err(|_| corrupt("invalid prefill"))?);
         prev_pf = pf;
     }
 
@@ -995,9 +1191,15 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let base = base_map.get(&mid_col[i]).copied().unwrap_or(0);
-        let actual_ubp = base + act_diff_col[i];
-        let pred_ubp = actual_ubp - res_col[i];
+        let base = *base_map
+            .get(&mid_col[i])
+            .ok_or_else(|| corrupt("missing model baseline"))?;
+        let actual_ubp = base
+            .checked_add(act_diff_col[i])
+            .ok_or_else(|| corrupt("column overflow"))?;
+        let pred_ubp = actual_ubp
+            .checked_sub(res_col[i])
+            .ok_or_else(|| corrupt("column overflow"))?;
         out.push(ColumnarDebitRecord {
             event_ordinal: ord_col[i],
             ts_ds: ts_col[i],
@@ -1104,7 +1306,10 @@ mod tests {
         let d2 = rx_b.decode_envelope(&plains[2]).expect("d2");
         match d2.payload {
             WirePayload::AnchorResidual { server_rem_ubp, .. } => {
-                assert_eq!(server_rem_ubp, 8_000_000, "Fresh receiver must decode exact 80.00% anchor!");
+                assert_eq!(
+                    server_rem_ubp, 8_000_000,
+                    "Fresh receiver must decode exact 80.00% anchor!"
+                );
             }
             _ => panic!("expected AnchorResidual"),
         }
@@ -1153,5 +1358,36 @@ mod tests {
         // Truncated/corrupt archive MUST return Err (never substitute 0s!)
         let truncated = &compressed[..compressed.len() / 2];
         assert!(decompress_columnar_debits(truncated).is_err());
+    }
+
+    #[test]
+    fn malformed_columns_never_narrow_clamp_or_default() {
+        let check = |fields: &[u64]| {
+            let mut raw = vec![COLUMNAR_V3_MAGIC];
+            for &v in fields {
+                write_uvarint(&mut raw, v);
+            }
+            let compressed = zstd::encode_all(&raw[..], 1).unwrap();
+            decompress_columnar_debits(&compressed)
+        };
+        let good = [1, 1, 1, 0, 2, 0, 4, 1, 20, 0, 0, 0, 1];
+        assert!(check(&good).is_ok());
+        for (i, value) in [
+            (2, 65536),
+            (6, 65536 << 2),
+            (7, 65536),
+            (7, 2),
+            (8, 1 << 32),
+            (11, 562),
+            (11, 1441),
+        ] {
+            let mut fields = good;
+            fields[i] = value;
+            assert_eq!(
+                check(&fields).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+        assert!(check(&[MAX_ARCHIVE_BLOCK_RECORDS as u64 + 1, 0]).is_err());
     }
 }

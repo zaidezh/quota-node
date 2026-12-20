@@ -1,6 +1,6 @@
 [package]
 name = "quota-node"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zaidezh/quota-node"
@@ -17,7 +17,7 @@ panic = "abort"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "io-std", "process", "signal", "macros"] }
 axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "0.8"
 notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
 chacha20poly1305 = "0.10"

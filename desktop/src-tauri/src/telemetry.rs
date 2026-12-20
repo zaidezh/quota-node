@@ -4,10 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const LIVE_FAST_URL: &str = "http://127.0.0.1:3174/live";
-pub const LIVE_HISTORY_URL: &str = "http://127.0.0.1:3174/history";
-pub const LIVE_REFRESH_URL: &str = "http://127.0.0.1:3174/refresh";
-pub const PEER_MODE_URL: &str = "http://127.0.0.1:3174/peer/mode";
+use crate::ipc_client::request;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SparkPoint {
@@ -105,6 +102,7 @@ pub struct PeerNodeSummary {
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
     pub source: String, // "live_mem" | "local_file" | "none"
+    pub transport: Option<String>,
     pub fetched_at_ms: u64,
     pub updated_at: Option<String>,
     pub error: Option<String>,
@@ -156,6 +154,7 @@ impl TelemetrySnapshot {
     pub fn empty(err: Option<String>) -> Self {
         Self {
             source: "none".to_string(),
+            transport: None,
             fetched_at_ms: now_ms(),
             updated_at: None,
             error: err,
@@ -236,13 +235,24 @@ fn ultra_short_model_name(m: &str) -> String {
         .collect();
     let ver = parts
         .iter()
-        .find(|p| p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        .find(|p| {
+            p.chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        })
         .copied();
-    let skip = ["gpt", "gemini", "claude", "high", "medium", "low", "pro", "preview", "latest"];
+    let skip = [
+        "gpt", "gemini", "claude", "high", "medium", "low", "pro", "preview", "latest",
+    ];
     let stem = parts.iter().find(|p| {
         let lp = p.to_lowercase();
         !skip.contains(&lp.as_str())
-            && !p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && !p
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
     });
     match (ver, stem) {
         (Some(v), Some(s)) => {
@@ -255,7 +265,10 @@ fn ultra_short_model_name(m: &str) -> String {
     }
 }
 
-fn extract_sparkline(series: &[Value], extractor: impl Fn(&Value) -> Option<f64>) -> Vec<SparkPoint> {
+fn extract_sparkline(
+    series: &[Value],
+    extractor: impl Fn(&Value) -> Option<f64>,
+) -> Vec<SparkPoint> {
     let mut raw: Vec<SparkPoint> = Vec::new();
     let max_t = series
         .iter()
@@ -265,7 +278,9 @@ fn extract_sparkline(series: &[Value], extractor: impl Fn(&Value) -> Option<f64>
     let cutoff = max_t - 6.0 * 3600.0;
 
     for pt in series {
-        let Some(t) = as_f64(pt.get("t")) else { continue };
+        let Some(t) = as_f64(pt.get("t")) else {
+            continue;
+        };
         if t < cutoff {
             continue;
         }
@@ -448,7 +463,8 @@ fn account_flight_summary(
 fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> TelemetrySnapshot {
     let flights = parse_flights(root.get("active_flights").and_then(|v| v.as_array()));
     let peers = parse_peers(root.get("peers").and_then(|v| v.as_array()));
-    let peer_sync_mode = as_str(root.get("peer_sync_mode")).unwrap_or_else(|| cfg.peer_sync_mode.clone());
+    let peer_sync_mode =
+        as_str(root.get("peer_sync_mode")).unwrap_or_else(|| cfg.peer_sync_mode.clone());
     let (codex_act, codex_mod, codex_mods) = account_flight_summary(&flights, "codex");
     let (google_act, google_mod, google_mods) = account_flight_summary(&flights, "agy");
 
@@ -535,7 +551,11 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             hours_until_reset: codex_h_reset,
             reset_time: as_str(c.and_then(|x| x.get("reset_time"))),
             bp_to_next_step: as_f64(c.and_then(|x| x.get("bp_to_next_step"))),
-            sparkline: extras.sparklines.get("codex-gpt").cloned().unwrap_or_default(),
+            sparkline: extras
+                .sparklines
+                .get("codex-gpt")
+                .cloned()
+                .unwrap_or_default(),
         }],
     };
 
@@ -631,6 +651,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
 
     TelemetrySnapshot {
         source: "live_mem".to_string(),
+        transport: None,
         fetched_at_ms: now_ms(),
         updated_at: as_str(root.get("updated_at")),
         error: None,
@@ -673,7 +694,9 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
     let mut series = Vec::new();
     if let Some(arr) = root.get("series").and_then(|v| v.as_array()) {
         for pt in arr {
-            let Some(t) = as_f64(pt.get("t")) else { continue };
+            let Some(t) = as_f64(pt.get("t")) else {
+                continue;
+            };
             series.push(HistorySeriesPoint {
                 t,
                 kind: as_str(pt.get("kind")).unwrap_or_default(),
@@ -711,44 +734,25 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
 }
 
 pub async fn fetch_extras(client: &reqwest::Client) -> Option<CachedExtras> {
-    if let Ok(val) = crate::ipc_client::ipc_call("GET", "/history?hours=6", None, 1000).await {
-        return Some(extract_extras_from_series(&val));
-    }
-    let url = format!("{LIVE_HISTORY_URL}?hours=6");
-    if let Ok(resp) = client
-        .get(&url)
-        .timeout(Duration::from_millis(1200))
-        .send()
+    let (data, _) = request(client, "GET", "/history?hours=6", None, 1200)
         .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                return Some(extract_extras_from_series(&val));
-            }
-        }
-    }
-    None
+        .ok()?;
+    Some(extract_extras_from_series(&data))
 }
 
-pub async fn fetch_history_bundle(client: &reqwest::Client, hours: f64) -> Result<HistoryBundle, String> {
-    let ipc_path = format!("/history?hours={hours}");
-    if let Ok(val) = crate::ipc_client::ipc_call("GET", &ipc_path, None, 1500).await {
-        return Ok(parse_history_bundle(&val, hours));
-    }
-    let url = format!("{LIVE_HISTORY_URL}?hours={hours}");
-    if let Ok(resp) = client
-        .get(&url)
-        .timeout(Duration::from_millis(1800))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                return Ok(parse_history_bundle(&val, hours));
-            }
-        }
-    }
-    Err("Telemetry node unavailable".to_string())
+pub async fn fetch_history_bundle(
+    client: &reqwest::Client,
+    hours: f64,
+) -> Result<HistoryBundle, String> {
+    let (data, _) = request(
+        client,
+        "GET",
+        &format!("/history?hours={hours}"),
+        None,
+        1800,
+    )
+    .await?;
+    Ok(parse_history_bundle(&data, hours))
 }
 
 pub async fn fetch_fast_telemetry(
@@ -756,45 +760,29 @@ pub async fn fetch_fast_telemetry(
     cfg: &UserConfig,
     extras: &CachedExtras,
 ) -> (TelemetrySnapshot, Option<CachedExtras>) {
-    // Primary path: Zero-Port OS-Native IPC (Windows Named Pipe / Unix Domain Socket, <0.5ms!)
-    if let Ok(val) = crate::ipc_client::ipc_call("GET", "/live", None, 450).await {
-        return (parse_live_fast(&val, cfg, extras), None);
-    }
-    // Optional HTTP fallback if daemon was explicitly started with --http-bind
-    if let Ok(resp) = client
-        .get(LIVE_FAST_URL)
-        .timeout(Duration::from_millis(450))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                return (parse_live_fast(&val, cfg, extras), None);
-            }
+    let snap = match request(client, "GET", "/live", None, 450).await {
+        Ok((data, transport)) => {
+            let mut snap = parse_live_fast(&data, cfg, extras);
+            snap.transport = Some(transport.to_owned());
+            snap
         }
-    }
-
-    (TelemetrySnapshot::empty(Some("Waiting for quota-node IPC".to_string())), None)
+        Err(error) => TelemetrySnapshot::empty(Some(error)),
+    };
+    (snap, None)
 }
 
 pub async fn push_peer_sync_mode(client: &reqwest::Client, mode: &str) {
-    if crate::ipc_client::ipc_call(
+    if let Err(error) = request(
+        client,
         "POST",
         "/peer/mode",
-        Some(serde_json::json!({ "mode": mode })),
+        Some(serde_json::json!({"mode":mode})),
         1200,
     )
     .await
-    .is_ok()
     {
-        return;
+        eprintln!("peer mode update failed: {error}");
     }
-    let _ = client
-        .post(PEER_MODE_URL)
-        .json(&serde_json::json!({ "mode": mode }))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await;
 }
 
 pub async fn trigger_force_refresh(
@@ -802,15 +790,8 @@ pub async fn trigger_force_refresh(
     cfg: &UserConfig,
     extras: &CachedExtras,
 ) -> (TelemetrySnapshot, Option<CachedExtras>) {
-    if crate::ipc_client::ipc_call("POST", "/refresh", None, 1200)
-        .await
-        .is_err()
-    {
-        let _ = client
-            .post(LIVE_REFRESH_URL)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
+    if let Err(error) = request(client, "POST", "/refresh", None, 1200).await {
+        return (TelemetrySnapshot::empty(Some(error)), None);
     }
     tokio::time::sleep(Duration::from_millis(850)).await;
     let new_ex = fetch_extras(client).await;

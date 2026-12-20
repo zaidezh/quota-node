@@ -672,26 +672,11 @@ async fn node_api_request(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    if let Ok(v) = ipc_client::ipc_call(&method, &path, body.clone(), 2500).await {
-        return Ok(v);
+    let (mut data, transport) = ipc_client::request(&state.client, &method, &path, body, 2500).await?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("transport".into(), transport.into());
     }
-    // Optional HTTP fallback if daemon was started with --http-bind
-    let url = format!("http://127.0.0.1:3174{path}");
-    let req = match method.to_uppercase().as_str() {
-        "PUT" => state.client.put(&url),
-        "POST" => state.client.post(&url),
-        "DELETE" => state.client.delete(&url),
-        _ => state.client.get(&url),
-    };
-    let req = if let Some(b) = body { req.json(&b) } else { req };
-    let resp = req
-        .timeout(Duration::from_millis(2500))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(|e| e.to_string())
+    Ok(data)
 }
 
 #[tauri::command]
@@ -702,6 +687,9 @@ async fn force_refresh(
     let cfg = state.config.lock().map(|g| g.clone()).unwrap_or_default();
     let ex = state.extras.lock().map(|g| g.clone()).unwrap_or_default();
     let (snap, new_ex) = telemetry::trigger_force_refresh(&state.client, &cfg, &ex).await;
+    if let Some(error) = &snap.error {
+        return Err(error.clone());
+    }
     if let Some(e) = new_ex {
         if let Ok(mut eg) = state.extras.lock() {
             *eg = e;

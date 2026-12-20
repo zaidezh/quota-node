@@ -158,11 +158,18 @@ async fn put_node_config(
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
         return Json(json!({ "ok": false, "error": format!("config save failed: {e}") }));
     }
+    let toggled = g.config.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
     g.config = candidate;
+    if toggled {
+        let _ = ctx.force_tx.try_send(());
+    }
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
-async fn post_upsert_link(State(ctx): State<ApiCtx>, Json(mut lk): Json<LinkConfig>) -> Json<Value> {
+async fn post_upsert_link(
+    State(ctx): State<ApiCtx>,
+    Json(mut lk): Json<LinkConfig>,
+) -> Json<Value> {
     if lk.id.trim().is_empty() {
         lk.id = format!("link-{}", (now_unix() as u64) % 100000);
     }
@@ -207,7 +214,7 @@ async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
-async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
+pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
     let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
     // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
     let recs = {
@@ -253,6 +260,9 @@ async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
 
     // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
     let mut g = ctx.state.write().await;
+    if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.first_ord) {
+        return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
+    }
     let max_ord = prepared.max_archived_ord;
     let remaining_debits: Vec<_> = g
         .uncompacted_debits
@@ -270,7 +280,7 @@ async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
             g.uncompacted_debits = remaining_debits;
             Json(json!({
                 "ok": true,
-                "block": info,
+                "block": info.last(), "blocks":info,
                 "storage": g.store.metrics,
             }))
         }
@@ -293,64 +303,11 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     let mut tx_delta = WireDeltaState::default();
     let link_id = format!("ws-in-{}", (now_unix() as u64) % 10000);
 
-    // Proactively send our own DictDefine handshake so the remote peer always resolves our origin_id & dynamic models.
-    {
-        let (psk, init_envs) = {
-            let mut g = ctx.state.write().await;
-            let psk = g.config.cluster_psk.clone();
-            let self_name = g.config.node_id.clone();
-            let (oid, _) = g.interner.intern_node(&self_name);
-            let inc = g.incarnation;
-            let ts_ds = (now_unix() * 10.0).round() as i64;
-            let mut envs = Vec::new();
-            let seq = g.next_seq();
-            envs.push(crate::codec::MeshEnvelope {
-                origin_id: oid,
-                origin_name: self_name.clone(),
-                incarnation: inc,
-                seq,
-                ttl: 1,
-                ts_ds,
-                payload: WirePayload::DictDefine {
-                    is_node: true,
-                    id: oid,
-                    name: self_name.clone(),
-                },
-            });
-            for (mid, mname) in g.interner.all_models() {
-                if mid > 8 {
-                    let mseq = g.next_seq();
-                    envs.push(crate::codec::MeshEnvelope {
-                        origin_id: oid,
-                        origin_name: self_name.clone(),
-                        incarnation: inc,
-                        seq: mseq,
-                        ttl: 1,
-                        ts_ds,
-                        payload: WirePayload::DictDefine {
-                            is_node: false,
-                            id: mid,
-                            name: mname,
-                        },
-                    });
-                }
-            }
-            (psk, envs)
-        };
-        let cipher = E2eeCipher::from_psk(&psk);
-        let plains: Vec<Vec<u8>> = init_envs
-            .iter()
-            .map(|e| tx_delta.encode_envelope(e))
-            .collect();
-        if !plains.is_empty() {
-            let pkt = if plains.len() == 1 {
-                cipher.seal(&plains[0])
-            } else {
-                cipher.seal_batch(&plains)
-            };
-            if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
-                return;
-            }
+    let psk = ctx.state.read().await.config.cluster_psk.clone();
+    let handshake = crate::mesh::build_dict_handshake_envs(&ctx.state).await;
+    for pkt in E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &handshake) {
+        if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
+            return;
         }
     }
 
@@ -403,7 +360,7 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                                     },
                                 }
                             };
-                            let sealed = cipher.seal(&tx_delta.encode_envelope(&ack_env));
+                            let sealed = cipher.seal_batch(&tx_delta.encode_link(&[ack_env]));
                             if ws_tx.send(Message::Binary(sealed.into())).await.is_err() {
                                 break;
                             }
@@ -419,7 +376,9 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                         continue;
                     }
                     let psk = ctx.state.read().await.config.cluster_psk.clone();
-                    let sealed = E2eeCipher::from_psk(&psk).seal(&tx_delta.encode_envelope(&env));
+                    let frames = tx_delta.encode_link(&[env]);
+                    if frames.is_empty() { continue; }
+                    let sealed = E2eeCipher::from_psk(&psk).seal_batch(&frames);
                     if ws_tx.send(Message::Binary(sealed.into())).await.is_err() {
                         break;
                     }
@@ -509,9 +468,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
             let id = s.trim_start_matches("/api/node/links/").to_string();
             delete_link(State(ctx.clone()), Path(id)).await.0
         }
-        ("POST", "/api/node/archive/compact") => {
-            post_compact_archive(State(ctx.clone())).await.0
-        }
+        ("POST", "/api/node/archive/compact") => post_compact_archive(State(ctx.clone())).await.0,
         _ => json!({ "ok": false, "error": format!("unknown ipc route {m} {p}") }),
     }
 }
@@ -527,6 +484,10 @@ where
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if trimmed == "QWIRE-STDIO" {
+            crate::mesh::run_stdio_peer_loop(ctx.state, ctx.relay_tx, lines, wr).await;
+            return;
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
             Ok(req) => {

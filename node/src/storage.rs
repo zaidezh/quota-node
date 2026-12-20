@@ -10,10 +10,12 @@
 use crate::codec::{
     compress_columnar_debits, decompress_columnar_debits, read_svarint, read_uvarint,
     write_svarint, write_uvarint, ColumnarDebitRecord, PoolCode, StringInterner,
+    MAX_ARCHIVE_BLOCK_RECORDS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,17 @@ const WAL_MAGIC_V2: &[u8; 4] = b"QWL2";
 const WAL_REC_DEBIT: u8 = 1;
 const WAL_REC_ANCHOR: u8 = 2;
 const WAL_REC_DICT: u8 = 3;
+const WAL_REC_EXACT_ANCHOR: u8 = 4;
+const WAL_REC_CURVE: u8 = 5;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CurveRecord {
+    pub event_ordinal: u64,
+    pub origin: String,
+    pub model: String,
+    pub pool: PoolCode,
+    pub stats: crate::fitting::OriginFitStats,
+}
 
 /// Standard IEEE CRC32 (pure Rust, zero external crate dependencies)
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -52,14 +65,17 @@ pub struct AnchorRecord {
 #[derive(Clone, Debug)]
 pub enum WalEvent {
     Debit(ColumnarDebitRecord),
+    Archived(ColumnarDebitRecord),
     Anchor(AnchorRecord),
+    Curve(CurveRecord),
 }
 
 impl WalEvent {
     pub fn ordinal(&self) -> u64 {
         match self {
-            Self::Debit(d) => d.event_ordinal,
+            Self::Debit(d) | Self::Archived(d) => d.event_ordinal,
             Self::Anchor(a) => a.event_ordinal,
+            Self::Curve(c) => c.event_ordinal,
         }
     }
 }
@@ -95,58 +111,62 @@ pub struct StorageMetrics {
 /// Exclusive single-writer lock handle for a data directory
 pub struct DirLock {
     _file: File,
-    path: PathBuf,
 }
 
 impl DirLock {
-    pub fn acquire(data_dir: &Path) -> std::io::Result<Self> {
+    pub fn acquire(data_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(data_dir)?;
-        let path = data_dir.join("quota-node.lock");
+        // Keep one stable inode across releases of the advisory lock.
+        let mut options = OpenOptions::new();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .share_mode(0) // Exclusive: fails immediately if another process holds this data_dir!
-                .open(&path)?;
-            let _ = file.set_len(0);
-            let _ = write!(file, "{}", std::process::id());
-            return Ok(Self { _file: file, path });
+            options.share_mode(0);
         }
-        #[cfg(not(windows))]
-        {
-            // On Unix, use atomic O_CREAT|O_EXCL check with stale-PID detection
-            if let Ok(mut f) = OpenOptions::new().create_new(true).write(true).open(&path) {
-                let _ = write!(f, "{}", std::process::id());
-                return Ok(Self { _file: f, path });
-            }
-            // Check if recorded PID is still alive
-            if let Ok(txt) = fs::read_to_string(&path) {
-                if let Ok(pid) = txt.trim().parse::<u32>() {
-                    if Path::new(&format!("/proc/{pid}")).exists() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("data_dir '{}' is already locked by PID {pid}", data_dir.display()),
-                        ));
-                    }
-                }
-            }
-            let _ = fs::remove_file(&path);
-            let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
-            let _ = write!(f, "{}", std::process::id());
-            Ok(Self { _file: f, path })
-        }
+        let file = options
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data_dir.join("quota-node.lock"))?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Self { _file: file })
     }
 }
 
-impl Drop for DirLock {
-    fn drop(&mut self) {
-        #[cfg(not(windows))]
-        let _ = fs::remove_file(&self.path);
-        let _ = &self.path;
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, msg.into())
+}
+
+fn sync_dir(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_path)?.sync_all()?;
+    Ok(())
+}
+
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let result = (|| {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        verify(&tmp)?;
+        fs::rename(&tmp, path)?;
+        sync_dir(path.parent().unwrap())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
+    result
+}
+
+pub struct ReplayResult {
+    pub events: Vec<WalEvent>,
 }
 
 pub struct AppendOnlyStore {
@@ -156,6 +176,8 @@ pub struct AppendOnlyStore {
     pending_wal_bytes: Vec<u8>,
     pending_records: usize,
     next_ordinal: u64,
+    writable: bool,
+    curves: Vec<CurveRecord>,
     pub metrics: StorageMetrics,
 }
 
@@ -170,14 +192,21 @@ impl AppendOnlyStore {
         let archive_dir = data_dir.join("archive");
         fs::create_dir_all(&archive_dir)?;
         let wal_path = data_dir.join("wal.qlog");
-        let wal_size = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-        let mut store = Self {
+        let wal_size = if wal_path.try_exists()? {
+            fs::metadata(&wal_path)?.len()
+        } else {
+            0
+        };
+        sync_dir(data_dir)?;
+        let store = Self {
             wal_path: wal_path.clone(),
             archive_dir,
             _lock: lock,
             pending_wal_bytes: Vec::with_capacity(1024),
             pending_records: 0,
             next_ordinal: 1,
+            curves: Vec::new(),
+            writable: wal_size == 0 && fs::read_dir(data_dir.join("archive"))?.next().is_none(),
             metrics: StorageMetrics {
                 wal_path: wal_path.to_string_lossy().to_string(),
                 wal_size_bytes: wal_size,
@@ -185,7 +214,6 @@ impl AppendOnlyStore {
                 ..Default::default()
             },
         };
-        store.refresh_archive_inventory();
         Ok(store)
     }
 
@@ -223,26 +251,9 @@ impl AppendOnlyStore {
     }
 
     fn encode_anchor_body(a: &AnchorRecord) -> Vec<u8> {
-        let mut rec = Vec::with_capacity(56);
-        rec.push(WAL_REC_ANCHOR);
-        write_uvarint(&mut rec, a.event_ordinal);
-        write_svarint(&mut rec, (a.ts_sec * 10.0).round() as i64);
-        rec.push(a.pool as u8);
-        write_svarint(&mut rec, (a.rem_pct * 100_000.0).round() as i64);
-        write_svarint(
-            &mut rec,
-            a.window_5h_pct
-                .map(|v| (v * 100_000.0).round() as i64)
-                .unwrap_or(-1),
-        );
-        write_svarint(&mut rec, a.reset_ts_sec);
-        write_svarint(
-            &mut rec,
-            a.credits.map(|v| (v * 100.0).round() as i64).unwrap_or(-1),
-        );
-        let ob = a.origin_node.as_bytes();
-        write_uvarint(&mut rec, ob.len() as u64);
-        rec.extend_from_slice(ob);
+        // Preserve fractional timestamps, display fields and optional values exactly.
+        let mut rec = vec![WAL_REC_EXACT_ANCHOR];
+        serde_json::to_writer(&mut rec, a).expect("anchor serialization to Vec");
         rec
     }
 
@@ -263,6 +274,17 @@ impl AppendOnlyStore {
         self.push_framed(&body);
     }
 
+    fn encode_curve_body(curve: &CurveRecord) -> Vec<u8> {
+        let mut body = vec![WAL_REC_CURVE];
+        serde_json::to_writer(&mut body, curve).expect("curve serialization to Vec");
+        body
+    }
+
+    pub fn stage_curve(&mut self, curve: CurveRecord) {
+        self.push_framed(&Self::encode_curve_body(&curve));
+        self.curves.push(curve);
+    }
+
     pub fn stage_anchor(&mut self, a: &AnchorRecord) {
         let body = Self::encode_anchor_body(a);
         self.push_framed(&body);
@@ -274,14 +296,11 @@ impl AppendOnlyStore {
         self.metrics.wal_records_buffered = self.pending_records;
     }
 
-    pub fn clear_staged(&mut self) {
-        self.pending_wal_bytes.clear();
-        self.pending_records = 0;
-        self.metrics.wal_records_buffered = 0;
-    }
-
     /// Durable batched sequential WAL append with `sync_data()` and rollback-on-partial-write!
     pub fn flush_wal(&mut self) -> std::io::Result<usize> {
+        if !self.writable {
+            return Err(invalid("WAL recovery required before append"));
+        }
         if self.pending_wal_bytes.is_empty() {
             return Ok(0);
         }
@@ -293,6 +312,18 @@ impl AppendOnlyStore {
                 .open(&self.wal_path)?;
             let start_len = fh.seek(SeekFrom::End(0))?;
             let need_header = start_len == 0;
+            if start_len != self.metrics.wal_size_bytes {
+                return Err(invalid("WAL length changed since recovery"));
+            }
+            if !need_header {
+                fh.rewind()?;
+                let mut magic = [0; 4];
+                fh.read_exact(&mut magic)?;
+                if &magic != WAL_MAGIC_V2 {
+                    return Err(invalid("invalid WAL header during append"));
+                }
+                fh.seek(SeekFrom::End(0))?;
+            }
             let mut written = 0usize;
             if let Err(e) = (|| -> std::io::Result<()> {
                 if need_header {
@@ -302,11 +333,16 @@ impl AppendOnlyStore {
                 fh.write_all(&self.pending_wal_bytes)?;
                 written += self.pending_wal_bytes.len();
                 fh.sync_data()?;
+                if need_header {
+                    sync_dir(self.wal_path.parent().unwrap())?;
+                }
                 Ok(())
             })() {
                 // Roll back partial tail so subsequent retries never leave corrupt prefix bytes!
-                let _ = fh.set_len(start_len);
-                let _ = fh.sync_data();
+                self.writable = false;
+                fh.set_len(start_len)?;
+                fh.sync_all()?;
+                self.writable = true;
                 return Err(e);
             }
             Ok(written)
@@ -319,7 +355,7 @@ impl AppendOnlyStore {
                 self.metrics.wal_records_buffered = 0;
                 self.metrics.wal_bytes_written_session += written as u64;
                 self.metrics.wal_writes_session += 1;
-                self.metrics.wal_size_bytes = fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
+                self.metrics.wal_size_bytes += written as u64;
                 self.metrics.last_io_error = None;
                 Ok(written)
             }
@@ -330,271 +366,389 @@ impl AppendOnlyStore {
         }
     }
 
-    /// Replay archives + WAL into ONE unified, CRC32-verified, deduplicated, ordinal-ordered event stream!
-    /// Automatically truncates any partial/corrupt WAL tail before accepting new appends.
-    pub fn replay_all_ordered(&mut self, interner: &mut StringInterner) -> Vec<WalEvent> {
-        let mut events: Vec<WalEvent> = Vec::new();
-        let mut seen_debit_ordinals: HashSet<u64> = HashSet::new();
-        let mut max_ord = 0u64;
-        self.metrics.corrupt_archive_files.clear();
-
-        // 1. Load compressed columnar v3 archive blocks first
-        if let Ok(rd) = fs::read_dir(&self.archive_dir) {
-            let mut paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zst"))
-                .collect();
-            paths.sort();
-            for p in paths {
-                let fname = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                match fs::read(&p).and_then(|b| decompress_columnar_debits(&b)) {
-                    Ok(recs) => {
-                        for r in recs {
-                            if seen_debit_ordinals.insert(r.event_ordinal) {
-                                max_ord = max_ord.max(r.event_ordinal);
-                                events.push(WalEvent::Debit(r));
-                            }
-                        }
+    pub fn replay_all_ordered(
+        &mut self,
+        interner: &mut StringInterner,
+    ) -> io::Result<ReplayResult> {
+        self.writable = false;
+        let mut ordered = BTreeMap::new();
+        self.curves.clear();
+        self.metrics.archive_blocks.clear();
+        self.metrics.archive_total_compressed_bytes = 0;
+        self.metrics.archive_total_raw_est_bytes = 0;
+        let mut paths = fs::read_dir(&self.archive_dir)?
+            .map(|e| e.map(|v| v.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.sort();
+        for path in paths {
+            if path.extension().is_none_or(|ext| ext != "zst") {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let records = match decompress_columnar_debits(&bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    let mut magic = [0];
+                    zstd::stream::Decoder::new(&bytes[..])?.read_exact(&mut magic)?;
+                    if magic[0] != 0xc2 {
+                        return Err(invalid(format!("archive {name}: {err}")));
                     }
-                    Err(_) => {
-                        self.metrics.corrupt_archive_files.push(fname);
+                    // v2 snapshots overlapped each other and the unpruned v1 WAL.
+                    let backup = path.with_extension("zst.v2.bak");
+                    if backup.try_exists()? {
+                        return Err(invalid(format!(
+                            "legacy archive backup already exists for {name}"
+                        )));
                     }
+                    fs::rename(&path, &backup)?;
+                    sync_dir(&self.archive_dir)?;
+                    eprintln!("[quota-node] legacy Columnar v2 snapshot {name} quarantined as {name}.v2.bak; recovering from WAL only");
+                    continue;
                 }
+            };
+            let tag = name
+                .trim_end_matches(".qblk.zst")
+                .rsplit_once('-')
+                .map(|(tag, _)| tag)
+                .unwrap_or(&name)
+                .to_owned();
+            self.cache_block(block_info(name, tag, &records, bytes.len())?);
+            for d in records {
+                insert_event(&mut ordered, WalEvent::Archived(d))?;
             }
         }
-
-        // 2. Replay CRC32-verified WAL & truncate any partial/corrupt tail!
-        if let Ok(mut fh) = OpenOptions::new().read(true).write(true).open(&self.wal_path) {
+        if self.wal_path.try_exists()? {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.wal_path)?;
             let mut buf = Vec::new();
-            if fh.read_to_end(&mut buf).is_ok() && buf.len() >= 4 && &buf[0..4] == WAL_MAGIC_V2 {
-                let mut pos = 4usize;
-                let mut last_valid_offset = 4usize;
-                while pos < buf.len() {
-                    let Some(len) = read_uvarint(&buf, &mut pos) else {
-                        break;
-                    };
-                    if pos + 4 > buf.len() {
-                        break;
-                    }
-                    let expected_crc = u32::from_le_bytes([
-                        buf[pos],
-                        buf[pos + 1],
-                        buf[pos + 2],
-                        buf[pos + 3],
-                    ]);
-                    pos += 4;
-                    let end = pos.saturating_add(len as usize);
-                    if end > buf.len() {
-                        break;
-                    }
-                    let rec = &buf[pos..end];
-                    if crc32_ieee(rec) != expected_crc {
-                        break; // Corrupt tail frame -> stop & truncate here!
-                    }
-                    pos = end;
-                    last_valid_offset = end;
-
-                    if rec.is_empty() {
-                        continue;
-                    }
-                    let mut rp = 1usize;
-                    match rec[0] {
-                        WAL_REC_DICT => {
-                            let is_node = rec.get(rp).copied().unwrap_or(0) != 0;
-                            rp += 1;
-                            if let (Some(id), Some(nlen)) =
-                                (read_uvarint(rec, &mut rp), read_uvarint(rec, &mut rp))
-                            {
-                                if let Some(sl) = rec.get(rp..rp + nlen as usize) {
-                                    let name = String::from_utf8_lossy(sl).to_string();
-                                    interner.register_local_wal_dict(is_node, id as u16, name);
-                                }
-                            }
-                        }
-                        WAL_REC_DEBIT => {
-                            if let (
-                                Some(ord),
-                                Some(ts_ds),
-                                Some(origin_id),
-                                Some(pool_b),
-                                Some(model_id),
-                                Some(elapsed_ds),
-                                Some(actual_ubp),
-                                Some(pred_ubp),
-                                Some(pf_share),
-                                Some(tok),
-                            ) = (
-                                read_uvarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_uvarint(rec, &mut rp),
-                                rec.get(rp).copied().map(|b| {
-                                    rp += 1;
-                                    b
-                                }),
-                                read_uvarint(rec, &mut rp),
-                                read_uvarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_uvarint(rec, &mut rp),
-                                read_uvarint(rec, &mut rp),
-                            ) {
-                                if seen_debit_ordinals.insert(ord) {
-                                    max_ord = max_ord.max(ord);
-                                    events.push(WalEvent::Debit(ColumnarDebitRecord {
-                                        event_ordinal: ord,
-                                        ts_ds,
-                                        origin_id: origin_id as u16,
-                                        pool: PoolCode::from_u8_lossy(pool_b),
-                                        model_id: model_id as u16,
-                                        elapsed_ds: elapsed_ds as u32,
-                                        actual_ubp,
-                                        pred_ubp,
-                                        prefill_share_permille: pf_share as u16,
-                                        equiv_out_tokens: tok,
-                                    }));
-                                }
-                            }
-                        }
-                        WAL_REC_ANCHOR => {
-                            if let (
-                                Some(ord),
-                                Some(ts_ds),
-                                Some(pool_b),
-                                Some(rem_ubp),
-                                Some(w5_ubp),
-                                Some(reset_ts),
-                                Some(cred_x100),
-                                Some(olen),
-                            ) = (
-                                read_uvarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                rec.get(rp).copied().map(|b| {
-                                    rp += 1;
-                                    b
-                                }),
-                                read_svarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_svarint(rec, &mut rp),
-                                read_uvarint(rec, &mut rp),
-                            ) {
-                                let origin_node = rec
-                                    .get(rp..rp + olen as usize)
-                                    .map(|s| String::from_utf8_lossy(s).to_string())
-                                    .unwrap_or_default();
-                                let reset_time = if reset_ts > 0 {
-                                    chrono::DateTime::from_timestamp(reset_ts, 0)
-                                        .map(|dt| dt.to_rfc3339())
-                                } else {
-                                    None
-                                };
-                                max_ord = max_ord.max(ord);
-                                events.push(WalEvent::Anchor(AnchorRecord {
-                                    event_ordinal: ord,
-                                    ts_sec: ts_ds as f64 / 10.0,
-                                    pool: PoolCode::from_u8_lossy(pool_b),
-                                    rem_pct: rem_ubp as f64 / 100_000.0,
-                                    server_rem_int: Some((rem_ubp as f64 / 100_000.0).round()),
-                                    window_5h_pct: if w5_ubp >= 0 {
-                                        Some(w5_ubp as f64 / 100_000.0)
-                                    } else {
-                                        None
-                                    },
-                                    reset_time,
-                                    reset_ts_sec: reset_ts,
-                                    credits: if cred_x100 >= 0 {
-                                        Some(cred_x100 as f64 / 100.0)
-                                    } else {
-                                        None
-                                    },
-                                    origin_node,
-                                }));
-                            }
-                        }
-                        _ => {}
-                    }
+            file.read_to_end(&mut buf)?;
+            self.metrics.wal_size_bytes = buf.len() as u64;
+            if buf.starts_with(b"QWAL") {
+                if !ordered.is_empty() {
+                    return Err(invalid("ambiguous legacy WAL with v3 archives"));
                 }
-                // Truncate any partial/corrupt tail so future appends land cleanly!
-                if (last_valid_offset as u64) < buf.len() as u64 {
-                    let lost = buf.len() as u64 - last_valid_offset as u64;
-                    if fh.set_len(last_valid_offset as u64).is_ok() {
-                        let _ = fh.sync_data();
-                        self.metrics.wal_repaired_tail_bytes = lost;
-                        self.metrics.wal_size_bytes = last_valid_offset as u64;
+                let migrated = migrate_v1(&buf)?;
+                drop(file);
+                let backup = self.wal_path.with_extension("qlog.v1.bak");
+                if backup.try_exists()? {
+                    if fs::read(&backup)? != buf {
+                        return Err(invalid("existing wal.qlog.v1.bak differs from legacy WAL"));
                     }
+                } else {
+                    publish(&backup, &buf, |_| Ok(()))?;
+                }
+                publish(&self.wal_path, &migrated, |_| Ok(()))?;
+                eprintln!(
+                    "[quota-node] migrated QWAL to QWL2; original retained as wal.qlog.v1.bak"
+                );
+                self.metrics.wal_size_bytes = migrated.len() as u64;
+                buf = migrated;
+                file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.wal_path)?;
+            }
+            if !buf.is_empty() && !buf.starts_with(WAL_MAGIC_V2) {
+                return Err(invalid(
+                    "short or unknown wal.qlog magic (expected QWL2 or QWAL)",
+                ));
+            }
+            let mut pos = 4;
+            while pos < buf.len() {
+                let start = pos;
+                let mut checksum_failure = false;
+                let frame = read_uvarint(&buf, &mut pos).and_then(|len| {
+                    let crc = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().ok()?);
+                    pos += 4;
+                    let end = pos.checked_add(usize::try_from(len).ok()?)?;
+                    let rec = buf.get(pos..end)?;
+                    pos = end;
+                    checksum_failure = crc32_ieee(rec) != crc;
+                    (!checksum_failure).then_some(rec)
+                });
+                let Some(body) = frame else {
+                    if checksum_failure && pos < buf.len() {
+                        return Err(invalid(format!(
+                            "WAL checksum failure at offset {start} before end of file"
+                        )));
+                    }
+                    file.set_len(start as u64)?;
+                    file.sync_all()?;
+                    self.metrics.wal_repaired_tail_bytes = (buf.len() - start) as u64;
+                    self.metrics.wal_size_bytes = start as u64;
+                    break;
+                };
+                if let Some(event) = parse_body(body, None, interner)
+                    .ok_or_else(|| invalid(format!("invalid WAL record at offset {start}")))?
+                {
+                    if let WalEvent::Curve(c) = &event {
+                        self.curves.push(c.clone());
+                    }
+                    insert_event(&mut ordered, event)?;
                 }
             }
         }
-
-        self.next_ordinal = max_ord.saturating_add(1).max(1);
-        events.sort_by_key(|e| e.ordinal());
-        events
-    }
-}
-
-/// CPU-bound pre-compressed archive payload (safe to build inside `spawn_blocking` without holding `NodeState` lock).
-pub struct PreparedArchiveBlock {
-    pub day_tag: String,
-    pub file_name: String,
-    pub max_archived_ord: u64,
-    pub record_count: usize,
-    pub compressed: Vec<u8>,
-    pub raw_json_bytes: u64,
-}
-
-impl AppendOnlyStore {
-    /// Pre-compress columnar debits off-lock (`P1-29`).
-    pub fn prepare_archive_block(
-        day_tag: &str,
-        records: &[ColumnarDebitRecord],
-    ) -> std::io::Result<PreparedArchiveBlock> {
-        let compressed = compress_columnar_debits(records, 15)?;
-        let raw_json_bytes = serde_json::to_vec(records)
-            .map(|v| v.len() as u64)
-            .unwrap_or(1);
-        let max_archived_ord = records.iter().map(|r| r.event_ordinal).max().unwrap_or(0);
-        let file_name = format!("{day_tag}-{max_archived_ord}.qblk.zst");
-        Ok(PreparedArchiveBlock {
-            day_tag: day_tag.to_string(),
-            file_name,
-            max_archived_ord,
-            record_count: records.len(),
-            compressed,
-            raw_json_bytes,
+        self.next_ordinal = ordered
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| invalid("ordinal overflow"))?;
+        self.writable = true;
+        Ok(ReplayResult {
+            events: ordered.into_values().collect(),
         })
     }
 
-    /// Commit a pre-compressed archive block atomically and rewrite WAL keeping dicts, anchors, and any newer `remaining_debits`.
+    fn cache_block(&mut self, info: ArchiveBlockInfo) {
+        let m = &mut self.metrics;
+        if let Some(index) = m
+            .archive_blocks
+            .iter()
+            .position(|b| b.file_name == info.file_name)
+        {
+            let old = m.archive_blocks.remove(index);
+            m.archive_total_compressed_bytes -= old.compressed_bytes;
+            m.archive_total_raw_est_bytes -= old.raw_json_est_bytes;
+        }
+        m.archive_total_compressed_bytes += info.compressed_bytes;
+        m.archive_total_raw_est_bytes += info.raw_json_est_bytes;
+        m.archive_blocks.push(info);
+    }
+}
+
+fn insert_event(events: &mut BTreeMap<u64, WalEvent>, event: WalEvent) -> io::Result<()> {
+    let ord = event.ordinal();
+    if ord == 0 {
+        return Err(invalid("zero WAL ordinal"));
+    }
+    if let Some(existing) = events.get(&ord) {
+        match (existing, &event) {
+            (WalEvent::Archived(a), WalEvent::Archived(b) | WalEvent::Debit(b)) if a == b => {
+                return Ok(())
+            }
+            _ => return Err(invalid(format!("conflicting event ordinal {ord}"))),
+        }
+    }
+    events.insert(ord, event);
+    Ok(())
+}
+
+fn read_text(buf: &[u8], pos: &mut usize) -> Option<String> {
+    let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let name = std::str::from_utf8(buf.get(*pos..end)?).ok()?.to_owned();
+    *pos = end;
+    Some(name)
+}
+
+// Legacy bodies lack ordinals and the debit prefill field. No defaults for malformed records.
+fn parse_body(
+    b: &[u8],
+    legacy_ord: Option<u64>,
+    dict: &mut StringInterner,
+) -> Option<Option<WalEvent>> {
+    let mut p = 1;
+    let kind = *b.first()?;
+    if kind == WAL_REC_DICT {
+        let is_node = match b.get(p)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        p += 1;
+        let id = read_uvarint(b, &mut p)?.try_into().ok()?;
+        let name = read_text(b, &mut p)?;
+        if p != b.len() {
+            return None;
+        }
+        dict.register_local_wal_dict(is_node, id, name);
+        return Some(None);
+    }
+    if kind == WAL_REC_CURVE && legacy_ord.is_none() {
+        return Some(Some(WalEvent::Curve(serde_json::from_slice(&b[p..]).ok()?)));
+    }
+    if kind == WAL_REC_EXACT_ANCHOR && legacy_ord.is_none() {
+        return Some(Some(WalEvent::Anchor(
+            serde_json::from_slice(&b[p..]).ok()?,
+        )));
+    }
+    let event_ordinal = match legacy_ord {
+        Some(n) => n,
+        None => read_uvarint(b, &mut p)?,
+    };
+    let ts_ds = read_svarint(b, &mut p)?;
+    let event = match kind {
+        WAL_REC_DEBIT => {
+            let origin_id = read_uvarint(b, &mut p)?.try_into().ok()?;
+            let pool = PoolCode::from_u8(*b.get(p)?).ok()?;
+            p += 1;
+            let model_id = read_uvarint(b, &mut p)?.try_into().ok()?;
+            let elapsed_ds = read_uvarint(b, &mut p)?.try_into().ok()?;
+            let actual_ubp = read_svarint(b, &mut p)?;
+            let pred_ubp = read_svarint(b, &mut p)?;
+            let prefill_share_permille = if legacy_ord.is_some() {
+                720
+            } else {
+                u16::try_from(read_uvarint(b, &mut p)?).ok()?
+            };
+            if prefill_share_permille > 1000 {
+                return None;
+            }
+            let equiv_out_tokens = read_uvarint(b, &mut p)?;
+            WalEvent::Debit(ColumnarDebitRecord {
+                event_ordinal,
+                ts_ds,
+                origin_id,
+                pool,
+                model_id,
+                elapsed_ds,
+                actual_ubp,
+                pred_ubp,
+                prefill_share_permille,
+                equiv_out_tokens,
+            })
+        }
+        WAL_REC_ANCHOR => {
+            let pool = PoolCode::from_u8(*b.get(p)?).ok()?;
+            p += 1;
+            let rem_pct = read_svarint(b, &mut p)? as f64 / 100_000.0;
+            let w = read_svarint(b, &mut p)?;
+            let reset_ts_sec = read_svarint(b, &mut p)?;
+            let credits = read_svarint(b, &mut p)?;
+            let origin_node = read_text(b, &mut p)?;
+            WalEvent::Anchor(AnchorRecord {
+                event_ordinal,
+                ts_sec: ts_ds as f64 / 10.0,
+                pool,
+                rem_pct,
+                server_rem_int: Some(rem_pct.round()),
+                window_5h_pct: (w >= 0).then_some(w as f64 / 100_000.0),
+                reset_time: chrono::DateTime::from_timestamp(reset_ts_sec, 0)
+                    .filter(|_| reset_ts_sec > 0)
+                    .map(|t| t.to_rfc3339()),
+                reset_ts_sec,
+                credits: (credits >= 0).then_some(credits as f64 / 100.0),
+                origin_node,
+            })
+        }
+        _ => return None,
+    };
+    (p == b.len()).then_some(Some(event))
+}
+
+fn migrate_v1(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = WAL_MAGIC_V2.to_vec();
+    let mut dict = StringInterner::new();
+    let mut pos = 4;
+    let mut ordinal = 1;
+    while pos < bytes.len() {
+        let error = || invalid("invalid legacy QWAL record; original left intact");
+        let len = usize::try_from(read_uvarint(bytes, &mut pos).ok_or_else(error)?)
+            .map_err(|_| error())?;
+        let end = pos.checked_add(len).ok_or_else(error)?;
+        let rec = bytes.get(pos..end).ok_or_else(error)?;
+        let event = parse_body(rec, Some(ordinal), &mut dict).ok_or_else(error)?;
+        let body = match event {
+            None => rec.to_vec(),
+            Some(WalEvent::Debit(d)) => AppendOnlyStore::encode_debit_body(&d),
+            Some(WalEvent::Anchor(a)) => AppendOnlyStore::encode_anchor_body(&a),
+            _ => return Err(error()),
+        };
+        AppendOnlyStore::frame_record(&mut out, &body);
+        if rec[0] != WAL_REC_DICT {
+            ordinal += 1;
+        }
+        pos = end;
+    }
+    Ok(out)
+}
+
+fn block_info(
+    file_name: String,
+    day_tag: String,
+    records: &[ColumnarDebitRecord],
+    len: usize,
+) -> io::Result<ArchiveBlockInfo> {
+    let raw_json_est_bytes = serde_json::to_vec(records)?.len() as u64;
+    Ok(ArchiveBlockInfo {
+        file_name,
+        day_tag,
+        records: records.len(),
+        compressed_bytes: len as u64,
+        raw_json_est_bytes,
+        ratio: raw_json_est_bytes as f64 / len.max(1) as f64,
+    })
+}
+
+pub struct PreparedArchiveBlock {
+    pub max_archived_ord: u64,
+    pub first_ord: u64,
+    chunks: Vec<(ArchiveBlockInfo, Vec<u8>, Vec<ColumnarDebitRecord>)>,
+}
+
+impl AppendOnlyStore {
+    pub fn prepare_archive_block(
+        day_tag: &str,
+        records: &[ColumnarDebitRecord],
+    ) -> io::Result<PreparedArchiveBlock> {
+        if records.is_empty()
+            || records
+                .windows(2)
+                .any(|w| w[0].event_ordinal >= w[1].event_ordinal)
+        {
+            return Err(invalid("expected ordered archive input"));
+        }
+        let mut chunks = Vec::new();
+        for chunk in records.chunks(MAX_ARCHIVE_BLOCK_RECORDS) {
+            let compressed = compress_columnar_debits(chunk, 15)?;
+            let name = format!("{day_tag}-{}.qblk.zst", chunk.last().unwrap().event_ordinal);
+            chunks.push((
+                block_info(name, day_tag.to_owned(), chunk, compressed.len())?,
+                compressed,
+                chunk.to_vec(),
+            ));
+        }
+        Ok(PreparedArchiveBlock {
+            first_ord: records[0].event_ordinal,
+            max_archived_ord: records.last().unwrap().event_ordinal,
+            chunks,
+        })
+    }
+
     pub fn commit_prepared_block(
         &mut self,
         prepared: PreparedArchiveBlock,
         interner: &StringInterner,
         anchors: &[AnchorRecord],
         remaining_debits: &[ColumnarDebitRecord],
-    ) -> std::io::Result<ArchiveBlockInfo> {
-        let target = self.archive_dir.join(&prepared.file_name);
-        let tmp = self.archive_dir.join(format!("{}.tmp", prepared.file_name));
-        {
-            let mut fh = File::create(&tmp)?;
-            fh.write_all(&prepared.compressed)?;
-            fh.sync_data()?;
+    ) -> io::Result<Vec<ArchiveBlockInfo>> {
+        self.flush_wal()?;
+        let mut infos = Vec::new();
+        for (info, bytes, records) in prepared.chunks {
+            let path = self.archive_dir.join(&info.file_name);
+            publish(&path, &bytes, |tmp| {
+                if decompress_columnar_debits(&fs::read(tmp)?)? != records {
+                    return Err(invalid("archive read-back mismatch"));
+                }
+                Ok(())
+            })?;
+            self.cache_block(info.clone());
+            infos.push(info);
         }
-        fs::rename(&tmp, &target)?;
-
-        // Atomically rewrite wal.qlog retaining dicts + anchors + any debits newer than max_archived_ord!
-        let wal_tmp = self.wal_path.with_extension("qlog.tmp");
-        let mut new_wal = Vec::with_capacity(4096);
-        new_wal.extend_from_slice(WAL_MAGIC_V2);
+        let mut new_wal = WAL_MAGIC_V2.to_vec();
         for (id, name) in interner.all_nodes() {
             Self::frame_record(&mut new_wal, &Self::encode_dict_body(true, id, &name));
         }
         for (id, name) in interner.all_models() {
             Self::frame_record(&mut new_wal, &Self::encode_dict_body(false, id, &name));
+        }
+        for c in &self.curves {
+            Self::frame_record(&mut new_wal, &Self::encode_curve_body(c));
         }
         for a in anchors {
             Self::frame_record(&mut new_wal, &Self::encode_anchor_body(a));
@@ -602,95 +756,21 @@ impl AppendOnlyStore {
         for r in remaining_debits {
             Self::frame_record(&mut new_wal, &Self::encode_debit_body(r));
         }
-        {
-            let mut fh = File::create(&wal_tmp)?;
-            fh.write_all(&new_wal)?;
-            fh.sync_data()?;
-        }
-        fs::rename(&wal_tmp, &self.wal_path)?;
-        self.clear_staged();
+        publish(&self.wal_path, &new_wal, |_| Ok(()))?;
         self.metrics.wal_size_bytes = new_wal.len() as u64;
-
-        let comp_bytes = prepared.compressed.len() as u64;
-        let ratio = if comp_bytes > 0 {
-            prepared.raw_json_bytes as f64 / comp_bytes as f64
-        } else {
-            1.0
-        };
-        let info = ArchiveBlockInfo {
-            file_name: prepared.file_name,
-            day_tag: prepared.day_tag,
-            records: prepared.record_count,
-            compressed_bytes: comp_bytes,
-            raw_json_est_bytes: prepared.raw_json_bytes,
-            ratio,
-        };
-        self.refresh_archive_inventory();
-        Ok(info)
+        Ok(infos)
     }
 
-    /// Transactional compaction convenience wrapper (sync tests & CLI).
+    #[cfg(test)]
     pub fn compact_debits_transactionally(
         &mut self,
         day_tag: &str,
         records: &[ColumnarDebitRecord],
         interner: &StringInterner,
         anchors: &[AnchorRecord],
-    ) -> std::io::Result<ArchiveBlockInfo> {
+    ) -> std::io::Result<Vec<ArchiveBlockInfo>> {
         let prepared = Self::prepare_archive_block(day_tag, records)?;
         self.commit_prepared_block(prepared, interner, anchors, &[])
-    }
-}
-
-impl AppendOnlyStore {
-
-    pub fn refresh_archive_inventory(&mut self) {
-        let mut blocks = Vec::new();
-        let mut total_comp = 0u64;
-        let mut total_raw = 0u64;
-        if let Ok(rd) = fs::read_dir(&self.archive_dir) {
-            let mut paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zst"))
-                .collect();
-            paths.sort();
-            for p in paths {
-                let comp = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let fname = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("block")
-                    .to_string();
-                let day_tag = fname.trim_end_matches(".qblk.zst").to_string();
-                let recs_res = fs::read(&p).and_then(|b| decompress_columnar_debits(&b));
-                let (recs, raw_est) = match recs_res {
-                    Ok(v) => {
-                        let raw_b = serde_json::to_vec(&v).map(|j| j.len() as u64).unwrap_or(0);
-                        (v.len(), raw_b)
-                    }
-                    Err(_) => (0, 0),
-                };
-                total_comp += comp;
-                total_raw += raw_est;
-                let ratio = if comp > 0 && raw_est > 0 {
-                    raw_est as f64 / comp as f64
-                } else {
-                    0.0
-                };
-                blocks.push(ArchiveBlockInfo {
-                    file_name: fname,
-                    day_tag,
-                    records: recs,
-                    compressed_bytes: comp,
-                    raw_json_est_bytes: raw_est,
-                    ratio,
-                });
-            }
-        }
-        self.metrics.archive_blocks = blocks;
-        self.metrics.archive_total_compressed_bytes = total_comp;
-        self.metrics.archive_total_raw_est_bytes = total_raw;
     }
 }
 
@@ -701,7 +781,10 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let mut r = [0u8; 4];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut r);
-        let p = std::env::temp_dir().join(format!("qnode_{tag}_{:02x}{:02x}{:02x}{:02x}", r[0], r[1], r[2], r[3]));
+        let p = std::env::temp_dir().join(format!(
+            "qnode_{tag}_{:02x}{:02x}{:02x}{:02x}",
+            r[0], r[1], r[2], r[3]
+        ));
         let _ = fs::create_dir_all(&p);
         p
     }
@@ -728,7 +811,10 @@ mod tests {
             });
             store.flush_wal().unwrap();
             // Simulate crash leaving partial corrupt bytes at tail
-            let mut fh = OpenOptions::new().append(true).open(dir.join("wal.qlog")).unwrap();
+            let mut fh = OpenOptions::new()
+                .append(true)
+                .open(dir.join("wal.qlog"))
+                .unwrap();
             fh.write_all(&[0x33, 0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
         }
 
@@ -736,7 +822,7 @@ mod tests {
         {
             let mut store = AppendOnlyStore::open(&dir, 1001.0, true).unwrap();
             let mut int2 = StringInterner::new();
-            let evs = store.replay_all_ordered(&mut int2);
+            let evs = store.replay_all_ordered(&mut int2).unwrap().events;
             assert_eq!(evs.len(), 1);
             assert_eq!(store.metrics.wal_repaired_tail_bytes, 6);
 
@@ -760,7 +846,7 @@ mod tests {
         // Third boot: BOTH records must replay cleanly!
         let mut store3 = AppendOnlyStore::open(&dir, 1002.0, true).unwrap();
         let mut int3 = StringInterner::new();
-        let evs3 = store3.replay_all_ordered(&mut int3);
+        let evs3 = store3.replay_all_ordered(&mut int3).unwrap().events;
         assert_eq!(evs3.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -842,25 +928,176 @@ mod tests {
 
             store.flush_wal().unwrap();
             // Compact twice to verify zero duplication!
-            store.compact_debits_transactionally("2026-12-20", &debits, &interner, &anchors).unwrap();
-            store.compact_debits_transactionally("2026-12-20", &debits, &interner, &anchors).unwrap();
+            store
+                .compact_debits_transactionally("2026-12-20", &debits, &interner, &anchors)
+                .unwrap();
+            store
+                .compact_debits_transactionally("2026-12-20", &debits, &interner, &anchors)
+                .unwrap();
         }
 
         // Restart & replay: must yield EXACTLY 4 events in EXACT ordinal order 1, 2, 3, 4 -> final balance 78.97%!
         let mut store2 = AppendOnlyStore::open(&dir, 1005.0, true).unwrap();
         let mut int2 = StringInterner::new();
-        let evs = store2.replay_all_ordered(&mut int2);
-        assert_eq!(evs.len(), 4, "Compaction + restart must never duplicate debits");
+        let evs = store2.replay_all_ordered(&mut int2).unwrap().events;
+        assert_eq!(
+            evs.len(),
+            4,
+            "Compaction + restart must never duplicate debits"
+        );
         let ords: Vec<u64> = evs.iter().map(|e| e.ordinal()).collect();
-        assert_eq!(ords, vec![1, 2, 3, 4], "Exact interleaved ordinal order must be preserved");
+        assert_eq!(
+            ords,
+            vec![1, 2, 3, 4],
+            "Exact interleaved ordinal order must be preserved"
+        );
         let mut bal = 0.0f64;
         for ev in evs {
             match ev {
+                WalEvent::Curve(_) => unreachable!(),
                 WalEvent::Anchor(a) => bal = a.rem_pct,
-                WalEvent::Debit(d) => bal -= d.actual_ubp as f64 / 100_000.0,
+                WalEvent::Archived(d) | WalEvent::Debit(d) => {
+                    bal -= d.actual_ubp as f64 / 100_000.0
+                }
             }
         }
-        assert!((bal - 78.97).abs() < 1e-6, "Expected exact 78.97%, got {bal}");
+        assert!(
+            (bal - 78.97).abs() < 1e-6,
+            "Expected exact 78.97%, got {bal}"
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_wal_migrates_in_order_and_snapshots_are_quarantined() {
+        let dir = crate::regression::TestDir::new();
+        let path = dir.0.join("wal.qlog");
+        let mut bytes = b"QWAL".to_vec();
+        let mut anchor = vec![WAL_REC_ANCHOR];
+        write_svarint(&mut anchor, 1000);
+        anchor.push(0);
+        for v in [8_000_000, -1, 0, -1] {
+            write_svarint(&mut anchor, v);
+        }
+        anchor.extend_from_slice(&[1, b'x']);
+        let debit = vec![WAL_REC_DEBIT, 20, 1, 0, 9, 20, 40, 30, 100];
+        for rec in [
+            AppendOnlyStore::encode_dict_body(false, 9, "legacy"),
+            anchor,
+            debit,
+        ] {
+            write_uvarint(&mut bytes, rec.len() as u64);
+            bytes.extend(rec);
+        }
+        fs::write(&path, &bytes).unwrap();
+        let archive = dir.0.join("archive");
+        fs::create_dir(&archive).unwrap();
+        let snapshot = zstd::encode_all(&[0xc2, 0, 0][..], 1).unwrap();
+        fs::write(archive.join("old.qblk.zst"), &snapshot).unwrap();
+        for _ in 0..2 {
+            let st = dir.boot();
+            assert_eq!(st.debits.len(), 1);
+            assert_eq!(st.persisted_anchors[0].event_ordinal, 1);
+            assert_eq!(st.uncompacted_debits[0].event_ordinal, 2);
+            assert_eq!(st.debits[0].model, "legacy");
+            assert_eq!(st.uncompacted_debits[0].prefill_share_permille, 720);
+        }
+        assert!(fs::read(path).unwrap().starts_with(WAL_MAGIC_V2));
+        assert_eq!(fs::read(dir.0.join("wal.qlog.v1.bak")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(archive.join("old.qblk.zst.v2.bak")).unwrap(),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn corrupt_legacy_unknown_or_short_headers_block_recovery_and_append() {
+        let dir = crate::regression::TestDir::new();
+        let path = dir.0.join("wal.qlog");
+        for bytes in [&b"Q"[..], b"QWL", b"BAD!", b"QWAL\xff"] {
+            fs::write(&path, bytes).unwrap();
+            let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+            assert!(store
+                .replay_all_ordered(&mut StringInterner::new())
+                .is_err());
+            store.stage_dict_define(true, 1, "local");
+            assert!(store.flush_wal().is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn data_directory_is_exclusive_and_reusable_after_close() {
+        let dir = crate::regression::TestDir::new();
+        let first = DirLock::acquire(&dir.0).unwrap();
+        assert!(DirLock::acquire(&dir.0).is_err());
+        drop(first);
+        assert!(DirLock::acquire(&dir.0).is_ok());
+    }
+
+    fn debit(event_ordinal: u64) -> ColumnarDebitRecord {
+        ColumnarDebitRecord {
+            event_ordinal,
+            ts_ds: 1000,
+            origin_id: 1,
+            pool: PoolCode::Codex,
+            model_id: 1,
+            elapsed_ds: 15,
+            actual_ubp: 2000,
+            pred_ubp: 1000,
+            prefill_share_permille: 500,
+            equiv_out_tokens: 100,
+        }
+    }
+
+    #[test]
+    fn failed_readback_keeps_wal_and_cleans_temporary_block() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.store.stage_debit(&debit(1));
+        st.store.flush_wal().unwrap();
+        let before = fs::read(&st.store.wal_path).unwrap();
+        let mut prepared = AppendOnlyStore::prepare_archive_block("bad", &[debit(1)]).unwrap();
+        // Valid Zstd, wrong contents: checking decompression alone is insufficient.
+        prepared.chunks[0].1 = compress_columnar_debits(&[debit(2)], 1).unwrap();
+        assert!(st
+            .store
+            .commit_prepared_block(prepared, &st.interner, &[], &[])
+            .is_err());
+        assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
+        assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn multi_chunk_limit_readback_and_newer_wal_suffix() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let records: Vec<_> = (1..=MAX_ARCHIVE_BLOCK_RECORDS as u64 + 1)
+            .map(debit)
+            .collect();
+        assert!(compress_columnar_debits(&records, 1).is_err());
+        let prepared = AppendOnlyStore::prepare_archive_block("batch", &records).unwrap();
+        let newer = debit(records.len() as u64 + 1);
+        for d in records.iter().chain([&newer]) {
+            st.store.stage_debit(d);
+        }
+        let infos = st
+            .store
+            .commit_prepared_block(prepared, &st.interner, &[], std::slice::from_ref(&newer))
+            .unwrap();
+        assert_eq!(
+            infos.iter().map(|x| x.records).collect::<Vec<_>>(),
+            [MAX_ARCHIVE_BLOCK_RECORDS, 1]
+        );
+        drop(st);
+        let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+        let replay = store
+            .replay_all_ordered(&mut StringInterner::new())
+            .unwrap();
+        assert_eq!(replay.events.len(), records.len() + 1);
+        for (event, expected) in replay.events.iter().zip(records.iter()) {
+            assert!(matches!(event,WalEvent::Archived(actual) if actual==expected));
+        }
+        assert!(matches!(replay.events.last(),Some(WalEvent::Debit(d)) if d==&newer));
     }
 }

@@ -23,7 +23,7 @@ quota-node/
 - **Compact Binary Wire Codec (`qwire v2`) + E2EE**  
   - Isolated per-link dictionary namespaces (`WireDeltaState`) for node & model IDs — prevents cross-machine ID collisions
   - Authoritative absolute anchor & debit values on wire (fresh or divergent peers always decode exact balances)
-  - Restart-safe `(origin, incarnation, seq)` + 128-packet sliding-window deduplication; self-contained UDP datagrams with `echo_seq`-correlated RTT
+  - In-memory `(origin, incarnation, seq)` deduplication with a 128-packet window for each of four recent incarnations per origin. Self-contained UDP datagrams use `echo_seq`-correlated RTT
   - Micro-batch coalescing (`WIRE_MAGIC_BATCH`) over SSH stdio links + **ChaCha20-Poly1305** E2EE with **BLAKE3** KDF (random 256-bit hex PSK generated on first boot)
   - Monthly traffic projection & adaptive heartbeat backoff warnings (not a hard packet drop firewall)
 - **Crash-Safe Append-Only WAL & Transactional Columnar Zstd Archival**  
@@ -31,7 +31,7 @@ quota-node/
   - CRC32-framed binary WAL (`QWL2`) with monotonic `event_ordinal`, `sync_data()` durability, rollback on partial write, and automatic corrupt-tail truncation on startup
   - Lossless **Columnar v3 + Zstd Level 15** archive blocks (`.qblk.zst`) with strict decode validation and transactional WAL rewrite (zero duplicate counting across compaction/restart cycles)
 - **Origin-Keyed CRDT Curve Fitting & Zero-Maintenance Models**  
-  Per-origin grow-only sufficient statistics (commutative, associative, and idempotent merge), damped Kaczmarz/RLS calibration with a Huber dirty-window gate, and rule-based short-name generation for unknown future models.
+  Per-origin sufficient statistics with a deterministic lexicographic merge and broadcasts after local calibration, damped Kaczmarz/RLS calibration with a Huber dirty-window gate, and rule-based short-name generation for unknown future models.
 - **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
   Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
 
@@ -48,7 +48,19 @@ cargo build --release
 ./target/release/quota-node
 ```
 
-Headless SSH peer / backup relay mode (zero open ports on remote server):
+### Upgrading storage to 0.6.1
+
+Use Rust 1.89 or later for the node. Stop the previous daemon and keep a copy of its data directory before upgrading. The new daemon holds an OS file lock for its lifetime. The lock file may remain after shutdown.
+
+- A valid legacy `QWAL` is backed up as `wal.qlog.v1.bak` and atomically converted to `QWL2` in record order. The old format omitted the prefill share, so migration assigns 720 per mille. Invalid legacy records and conflicting backups stop startup.
+- Legacy Columnar v2 snapshots could overlap each other and the unpruned WAL. The daemon reports and renames each to `*.qblk.zst.v2.bak`. It does not import these snapshots. If only snapshots survive, retain them for separate recovery.
+- Empty WAL files are allowed. Short or unknown nonempty headers, failed tail repairs, and unreadable v3 archives stop startup. A partial final frame or bad final checksum is truncated and synced before appends resume.
+- Compaction writes at most 250,000 debits per v3 block, verifies each synced file against its input before publication, then replaces the WAL. Unix builds sync the containing directories. The WAL retains dictionaries, complete anchor history, accepted curve updates and newer debits. Replay deduplicates archive/WAL overlap by ordinal. The next compaction includes only debits absent from the archives.
+- New anchor and curve record types require 0.6.1. Restore the pre-upgrade copy if rolling back to an older binary.
+
+### SSH stdio bridge
+
+Run a daemon with local IPC enabled on the remote host. The SSH command below connects to that daemon using the same config. It starts no probes, listeners or storage writer of its own.
 
 ```bash
 ./quota-node --stdio-peer

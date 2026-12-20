@@ -49,13 +49,7 @@ pub enum SyncTopic {
 
 impl SyncTopic {
     pub fn all() -> Vec<Self> {
-        vec![
-            Self::Flights,
-            Self::Debits,
-            Self::Anchors,
-            Self::Curves,
-            Self::History,
-        ]
+        vec![Self::Flights, Self::Debits, Self::Anchors, Self::Curves]
     }
 }
 
@@ -147,7 +141,12 @@ impl Default for NodeConfig {
         Self {
             node_id: host.clone(),
             display_name: host,
-            roles: vec![NodeRole::Probe, NodeRole::Ui, NodeRole::Backup, NodeRole::Relay],
+            roles: vec![
+                NodeRole::Probe,
+                NodeRole::Ui,
+                NodeRole::Backup,
+                NodeRole::Relay,
+            ],
             ipc_endpoint: default_ipc_endpoint(),
             api_bind: String::new(),
             udp_bind: String::new(),
@@ -250,10 +249,7 @@ pub fn load_or_create_config(path: &Path) -> Result<NodeConfig, String> {
             })?;
             Ok(cfg)
         }
-        Err(e) => Err(format!(
-            "Failed to read config '{}': {e}",
-            path.display()
-        )),
+        Err(e) => Err(format!("Failed to read config '{}': {e}", path.display())),
     }
 }
 
@@ -280,7 +276,8 @@ mod tests {
 
     #[test]
     fn test_malformed_config_never_overwritten() {
-        let dir = std::env::temp_dir().join(format!("qnode_cfg_test_{}", &generate_random_psk()[..8]));
+        let dir =
+            std::env::temp_dir().join(format!("qnode_cfg_test_{}", &generate_random_psk()[..8]));
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("node.toml");
         let broken = "node_id = \"my-node\"\nlinks = [broken_toml\n";
@@ -289,7 +286,10 @@ mod tests {
         let res = load_or_create_config(&p);
         assert!(res.is_err(), "Malformed config must return Err");
         let after = fs::read_to_string(&p).unwrap();
-        assert_eq!(after, broken, "Malformed config file must be preserved byte-for-byte");
+        assert_eq!(
+            after, broken,
+            "Malformed config file must be preserved byte-for-byte"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

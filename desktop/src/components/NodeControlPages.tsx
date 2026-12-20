@@ -610,7 +610,7 @@ export const MeshTransferPage: React.FC<{
           </div>
 
           <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-[11px] font-mono text-[#7D8799]">
-            <span>{t.ipcZeroPort}</span>
+            <span>{telemetry.transport === "HTTP" ? "HTTP" : t.ipcZeroPort}</span>
             <span>
               {node.os}/{node.arch}
             </span>
@@ -941,7 +941,7 @@ export const EngineStoragePage: React.FC<{
           <div className="text-[11px] font-medium text-[#9AA3B2]">{t.medianErr}</div>
           <div className="mt-2 flex items-baseline gap-1.5 font-mono tabular-nums">
             <span className="text-[32px] font-bold tracking-[-0.03em] text-[#EDF0F5] leading-none">
-              {meanErrBp !== null ? meanErrBp.toFixed(2) : "0.00"}
+              {meanErrBp !== null ? meanErrBp.toFixed(2) : "\u2014"}
             </span>
             <span className="text-[13px] font-medium text-[#687182]">bp</span>
           </div>
@@ -1014,7 +1014,7 @@ export const EngineStoragePage: React.FC<{
                       {m.kappa_bp_per_ktok.toFixed(3)}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-[#9AA3B2]">
-                      {m.mae_bp.toFixed(3)}
+                      {m.residual_samples > 0 ? m.mae_bp.toFixed(3) : "\u2014"}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono text-[#7D8799]">
                       {m.step_count}
