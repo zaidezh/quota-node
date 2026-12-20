@@ -1,0 +1,283 @@
+export interface SparkPoint {
+  t: number;
+  v: number;
+}
+
+export type PeerSyncMode = "low_bw" | "realtime" | "eco";
+export type AppLang = "zh" | "en";
+
+export interface UserConfig {
+  mode: "detailed" | "compact";
+  placement: "right" | "left_start" | "left_edge" | "auto";
+  refreshSec: number;
+  material: "solid" | "acrylic";
+  peerSyncMode: PeerSyncMode;
+  lang?: AppLang;
+  openaiName: string;
+  googleName: string;
+}
+
+export interface ModelFlightCount {
+  model: string;
+  shortName: string;
+  count: number;
+}
+
+export interface QuotaPoolData {
+  id: string;
+  label: string;
+  shortTag: string;
+  bgBase: string;
+  bgFill: string;
+  edgeColor: string;
+  accent: string;
+  remPct: number | null;
+  subIntPct?: number | null;
+  window5hPct?: number | null;
+  inFlight?: boolean;
+  peerInFlight?: boolean;
+  activeCount?: number;
+  peerActiveCount?: number;
+  activeModel?: string | null;
+  activeModels?: ModelFlightCount[];
+  calls1h?: number;
+  credits?: number | null;
+  alertTag?: string | null;
+  rateLive?: number | null;
+  rateRemote?: number | null;
+  ratePeer?: number | null;
+  rateCloud?: number | null;
+  rate1h?: number | null;
+  rate6h?: number | null;
+  rate24h?: number | null;
+  paceRatio?: number | null;
+  etaExhaustHours?: number | null;
+  hoursUntilReset?: number | null;
+  resetTime?: string | null;
+  bpToNextStep?: number | null;
+  sparkline: SparkPoint[];
+}
+
+export interface AccountCardData {
+  id: string;
+  name: string;
+  activeCount: number;
+  activeModel?: string | null;
+  activeModels?: ModelFlightCount[];
+  calls1h: number;
+  calls6h: number;
+  credits?: number | null;
+  alertTag?: string | null;
+  pools: QuotaPoolData[];
+}
+
+export interface ActiveFlightBrief {
+  flight_id: string;
+  project_name: string;
+  model: string;
+  role: string;
+  elapsed_sec: number;
+  channel: string;
+  peer_id?: string;
+}
+
+export interface PeerNodeSummary {
+  peerId: string;
+  addr: string;
+  online: boolean;
+  ageSec: number;
+  mode: string;
+  rxPackets: number;
+  rxBytes: number;
+  activeFlights: number;
+  models: string[];
+}
+
+export interface TelemetrySnapshot {
+  source: "live_mem" | "local_file" | "none";
+  fetchedAtMs: number;
+  updatedAt?: string | null;
+  error?: string | null;
+  peerSyncMode?: PeerSyncMode;
+  peers?: PeerNodeSummary[];
+  accounts: AccountCardData[];
+  activeFlights: ActiveFlightBrief[];
+}
+
+export interface HistorySeriesPoint {
+  t: number;
+  kind: string;
+  codexSmoothPct?: number | null;
+  codexServerPct?: number | null;
+  geminiWeeklyPct?: number | null;
+  gemini5hPct?: number | null;
+  claudeWeeklyPct?: number | null;
+}
+
+export interface DebitEventItem {
+  ts: string;
+  t: number;
+  channel: string;
+  model: string;
+  deltaBp: number;
+  equivOutTokens: number;
+  elapsedSec: number;
+}
+
+export interface HistoryBundle {
+  t: number;
+  hours: number;
+  series: HistorySeriesPoint[];
+  recentDebits: DebitEventItem[];
+}
+
+export type NodeRole = "probe" | "ui" | "backup" | "relay";
+export type LinkTransport = "lan_udp" | "tcp_e2ee" | "wss" | "ssh_stdio";
+export type SyncProfile = "turbo" | "low_bw" | "eco";
+export type SyncTopic = "flights" | "debits" | "anchors" | "curves" | "history";
+
+export interface MeshLinkItem {
+  id: string;
+  peer_name: string;
+  transport: LinkTransport;
+  endpoint: string;
+  remote_cmd?: string | null;
+  proxy: string;
+  effective_proxy?: string;
+  profile: SyncProfile;
+  enabled: boolean;
+  send_topics: SyncTopic[];
+  recv_topics: SyncTopic[];
+  relay_forward: boolean;
+  monthly_cap_mb: number;
+  coalesce_ms: number;
+  online?: boolean;
+  rtt_ms?: number | null;
+  age_sec?: number;
+  tx_packets?: number;
+  rx_packets?: number;
+  tx_wire_bytes?: number;
+  rx_wire_bytes?: number;
+  monthly_est_mb?: number;
+  budget_throttled?: boolean;
+  active_flights?: number;
+  models?: string;
+  last_error?: string | null;
+}
+
+export interface FittedModelItem {
+  model: string;
+  short_name: string;
+  pool: string;
+  status: string;
+  step_count: number;
+  prefill_bp: number;
+  decode_bps: number;
+  mean_dt_sec: number;
+  kappa_bp_per_ktok: number;
+  kappa_weight: number;
+  mae_bp: number;
+  residual_samples: number;
+}
+
+export interface ArchiveBlockItem {
+  file_name: string;
+  day_tag: string;
+  records: number;
+  compressed_bytes: number;
+  raw_json_est_bytes: number;
+  ratio: number;
+}
+
+export interface ClusterEdgeItem {
+  src_node: string;
+  dst_node: string;
+  link_id: string;
+  is_local: boolean;
+  transport: string;
+  profile: string;
+  online: boolean;
+  rtt_ms?: number | null;
+  tx_bytes: number;
+  rx_bytes: number;
+  tx_packets: number;
+  rx_packets: number;
+  header_pct: number;
+  monthly_est_mb: number;
+  monthly_cap_mb: number;
+  relay_forward: boolean;
+}
+
+export interface NodeTelemetryPayload {
+  t: number;
+  uptime_sec: number;
+  node: {
+    node_id: string;
+    display_name: string;
+    roles: NodeRole[];
+    ipc_endpoint?: string;
+    api_bind: string;
+    udp_bind: string;
+    mesh_ws_bind: string;
+    default_proxy: string;
+    anchor_lease_sec: number;
+    version: string;
+    os: string;
+    arch: string;
+    e2ee_cipher: string;
+  };
+  links: MeshLinkItem[];
+  cluster_edges?: ClusterEdgeItem[];
+  codec: {
+    wire_version: number;
+    frames_tx: number;
+    frames_rx: number;
+    packets_tx?: number;
+    packets_rx?: number;
+    plain_bytes_tx?: number;
+    plain_bytes_rx?: number;
+    wire_bytes_tx: number;
+    wire_bytes_rx: number;
+    json_equiv_bytes: number;
+    header_est_bytes: number;
+    payload_compression_ratio?: number;
+    compression_ratio: number;
+    total_wire_ratio?: number;
+    avg_plain_bytes?: number;
+    avg_frame_bytes: number;
+    dict_models_count: number;
+    dedup_dropped: number;
+    relayed_frames: number;
+    anchor_leases_saved: number;
+    residual_hist: number[];
+  };
+  fitting: {
+    models: FittedModelItem[];
+    consensus_updates: number;
+    dirty_windows_rejected: number;
+    watermarks: Record<string, number>;
+    cloud_bursts: Array<{ t: number; pool: string; delta_pct: number; duration_sec: number }>;
+  };
+  storage: {
+    wal_path: string;
+    wal_size_bytes: number;
+    wal_bytes_written_session: number;
+    wal_writes_session: number;
+    wal_kb_per_hr: number;
+    wal_records_buffered: number;
+    total_debits_in_ram: number;
+    total_anchors_in_ram: number;
+    archive_blocks: ArchiveBlockItem[];
+    archive_total_compressed_bytes: number;
+    archive_total_raw_est_bytes: number;
+    archive_compression_ratio?: number;
+  };
+  probe: {
+    mode: string;
+    watched_dirs: string[];
+    kernel_fs_events: number;
+    bytes_tailed: number;
+    official_probes_run: number;
+    official_probes_skipped_by_lease: number;
+  };
+}

@@ -1,0 +1,646 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Clock,
+  Cpu,
+  Languages,
+  Layers,
+  Network,
+  RefreshCw,
+  SlidersHorizontal,
+} from "lucide-react";
+import type {
+  AccountCardData,
+  HistoryBundle,
+  MeshLinkItem,
+  NodeRole,
+  NodeTelemetryPayload,
+  QuotaPoolData,
+  TelemetrySnapshot,
+  UserConfig,
+} from "../types";
+import { useI18n, type I18nDict } from "../i18n";
+import { QuotaChart } from "./QuotaChart";
+import {
+  ArchPanel,
+  EngineStoragePage,
+  MeshTransferPage,
+} from "./NodeControlPages";
+
+interface DashboardWindowProps {
+  snapshot: TelemetrySnapshot;
+  config: UserConfig;
+  onRefresh: () => Promise<void>;
+  onUpdateConfig: (next: UserConfig) => void;
+}
+
+type DashTab = "quota" | "mesh" | "engine";
+
+function fmtResetFull(hours: number | null | undefined, t: I18nDict): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours) || hours <= 0) {
+    return t.resetInactive;
+  }
+  const d = Math.floor(hours / 24);
+  const h = Math.floor(hours % 24);
+  const m = Math.round((hours - Math.floor(hours)) * 60);
+  if (d > 0) return t.resetDaysHours(d, h);
+  if (h >= 1) return t.resetHoursMins(h, m);
+  return t.resetMins(Math.max(1, m));
+}
+
+function fmtClockTime(ts: string, tSec: number): string {
+  const d = tSec > 0 ? new Date(tSec * 1000) : new Date(ts);
+  if (Number.isNaN(d.getTime())) return "--:--:--";
+  return d.toTimeString().slice(0, 8);
+}
+
+function shortModel(m: string): string {
+  return m
+    .replace("gemini-4-", "g4-")
+    .replace("gemini-", "g-")
+    .replace("gpt-", "");
+}
+
+function poolColor(shortTag: string): string {
+  if (shortTag === "GPT") return "#4EA8DE";
+  if (shortTag === "CLD") return "#E58E52";
+  return "#3DD598";
+}
+
+const KpiPoolCard: React.FC<{
+  account: AccountCardData;
+  pool: QuotaPoolData;
+  t: I18nDict;
+}> = ({ account, pool, t }) => {
+  const rem =
+    pool.remPct !== null && pool.remPct !== undefined
+      ? Math.max(0, Math.min(100, pool.remPct))
+      : 0;
+  const live = pool.rateLive ?? 0;
+  const pace = pool.paceRatio;
+  const accent = poolColor(pool.shortTag);
+  const isBurning = live >= 0.005 || Boolean(pool.inFlight);
+
+  const paceCls =
+    pace === null || pace === undefined
+      ? "bg-[#1D2129] text-[#9AA3B2]"
+      : pace <= 0.95
+        ? "bg-[#3DD598]/14 text-[#3DD598]"
+        : pace <= 1.35
+          ? "bg-[#E6B84C]/16 text-[#E6B84C]"
+          : "bg-[#E58E52]/18 text-[#E58E52]";
+
+  return (
+    <ArchPanel
+      glowColor={isBurning ? accent : undefined}
+      bodyClassName="p-4 flex flex-col justify-between gap-3.5"
+    >
+      {/* Top row: identity + pace badge */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${isBurning ? "animate-live-dot" : ""}`}
+            style={{ backgroundColor: isBurning ? "#E6B84C" : accent }}
+          />
+          <span className="text-[12.5px] font-semibold text-[#EDF0F5] truncate">
+            {account.name}
+          </span>
+          <span className="text-[11px] font-mono text-[#7D8799] shrink-0">{pool.shortTag}</span>
+        </div>
+        {pace !== null && pace !== undefined && (
+          <span className={`text-[11px] font-mono font-semibold tabular-nums px-2 py-0.5 rounded-[4px] ${paceCls}`}>
+            {pace.toFixed(2)}×
+            {pool.etaExhaustHours && pace > 0.95 ? ` · ${Math.round(pool.etaExhaustHours)}h` : ""}
+          </span>
+        )}
+      </div>
+
+      {/* Hero Readout + Burn Rate */}
+      <div className="flex items-end justify-between gap-2 font-mono">
+        <div className="flex items-baseline gap-1.5">
+          <span className="text-[34px] font-bold tracking-[-0.03em] tabular-nums text-[#EDF0F5] leading-none">
+            {pool.remPct !== null && pool.remPct !== undefined
+              ? pool.remPct.toFixed(2)
+              : "--.--"}
+          </span>
+          <span className="text-[14px] font-medium text-[#7D8799]">%</span>
+        </div>
+
+        <div className="text-right tabular-nums">
+          <div
+            className={`text-[14px] font-semibold leading-none ${
+              live >= 0.005
+                ? "text-[#E6B84C]"
+                : pool.inFlight
+                  ? "text-[#E6B84C] animate-live-dot"
+                  : "text-[#687182]"
+            }`}
+          >
+            {live >= 0.005 ? `-${live.toFixed(2)}%/h` : pool.inFlight ? "···" : "0.00%/h"}
+          </div>
+          {((pool.rateRemote ?? 0) >= 0.005 || pool.peerInFlight) && (
+            <div className="text-[11px] font-medium text-[#A896F5] mt-1">
+              {(pool.rateRemote ?? 0) >= 0.005
+                ? `☁ -${(pool.rateRemote ?? 0).toFixed(2)}%/h`
+                : "☁ ···"}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Clean slim progress track */}
+      <div className="h-[5px] w-full rounded-full bg-[#0E1014] overflow-hidden">
+        <div
+          className="h-full rounded-full transition-[width] duration-200"
+          style={{ width: `${rem}%`, backgroundColor: accent }}
+        />
+      </div>
+
+      {/* Micro Context Row (Tufte proximity) */}
+      <div className="flex items-center justify-between gap-2 text-[11px] text-[#7D8799] tabular-nums font-mono">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {pool.rate1h !== null && pool.rate1h !== undefined && (
+            <span>
+              1h <strong className="text-[#C6CEDD] font-medium">{pool.rate1h.toFixed(2)}</strong>
+            </span>
+          )}
+          {pool.rate6h !== null && pool.rate6h !== undefined && (
+            <span>
+              6h <strong className="text-[#C6CEDD] font-medium">{pool.rate6h.toFixed(2)}</strong>
+            </span>
+          )}
+          {pool.subIntPct !== null && pool.subIntPct !== undefined && (
+            <span>
+              {t.serverShort}{" "}
+              <strong className="text-[#C6CEDD] font-medium">{pool.subIntPct.toFixed(0)}%</strong>
+            </span>
+          )}
+          {pool.window5hPct !== null && pool.window5hPct !== undefined && (
+            <span>
+              5h <strong className="text-[#3DD598] font-medium">{pool.window5hPct.toFixed(0)}%</strong>
+            </span>
+          )}
+        </div>
+        <span className="inline-flex items-center gap-1 shrink-0 text-[#9AA3B2]">
+          <Clock className="w-3 h-3 text-[#687182]" />
+          {fmtResetFull(pool.hoursUntilReset, t)}
+        </span>
+      </div>
+    </ArchPanel>
+  );
+};
+
+export const DashboardWindow: React.FC<DashboardWindowProps> = ({
+  snapshot,
+  config,
+  onRefresh,
+  onUpdateConfig,
+}) => {
+  const { lang, t } = useI18n(config.lang);
+  const [activeTab, setActiveTab] = useState<DashTab>("quota");
+  const [hours, setHours] = useState<number>(24);
+  const [history, setHistory] = useState<HistoryBundle | null>(null);
+  const [nodeTelemetry, setNodeTelemetry] = useState<NodeTelemetryPayload | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
+  const [openaiName, setOpenaiName] = useState(config.openaiName);
+  const [googleName, setGoogleName] = useState(config.googleName);
+
+  useEffect(() => {
+    setOpenaiName(config.openaiName);
+    setGoogleName(config.googleName);
+  }, [config.openaiName, config.googleName]);
+
+  const loadHistory = useCallback(async (h: number) => {
+    try {
+      const b = await invoke<HistoryBundle>("get_history", { hours: h });
+      setHistory(b);
+    } catch {
+      // keep previous chart data
+    }
+  }, []);
+
+  const loadNodeTelemetry = useCallback(async () => {
+    try {
+      const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+        method: "GET",
+        path: "/api/node/telemetry",
+        body: null,
+      });
+      if (data && data.node) {
+        setNodeTelemetry(data);
+      }
+    } catch {
+      // keep previous snapshot
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory(hours);
+    const id = window.setInterval(() => void loadHistory(hours), 8000);
+    return () => window.clearInterval(id);
+  }, [hours, loadHistory]);
+
+  useEffect(() => {
+    void loadNodeTelemetry();
+    const id = window.setInterval(() => void loadNodeTelemetry(), 2500);
+    return () => window.clearInterval(id);
+  }, [loadNodeTelemetry]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+      await Promise.all([loadHistory(hours), loadNodeTelemetry()]);
+    } finally {
+      window.setTimeout(() => setRefreshing(false), 320);
+    }
+  };
+
+  const handleUpdateNodeConfig = async (patch: {
+    roles?: NodeRole[];
+    default_proxy?: string;
+    anchor_lease_sec?: number;
+  }) => {
+    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+      method: "PUT",
+      path: "/api/node/config",
+      body: patch,
+    });
+    if (data && data.node) setNodeTelemetry(data);
+  };
+
+  const handleUpsertLink = async (link: MeshLinkItem) => {
+    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+      method: "POST",
+      path: "/api/node/links",
+      body: link,
+    });
+    if (data && data.node) setNodeTelemetry(data);
+  };
+
+  const handleDeleteLink = async (id: string) => {
+    const data = await invoke<NodeTelemetryPayload>("node_api_request", {
+      method: "DELETE",
+      path: `/api/node/links/${encodeURIComponent(id)}`,
+      body: null,
+    });
+    if (data && data.node) setNodeTelemetry(data);
+  };
+
+  const handleCompactArchive = async () => {
+    await invoke("node_api_request", {
+      method: "POST",
+      path: "/api/node/archive/compact",
+      body: null,
+    });
+    await loadNodeTelemetry();
+  };
+
+  const toggleLang = () => {
+    onUpdateConfig({ ...config, lang: lang === "zh" ? "en" : "zh" });
+  };
+
+  const allPools: Array<{ account: AccountCardData; pool: QuotaPoolData }> = [];
+  for (const acc of snapshot.accounts) {
+    for (const p of acc.pools) {
+      allPools.push({ account: acc, pool: p });
+    }
+  }
+
+  const tabs: Array<{ id: DashTab; label: string; icon: React.ReactNode }> = [
+    { id: "quota", label: t.tabQuota, icon: <Layers className="w-3.5 h-3.5" /> },
+    { id: "mesh", label: t.tabMesh, icon: <Network className="w-3.5 h-3.5" /> },
+    { id: "engine", label: t.tabEngine, icon: <Cpu className="w-3.5 h-3.5" /> },
+  ];
+
+  const onlineLinksCount = nodeTelemetry
+    ? nodeTelemetry.links.filter((l) => l.online).length
+    : 0;
+  const totalLinksCount = nodeTelemetry ? nodeTelemetry.links.length : 0;
+
+  return (
+    <div className="w-full h-full flex flex-col arch-canvas text-[#EDF0F5] overflow-hidden">
+      {/* Calm Architectural Header */}
+      <header className="shrink-0 flex items-center justify-between gap-3 px-5 h-[48px] border-b border-white/[0.07] bg-[#12151B]/95">
+        <div className="flex items-center gap-6 min-w-0 h-full">
+          {/* Brand wordmark */}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="w-2 h-2 rounded-full bg-[#E6B84C]" />
+            <span className="text-[13px] font-semibold tracking-[0.06em] text-[#EDF0F5] font-mono">
+              QUOTA·NODE
+            </span>
+          </div>
+
+          {/* 3 Clean Tabs with restrained amber underline */}
+          <nav className="flex items-center gap-1 h-full">
+            {tabs.map((tab) => {
+              const on = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative h-full inline-flex items-center gap-1.5 px-3 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                    on ? "text-[#EDF0F5]" : "text-[#8A94A6] hover:text-[#D7DCE6]"
+                  }`}
+                >
+                  <span className={on ? "text-[#E6B84C]" : "text-[#687182]"}>{tab.icon}</span>
+                  <span>{tab.label}</span>
+                  {on && (
+                    <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-full bg-[#E6B84C]" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Right Controls */}
+        <div className="flex items-center gap-2 shrink-0">
+          {activeTab === "quota" && (
+            <div className="flex items-center bg-[#0E1014] border border-white/[0.07] rounded-[4px] p-0.5 text-[11px] font-mono">
+              {[
+                { h: 6, label: "6H" },
+                { h: 24, label: "24H" },
+                { h: 72, label: "3D" },
+                { h: 168, label: "7D" },
+                { h: 0, label: t.all },
+              ].map((opt) => (
+                <button
+                  key={opt.h}
+                  type="button"
+                  onClick={() => setHours(opt.h)}
+                  className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
+                    hours === opt.h
+                      ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                      : "text-[#7D8799] hover:text-[#EDF0F5]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={toggleLang}
+            className="arch-control inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-mono text-[#D7DCE6] cursor-pointer"
+            title={t.language}
+          >
+            <Languages className="w-3.5 h-3.5 text-[#E6B84C]" />
+            {lang === "zh" ? "中文" : "EN"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings((s) => !s)}
+            className={`arch-control p-1.5 cursor-pointer ${
+              showSettings ? "text-[#E6B84C] border-[#E6B84C]/40" : "text-[#9AA3B2]"
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            className="arch-control p-1.5 text-[#9AA3B2] hover:text-[#EDF0F5] cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-[#E6B84C]" : ""}`} />
+          </button>
+        </div>
+      </header>
+
+      {/* Collapsible Taskbar Preferences Strip */}
+      {showSettings && (
+        <div className="shrink-0 px-5 py-2.5 border-b border-white/[0.06] bg-[#12151B] flex items-center gap-4 flex-wrap text-[12px]">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[#7D8799]">{t.placement}</span>
+            {(
+              [
+                ["right", t.placeRight],
+                ["left_start", t.placeLeftStart],
+                ["left_edge", t.placeLeftEdge],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => onUpdateConfig({ ...config, placement: val })}
+                className={`px-2 py-0.5 rounded-[4px] border cursor-pointer ${
+                  config.placement === val
+                    ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40"
+                    : "bg-[#1D2129] text-[#9AA3B2] border-white/[0.07]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 font-mono">
+            <span className="text-[#7D8799] font-sans">{t.refreshTick}</span>
+            {[1, 2, 5, 10].map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => onUpdateConfig({ ...config, refreshSec: sec })}
+                className={`px-2 py-0.5 rounded-[4px] border cursor-pointer ${
+                  config.refreshSec === sec
+                    ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40"
+                    : "bg-[#1D2129] text-[#9AA3B2] border-white/[0.07]"
+                }`}
+              >
+                {sec}s
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5 ml-auto">
+            <input
+              value={openaiName}
+              onChange={(e) => setOpenaiName(e.target.value)}
+              className="w-28 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+            />
+            <input
+              value={googleName}
+              onChange={(e) => setGoogleName(e.target.value)}
+              className="w-28 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateConfig({
+                  ...config,
+                  openaiName: openaiName.trim() || "OpenAI Pro",
+                  googleName: googleName.trim() || "Google Ultra",
+                })
+              }
+              className="px-2.5 py-1 text-[11.5px] font-semibold bg-[#E6B84C] text-[#0E1014] rounded-[4px] cursor-pointer"
+            >
+              {t.save}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Scrollable Viewport */}
+      <main className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
+        {activeTab === "quota" && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {allPools.map(({ account, pool }) => (
+                <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
+              ))}
+            </div>
+
+            <ArchPanel
+              title={t.trajectory}
+              right={
+                <span className="text-[11px] font-mono text-[#7D8799] tabular-nums">
+                  {history?.series.length ?? 0} pts
+                </span>
+              }
+              bodyClassName="p-4 h-[296px]"
+            >
+              <QuotaChart series={history?.series ?? []} height={240} lang={lang} />
+            </ArchPanel>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              <ArchPanel
+                title={t.flights}
+                className="lg:col-span-4"
+                right={
+                  <span
+                    className={`text-[11px] font-mono tabular-nums ${
+                      snapshot.activeFlights.length > 0 ? "text-[#E6B84C]" : "text-[#687182]"
+                    }`}
+                  >
+                    {snapshot.activeFlights.length}
+                  </span>
+                }
+                bodyClassName="p-3"
+              >
+                {snapshot.activeFlights.length === 0 ? (
+                  <div className="py-8 text-center text-[12px] text-[#687182]">
+                    {t.noActiveThreads}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {snapshot.activeFlights.map((fl) => (
+                      <div
+                        key={fl.flight_id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-[4px] bg-[#101318] border border-white/[0.06] text-[12px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#E6B84C] animate-live-dot shrink-0" />
+                          <span className="font-mono text-[#EDF0F5] truncate">
+                            {shortModel(fl.model)}
+                          </span>
+                          {fl.peer_id && (
+                            <span className="text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#1D2129] text-[#A896F5]">
+                              {fl.peer_id}
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[#9AA3B2] tabular-nums shrink-0">
+                          {Math.round(fl.elapsed_sec)}s
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </ArchPanel>
+
+              <ArchPanel
+                title={t.debitLedger}
+                className="lg:col-span-8"
+                bodyClassName="p-0"
+              >
+                <div className="max-h-[220px] overflow-y-auto">
+                  <table className="w-full text-[12px] tabular-nums">
+                    <thead className="sticky top-0 text-[11px] text-[#7D8799] border-b border-white/[0.06] bg-[#12151B]">
+                      <tr>
+                        <th className="text-left font-medium px-4 py-2">{t.colTime}</th>
+                        <th className="text-left font-medium px-3 py-2">{t.colPool}</th>
+                        <th className="text-left font-medium px-3 py-2">{t.colModel}</th>
+                        <th className="text-right font-medium px-3 py-2">{t.colDeltaPct}</th>
+                        <th className="text-right font-medium px-3 py-2">{t.colEout}</th>
+                        <th className="text-right font-medium px-4 py-2">{t.colDuration}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.05] font-mono">
+                      {(history?.recentDebits ?? []).slice(0, 24).map((d, i) => (
+                        <tr key={`${d.t}-${i}`} className="hover:bg-white/[0.025]">
+                          <td className="px-4 py-2 text-[#7D8799]">{fmtClockTime(d.ts, d.t)}</td>
+                          <td className="px-3 py-2 text-[#9AA3B2]">{d.channel}</td>
+                          <td className="px-3 py-2 text-[#EDF0F5]">{shortModel(d.model)}</td>
+                          <td className="px-3 py-2 text-right text-[#E6B84C]">
+                            -{(d.deltaBp / 100).toFixed(3)}%
+                          </td>
+                          <td className="px-3 py-2 text-right text-[#C6CEDD]">
+                            {d.equivOutTokens > 0
+                              ? `${(d.equivOutTokens / 1000).toFixed(1)}k`
+                              : "—"}
+                          </td>
+                          <td className="px-4 py-2 text-right text-[#7D8799]">
+                            {d.elapsedSec.toFixed(1)}s
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ArchPanel>
+            </div>
+          </div>
+        )}
+
+        {activeTab !== "quota" && !nodeTelemetry && (
+          <ArchPanel bodyClassName="py-12 text-center text-[12.5px] text-[#7D8799]">
+            {t.waitingNodeEngine}
+          </ArchPanel>
+        )}
+
+        {activeTab === "mesh" && nodeTelemetry && (
+          <MeshTransferPage
+            telemetry={nodeTelemetry}
+            t={t}
+            onUpdateNodeConfig={handleUpdateNodeConfig}
+            onUpsertLink={handleUpsertLink}
+            onDeleteLink={handleDeleteLink}
+          />
+        )}
+
+        {activeTab === "engine" && nodeTelemetry && (
+          <EngineStoragePage
+            telemetry={nodeTelemetry}
+            t={t}
+            onCompactArchive={handleCompactArchive}
+          />
+        )}
+      </main>
+
+      {/* Calm Dark-Cockpit Footer Bar */}
+      <footer className="shrink-0 h-[30px] px-5 border-t border-white/[0.06] bg-[#101318] flex items-center justify-between text-[11px] font-mono text-[#7D8799] tabular-nums">
+        <div className="flex items-center gap-4">
+          <span className="inline-flex items-center gap-1.5 text-[#9AA3B2]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#3DD598]" />
+            {nodeTelemetry?.node.display_name ?? "LOCAL"}
+          </span>
+          <span>{t.ipcZeroPort}</span>
+          <span>
+            {onlineLinksCount}/{totalLinksCount} {t.online}
+          </span>
+        </div>
+        <div className="flex items-center gap-4">
+          <span>{nodeTelemetry?.node.e2ee_cipher ?? "ChaCha20-Poly1305"}</span>
+          <span>v{nodeTelemetry?.node.version ?? "0.6.0"}</span>
+        </div>
+      </footer>
+    </div>
+  );
+};

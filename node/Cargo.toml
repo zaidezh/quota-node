@@ -1,0 +1,33 @@
+[package]
+name = "quota-node"
+version = "0.6.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zaidezh/quota-node"
+description = "Cross-platform decentralized zero-polling AI quota telemetry node with predictive residual wire compression, CRDT consensus fitting, zero-port OS IPC, and append-only columnar Zstd archives"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "io-std", "process", "signal", "macros"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
+chacha20poly1305 = "0.10"
+blake3 = "1"
+rand = "0.8"
+zstd = "0.13"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }

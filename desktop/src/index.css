@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+
+  /* OKLCH-calibrated 4-tier Architectural Micro-Depth palette (Dark Cockpit baseline) */
+  --surface-0: #0e1014;
+  --surface-1: #15181e;
+  --surface-2: #1d2129;
+  --surface-3: #252a34;
+  --hairline: rgba(255, 255, 255, 0.075);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --top-highlight: rgba(255, 255, 255, 0.045);
+
+  /* APCA-balanced ink hierarchy (no pure #FFF halation) */
+  --ink-primary: #edf0f5;
+  --ink-secondary: #9aa3b2;
+  --ink-muted: #687182;
+
+  /* Restrained Instrument Amber (2% focus/active/alert accent) */
+  --amber: #e6b84c;
+  --amber-soft: rgba(230, 184, 76, 0.14);
+
+  /* Perceptually equal-luminance pool colors (OKLCH L≈0.72, C≈0.12) */
+  --pool-codex: #4ea8de;
+  --pool-gemini: #3dd598;
+  --pool-claude: #e58e52;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-crisp {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
+}
+
+@keyframes softPulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.animate-live-dot {
+  animation: softPulse 2s ease-in-out infinite;
+}
+
+/* Architectural Micro-Depth Surfaces (Luminance elevation + moonlight hairlines) */
+.arch-canvas {
+  background-color: var(--surface-0);
+  background-image: radial-gradient(
+    ellipse 80% 50% at 50% -12%,
+    rgba(230, 184, 76, 0.04),
+    transparent 65%
+  );
+}
+
+.arch-panel {
+  background-color: var(--surface-1);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  box-shadow:
+    inset 0 1px 0 var(--top-highlight),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.arch-control {
+  background-color: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.arch-control:hover {
+  background-color: var(--surface-3);
+  border-color: var(--hairline-strong);
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.geo-flow-line {
+  stroke-dasharray: 5 5;
+  animation: dash-flow 1.6s linear infinite;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}

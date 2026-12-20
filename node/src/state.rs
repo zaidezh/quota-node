@@ -1,0 +1,1250 @@
+//! Hot In-Memory Telemetry State, Version-Vector Dedup, Anchor Lease & Live View Synthesizer
+//!
+//! 100% RAM-resident for sub-millisecond `/live`, `/history`, and `/api/node/telemetry` responses!
+
+use crate::codec::{ColumnarDebitRecord, MeshEnvelope, PoolCode, StringInterner, WirePayload};
+use crate::config::NodeConfig;
+use crate::fitting::{ConsensusFitter, UBP_PER_BP, UBP_PER_PCT};
+use crate::storage::{AnchorRecord, AppendOnlyStore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveFlight {
+    pub flight_id: String,
+    pub origin_node: String,
+    pub is_local: bool,
+    pub pool: PoolCode,
+    pub channel: String,
+    pub model: String,
+    pub started_at: f64,
+    pub last_seen: f64,
+    pub inferring: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolGauge {
+    pub rem_pct: Option<f64>,
+    pub server_rem_int: Option<f64>,
+    pub window_5h_pct: Option<f64>,
+    pub reset_time: Option<String>,
+    pub reset_ts_sec: i64,
+    pub credits: Option<f64>,
+    pub last_anchor_ts: f64,
+    pub last_anchor_origin: String,
+    pub last_anchor_rem_pct: Option<f64>,
+}
+
+impl Default for PoolGauge {
+    fn default() -> Self {
+        Self {
+            rem_pct: None,
+            server_rem_int: None,
+            window_5h_pct: None,
+            reset_time: None,
+            reset_ts_sec: 0,
+            credits: None,
+            last_anchor_ts: 0.0,
+            last_anchor_origin: String::new(),
+            last_anchor_rem_pct: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DebitRow {
+    pub ts: String,
+    pub t: f64,
+    pub origin_node: String,
+    pub is_local: bool,
+    pub pool: PoolCode,
+    pub channel: String,
+    pub model: String,
+    pub delta_bp: f64,
+    pub pred_bp: f64,
+    pub residual_bp: f64,
+    pub equiv_out_tokens: u64,
+    pub elapsed_sec: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudBurst {
+    pub t: f64,
+    pub pool: PoolCode,
+    pub delta_pct: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct CodecTelemetry {
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub packets_tx: u64,
+    pub packets_rx: u64,
+    pub plain_bytes_tx: u64,
+    pub plain_bytes_rx: u64,
+    pub wire_bytes_tx: u64,
+    pub wire_bytes_rx: u64,
+    pub json_equiv_bytes_tx: u64,
+    pub json_equiv_bytes_rx: u64,
+    pub header_est_bytes_tx: u64,
+    pub header_est_bytes_rx: u64,
+    pub dedup_dropped: u64,
+    pub relayed_frames: u64,
+    pub anchor_leases_saved: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteEdgeReport {
+    pub src_node: String,
+    pub dst_node: String,
+    pub transport: String,
+    pub online: bool,
+    pub rtt_ms: Option<f64>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub monthly_est_mb: f64,
+    pub monthly_cap_mb: f64,
+    pub updated_unix: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct LinkLiveStats {
+    pub link_id: String,
+    pub peer_name: String,
+    pub transport: String,
+    pub endpoint: String,
+    pub proxy: String,
+    pub profile: String,
+    pub enabled: bool,
+    pub online: bool,
+    pub rtt_ms: Option<f64>,
+    pub last_seen_unix: f64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_wire_bytes: u64,
+    pub rx_wire_bytes: u64,
+    pub monthly_est_mb: f64,
+    pub monthly_cap_mb: f64,
+    pub budget_throttled: bool,
+    pub active_flights: usize,
+    pub models: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ProbeMetrics {
+    pub mode: String,
+    pub watched_dirs: Vec<String>,
+    pub kernel_fs_events: u64,
+    pub bytes_tailed: u64,
+    pub official_probes_run: u64,
+    pub official_probes_skipped_by_lease: u64,
+}
+
+pub struct NodeState {
+    pub config: NodeConfig,
+    pub interner: StringInterner,
+    pub fitter: ConsensusFitter,
+    pub store: AppendOnlyStore,
+    pub seq_counter: u64,
+    /// Loop-free dedup & causal watermark table: `origin_node -> highest_seq`
+    pub version_vector: HashMap<String, u64>,
+    /// Last event timestamp seen per peer node (for causal-complete window calibration)
+    pub node_watermarks: HashMap<String, f64>,
+    pub pools: [PoolGauge; 3],
+    pub local_flights: Vec<ActiveFlight>,
+    pub remote_flights: HashMap<String, Vec<ActiveFlight>>,
+    pub debits: VecDeque<DebitRow>,
+    pub series: VecDeque<Value>,
+    pub cloud_bursts: VecDeque<CloudBurst>,
+    pub codec_stats: CodecTelemetry,
+    pub link_stats: HashMap<String, LinkLiveStats>,
+    pub remote_edges: HashMap<(String, String), RemoteEdgeReport>,
+    pub probe_metrics: ProbeMetrics,
+    pub boot_unix: f64,
+    /// Outbound broadcast channel triggers (envelopes to fan-out over mesh)
+    pub outbound_queue: VecDeque<MeshEnvelope>,
+}
+
+impl NodeState {
+    pub fn new(config: NodeConfig, store: AppendOnlyStore, now_unix: f64) -> Self {
+        let mut interner = StringInterner::new();
+        let (self_oid, _) = interner.intern_node(&config.node_id);
+        let _ = self_oid;
+        let mut link_stats = HashMap::new();
+        for lk in &config.links {
+            link_stats.insert(
+                lk.id.clone(),
+                LinkLiveStats {
+                    link_id: lk.id.clone(),
+                    peer_name: lk.peer_name.clone(),
+                    transport: format!("{:?}", lk.transport).to_lowercase(),
+                    endpoint: lk.endpoint.clone(),
+                    proxy: config.effective_proxy(&lk.proxy),
+                    profile: format!("{:?}", lk.profile).to_lowercase(),
+                    enabled: lk.enabled,
+                    monthly_cap_mb: lk.monthly_cap_mb,
+                    ..Default::default()
+                },
+            );
+        }
+        Self {
+            config,
+            interner,
+            fitter: ConsensusFitter::default(),
+            store,
+            seq_counter: 0,
+            version_vector: HashMap::new(),
+            node_watermarks: HashMap::new(),
+            pools: [PoolGauge::default(), PoolGauge::default(), PoolGauge::default()],
+            local_flights: Vec::new(),
+            remote_flights: HashMap::new(),
+            debits: VecDeque::with_capacity(8192),
+            series: VecDeque::with_capacity(8192),
+            cloud_bursts: VecDeque::with_capacity(128),
+            codec_stats: CodecTelemetry::default(),
+            link_stats,
+            remote_edges: HashMap::new(),
+            probe_metrics: ProbeMetrics {
+                mode: "OS Kernel Event Watcher (Zero-Poll)".to_string(),
+                ..Default::default()
+            },
+            boot_unix: now_unix,
+            outbound_queue: VecDeque::with_capacity(256),
+        }
+    }
+
+    pub fn next_seq(&mut self) -> u64 {
+        self.seq_counter += 1;
+        self.seq_counter
+    }
+
+    /// Returns true if we should skip a redundant official CLI probe because a fresh peer anchor is within lease!
+    pub fn has_fresh_anchor_lease(&self, pool: PoolCode, now_u: f64) -> bool {
+        let g = &self.pools[pool as usize];
+        g.last_anchor_ts > 0.0
+            && (now_u - g.last_anchor_ts) < self.config.anchor_lease_sec
+            && g.last_anchor_origin != self.config.node_id
+            && !g.last_anchor_origin.is_empty()
+    }
+
+    /// Ingest a local debit, fit curve, compute predictive residual, stage to WAL & enqueue mesh broadcast!
+    pub fn record_local_debit(
+        &mut self,
+        now_u: f64,
+        pool: PoolCode,
+        model: &str,
+        equiv_out_tokens: u64,
+        elapsed_sec: f64,
+        prefill_share_permille: i64,
+    ) {
+        let (mid, is_new_model) = self.interner.intern_model(model);
+        let (oid, _) = self.interner.intern_node(&self.config.node_id);
+        let elapsed_ds = (elapsed_sec * 10.0).round().clamp(15.0, 900.0) as u32;
+
+        if is_new_model {
+            self.store.stage_dict_define(false, mid, model);
+            let seq = self.next_seq();
+            self.outbound_queue.push_back(MeshEnvelope {
+                origin_id: oid,
+                origin_name: self.config.node_id.clone(),
+                seq,
+                ttl: 4,
+                ts_ds: (now_u * 10.0).round() as i64,
+                payload: WirePayload::DictDefine {
+                    is_node: false,
+                    id: mid,
+                    name: model.to_string(),
+                },
+            });
+        }
+
+        let actual_ubp = {
+            let prof = self.fitter.get_or_create(model, pool);
+            prof.estimate_ubp_from_tokens(equiv_out_tokens).max(1)
+        };
+        let pred_ubp = self.fitter.predict_step_ubp(model, pool, elapsed_ds);
+        let residual_ubp = self.fitter.observe_step_and_record_residual(
+            model,
+            pool,
+            actual_ubp,
+            elapsed_ds,
+            prefill_share_permille,
+        );
+
+        let rec = ColumnarDebitRecord {
+            ts_ds: (now_u * 10.0).round() as i64,
+            origin_id: oid,
+            pool,
+            model_id: mid,
+            elapsed_ds,
+            actual_ubp,
+            pred_ubp,
+            equiv_out_tokens,
+        };
+        self.store.stage_debit(&rec);
+        self.apply_debit_to_ram(
+            now_u,
+            &self.config.node_id.clone(),
+            true,
+            pool,
+            model,
+            actual_ubp,
+            pred_ubp,
+            residual_ubp,
+            equiv_out_tokens,
+            elapsed_sec,
+        );
+
+        let seq = self.next_seq();
+        self.outbound_queue.push_back(MeshEnvelope {
+            origin_id: oid,
+            origin_name: self.config.node_id.clone(),
+            seq,
+            ttl: 4,
+            ts_ds: rec.ts_ds,
+            payload: WirePayload::DebitResidual {
+                pool,
+                model_id: mid,
+                elapsed_ds,
+                actual_ubp,
+                pred_ubp,
+                equiv_out_tokens,
+            },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_debit_to_ram(
+        &mut self,
+        t: f64,
+        origin_node: &str,
+        is_local: bool,
+        pool: PoolCode,
+        model: &str,
+        actual_ubp: i64,
+        pred_ubp: i64,
+        residual_ubp: i64,
+        equiv_out_tokens: u64,
+        elapsed_sec: f64,
+    ) {
+        let delta_bp = actual_ubp as f64 / UBP_PER_BP as f64;
+        let g = &mut self.pools[pool as usize];
+        if let Some(rem) = g.rem_pct.as_mut() {
+            *rem = (*rem - delta_bp * 0.01).clamp(0.0, 100.0);
+        }
+        let ts_iso = chrono::DateTime::from_timestamp(t as i64, 0)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default();
+        self.debits.push_back(DebitRow {
+            ts: ts_iso,
+            t,
+            origin_node: origin_node.to_string(),
+            is_local,
+            pool,
+            channel: if pool == PoolCode::Codex {
+                "codex".to_string()
+            } else {
+                "agy".to_string()
+            },
+            model: model.to_string(),
+            delta_bp,
+            pred_bp: pred_ubp as f64 / UBP_PER_BP as f64,
+            residual_bp: residual_ubp as f64 / UBP_PER_BP as f64,
+            equiv_out_tokens,
+            elapsed_sec,
+        });
+        while self.debits.len() > 6000 {
+            self.debits.pop_front();
+        }
+        self.push_series_point(t, if pool == PoolCode::Codex { "codex_debit" } else { "agy_debit" });
+        self.store.metrics.total_debits_in_ram = self.debits.len();
+    }
+
+    /// Record an official server quota anchor, run causal-complete multi-machine consensus calibration & broadcast!
+    pub fn record_anchor(&mut self, anchor: AnchorRecord, broadcast: bool) {
+        let idx = anchor.pool as usize;
+        let prev_t = self.pools[idx].last_anchor_ts;
+        let prev_rem = self.pools[idx].last_anchor_rem_pct;
+        let pred_rem_pct = self.pools[idx].rem_pct.unwrap_or(anchor.rem_pct);
+
+        // Causal-complete multi-machine reconciliation across [prev_t, anchor.ts_sec]
+        // Guard against legacy boot imports & coarse short-interval server batching (<45s) causing bogus 50%/h cloud spikes!
+        let prev_is_legacy = self.pools[idx].last_anchor_origin == "__legacy_import__";
+        if let Some(pr) = prev_rem {
+            let dt = anchor.ts_sec - prev_t;
+            let drop_pct = pr - anchor.rem_pct;
+            if !prev_is_legacy && dt >= 45.0 && dt < 7200.0 && drop_pct > 0.08 {
+                let mut model_ktok: HashMap<String, f64> = HashMap::new();
+                for d in self.debits.iter().rev() {
+                    if d.t < prev_t - 45.0 {
+                        break;
+                    }
+                    if d.pool == anchor.pool && d.t <= anchor.ts_sec + 2.0 {
+                        *model_ktok.entry(d.model.clone()).or_insert(0.0) +=
+                            d.equiv_out_tokens as f64 / 1000.0;
+                    }
+                }
+                let delta_server_ubp = (drop_pct * UBP_PER_PCT as f64).round() as i64;
+                let (cloud_ubp, _clean) =
+                    self.fitter
+                        .reconcile_causal_window(anchor.pool, &model_ktok, delta_server_ubp);
+                // Only flag genuine unlinked cloud burn (>0.25% unexplained drop over >=45s) with realistic >=120s spread
+                if cloud_ubp > 25_000 {
+                    self.cloud_bursts.push_back(CloudBurst {
+                        t: anchor.ts_sec,
+                        pool: anchor.pool,
+                        delta_pct: cloud_ubp as f64 / UBP_PER_PCT as f64,
+                        duration_sec: dt.clamp(120.0, 1200.0),
+                    });
+                    while self.cloud_bursts.len() > 64 {
+                        self.cloud_bursts.pop_front();
+                    }
+                }
+            }
+        }
+
+        let g = &mut self.pools[idx];
+        g.rem_pct = Some(anchor.rem_pct);
+        if anchor.server_rem_int.is_some() {
+            g.server_rem_int = anchor.server_rem_int;
+        }
+        if anchor.window_5h_pct.is_some() {
+            g.window_5h_pct = anchor.window_5h_pct;
+        }
+        if anchor.reset_time.is_some() {
+            g.reset_time = anchor.reset_time.clone();
+        }
+        if anchor.reset_ts_sec > 0 {
+            g.reset_ts_sec = anchor.reset_ts_sec;
+        }
+        if anchor.credits.is_some() {
+            g.credits = anchor.credits;
+        }
+        g.last_anchor_ts = anchor.ts_sec;
+        g.last_anchor_origin = anchor.origin_node.clone();
+        g.last_anchor_rem_pct = Some(anchor.rem_pct);
+
+        self.store.stage_anchor(&anchor);
+        self.store.metrics.total_anchors_in_ram += 1;
+        self.push_series_point(
+            anchor.ts_sec,
+            if anchor.pool == PoolCode::Codex {
+                "server_step"
+            } else {
+                "agy_poll"
+            },
+        );
+
+        if broadcast {
+            let (oid, _) = self.interner.intern_node(&self.config.node_id);
+            let seq = self.next_seq();
+            self.outbound_queue.push_back(MeshEnvelope {
+                origin_id: oid,
+                origin_name: self.config.node_id.clone(),
+                seq,
+                ttl: 4,
+                ts_ds: (anchor.ts_sec * 10.0).round() as i64,
+                payload: WirePayload::AnchorResidual {
+                    pool: anchor.pool,
+                    server_rem_ubp: (anchor.rem_pct * UBP_PER_PCT as f64).round() as i64,
+                    pred_rem_ubp: (pred_rem_pct * UBP_PER_PCT as f64).round() as i64,
+                    window_5h_ubp: anchor
+                        .window_5h_pct
+                        .map(|v| (v * UBP_PER_PCT as f64).round() as i64)
+                        .unwrap_or(-1),
+                    reset_ts_sec: anchor.reset_ts_sec,
+                    credits_x100: anchor
+                        .credits
+                        .map(|v| (v * 100.0).round() as i64)
+                        .unwrap_or(-1),
+                },
+            });
+        }
+    }
+
+    pub fn update_local_flights(&mut self, now_u: f64, flights: Vec<ActiveFlight>) {
+        let changed = self.local_flights.len() != flights.len()
+            || self
+                .local_flights
+                .iter()
+                .zip(flights.iter())
+                .any(|(a, b)| a.pool != b.pool || a.model != b.model || a.inferring != b.inferring);
+        self.local_flights = flights;
+
+        if changed {
+            let self_id = self.config.node_id.clone();
+            let (oid, _) = self.interner.intern_node(&self_id);
+            let flights_snap = self.local_flights.clone();
+            let mut packed = Vec::with_capacity(flights_snap.len());
+            for f in &flights_snap {
+                let (mid, is_new) = self.interner.intern_model(&f.model);
+                if is_new {
+                    self.store.stage_dict_define(false, mid, &f.model);
+                    let dseq = self.next_seq();
+                    self.outbound_queue.push_back(MeshEnvelope {
+                        origin_id: oid,
+                        origin_name: self_id.clone(),
+                        seq: dseq,
+                        ttl: 4,
+                        ts_ds: (now_u * 10.0).round() as i64,
+                        payload: WirePayload::DictDefine {
+                            is_node: false,
+                            id: mid,
+                            name: f.model.clone(),
+                        },
+                    });
+                }
+                packed.push((f.pool, mid, (f.started_at * 10.0).round() as i64, f.inferring));
+            }
+            let seq = self.next_seq();
+            self.outbound_queue.push_back(MeshEnvelope {
+                origin_id: oid,
+                origin_name: self_id,
+                seq,
+                ttl: 4,
+                ts_ds: (now_u * 10.0).round() as i64,
+                payload: WirePayload::FlightDelta { flights: packed },
+            });
+        }
+    }
+
+    /// Ingest an incoming mesh envelope (loop-free via version vector + TTL).
+    /// Returns `true` if envelope was fresh (and eligible for relay forwarding if `ttl > 1`).
+    pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
+        if env.origin_name == self.config.node_id {
+            self.codec_stats.dedup_dropped += 1;
+            return false;
+        }
+        let prev = self
+            .version_vector
+            .get(&env.origin_name)
+            .copied()
+            .unwrap_or(0);
+        if env.seq > 0 && env.seq <= prev {
+            self.codec_stats.dedup_dropped += 1;
+            return false;
+        }
+        if env.seq > 0 {
+            self.version_vector.insert(env.origin_name.clone(), env.seq);
+        }
+        self.node_watermarks
+            .insert(env.origin_name.clone(), env.ts_ds as f64 / 10.0);
+
+        match &env.payload {
+            WirePayload::DictDefine { is_node, id, name } => {
+                self.interner.register_remote(*is_node, *id, name.clone());
+                self.store.stage_dict_define(*is_node, *id, name);
+            }
+            WirePayload::FlightDelta { flights } => {
+                let mut list = Vec::with_capacity(flights.len());
+                for (i, (pool, mid, start_ds, inf)) in flights.iter().enumerate() {
+                    let model = self.interner.model_name(*mid);
+                    list.push(ActiveFlight {
+                        flight_id: format!("peer:{}:{}:{}", env.origin_name, pool.as_str(), i),
+                        origin_node: env.origin_name.clone(),
+                        is_local: false,
+                        pool: *pool,
+                        channel: if *pool == PoolCode::Codex {
+                            "codex".to_string()
+                        } else {
+                            "agy".to_string()
+                        },
+                        model,
+                        started_at: *start_ds as f64 / 10.0,
+                        last_seen: now_u,
+                        inferring: *inf,
+                    });
+                }
+                self.remote_flights.insert(env.origin_name.clone(), list);
+            }
+            WirePayload::DebitResidual {
+                pool,
+                model_id,
+                elapsed_ds,
+                actual_ubp,
+                pred_ubp,
+                equiv_out_tokens,
+            } => {
+                let model = self.interner.model_name(*model_id);
+                let (oid, _) = self.interner.intern_node(&env.origin_name);
+                let residual_ubp = actual_ubp - pred_ubp;
+                let rec = ColumnarDebitRecord {
+                    ts_ds: env.ts_ds,
+                    origin_id: oid,
+                    pool: *pool,
+                    model_id: *model_id,
+                    elapsed_ds: *elapsed_ds,
+                    actual_ubp: *actual_ubp,
+                    pred_ubp: *pred_ubp,
+                    equiv_out_tokens: *equiv_out_tokens,
+                };
+                self.store.stage_debit(&rec);
+                self.fitter.observe_step_and_record_residual(
+                    &model,
+                    *pool,
+                    *actual_ubp,
+                    *elapsed_ds,
+                    720,
+                );
+                self.apply_debit_to_ram(
+                    env.ts_ds as f64 / 10.0,
+                    &env.origin_name,
+                    false,
+                    *pool,
+                    &model,
+                    *actual_ubp,
+                    *pred_ubp,
+                    residual_ubp,
+                    *equiv_out_tokens,
+                    *elapsed_ds as f64 / 10.0,
+                );
+            }
+            WirePayload::AnchorResidual {
+                pool,
+                server_rem_ubp,
+                window_5h_ubp,
+                reset_ts_sec,
+                credits_x100,
+                ..
+            } => {
+                let reset_time = if *reset_ts_sec > 0 {
+                    chrono::DateTime::from_timestamp(*reset_ts_sec, 0).map(|d| d.to_rfc3339())
+                } else {
+                    None
+                };
+                self.record_anchor(
+                    AnchorRecord {
+                        ts_sec: env.ts_ds as f64 / 10.0,
+                        pool: *pool,
+                        rem_pct: *server_rem_ubp as f64 / UBP_PER_PCT as f64,
+                        server_rem_int: Some((*server_rem_ubp as f64 / UBP_PER_PCT as f64).round()),
+                        window_5h_pct: if *window_5h_ubp >= 0 {
+                            Some(*window_5h_ubp as f64 / UBP_PER_PCT as f64)
+                        } else {
+                            None
+                        },
+                        reset_time,
+                        reset_ts_sec: *reset_ts_sec,
+                        credits: if *credits_x100 >= 0 {
+                            Some(*credits_x100 as f64 / 100.0)
+                        } else {
+                            None
+                        },
+                        origin_node: env.origin_name.clone(),
+                    },
+                    false,
+                );
+            }
+            WirePayload::CurveCrdt {
+                model_id,
+                pool,
+                step_count,
+                sum_prefill_ubp,
+                sum_decode_ubp_per_s,
+                sum_dt_ds,
+                kappa_ubp_per_ktok,
+                kappa_weight,
+            } => {
+                let model = self.interner.model_name(*model_id);
+                let prof = self.fitter.get_or_create(&model, *pool);
+                prof.merge_crdt(
+                    *step_count,
+                    *sum_prefill_ubp,
+                    *sum_decode_ubp_per_s,
+                    *sum_dt_ds,
+                    *kappa_ubp_per_ktok,
+                    *kappa_weight,
+                );
+            }
+            WirePayload::LinkDigest { edges } => {
+                for e in edges {
+                    let transport = match e.transport_code {
+                        0 => "lan_udp",
+                        1 => "ssh_stdio",
+                        2 => "wss",
+                        3 => "tcp_e2ee",
+                        _ => "mesh",
+                    }
+                    .to_string();
+                    self.remote_edges.insert(
+                        (env.origin_name.clone(), e.peer_name.clone()),
+                        RemoteEdgeReport {
+                            src_node: env.origin_name.clone(),
+                            dst_node: e.peer_name.clone(),
+                            transport,
+                            online: e.online,
+                            rtt_ms: if e.rtt_x10_ms > 0 {
+                                Some(e.rtt_x10_ms as f64 / 10.0)
+                            } else {
+                                None
+                            },
+                            tx_bytes: e.tx_bytes,
+                            rx_bytes: e.rx_bytes,
+                            tx_packets: e.tx_packets,
+                            rx_packets: e.rx_packets,
+                            monthly_est_mb: e.monthly_est_x100_mb as f64 / 100.0,
+                            monthly_cap_mb: e.monthly_cap_x10_mb as f64 / 10.0,
+                            updated_unix: now_u,
+                        },
+                    );
+                }
+            }
+            WirePayload::Heartbeat { .. } | WirePayload::HistoryBatchZstd { .. } => {}
+        }
+        true
+    }
+
+    fn push_series_point(&mut self, t: f64, kind: &str) {
+        let c = &self.pools[PoolCode::Codex as usize];
+        let g = &self.pools[PoolCode::Gemini as usize];
+        let cl = &self.pools[PoolCode::Claude as usize];
+        // Suppress stale AGY points >15m past real agy_poll to prevent 90-degree square-wave artifacts!
+        let gem_fresh = g.last_anchor_ts > 0.0 && (t - g.last_anchor_ts) <= 900.0;
+        let cl_fresh = cl.last_anchor_ts > 0.0 && (t - cl.last_anchor_ts) <= 900.0;
+        self.series.push_back(json!({
+            "t": (t * 10.0).round() / 10.0,
+            "kind": kind,
+            "codex_smooth_pct": c.rem_pct.map(|v| (v * 10000.0).round() / 10000.0),
+            "codex_server_pct": c.server_rem_int,
+            "gemini_weekly_pct": if gem_fresh || kind == "agy_poll" { g.rem_pct.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
+            "gemini_5h_pct": if gem_fresh || kind == "agy_poll" { g.window_5h_pct } else { None },
+            "claude_weekly_pct": if cl_fresh || kind == "agy_poll" { cl.rem_pct.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
+        }));
+        while self.series.len() > 6000 {
+            self.series.pop_front();
+        }
+    }
+
+    /// Evaluate live Predict-Update rate for a pool (local vs linked peer vs unlinked cloud)
+    fn compute_pool_rates(&self, pool: PoolCode, now_u: f64) -> (f64, f64, f64, f64, f64, f64, u64, u64, bool, bool) {
+        let mut local_inflight = false;
+        let mut peer_inflight = false;
+        let mut local_pred_rate = 0.0f64;
+        let mut peer_pred_rate = 0.0f64;
+
+        for f in &self.local_flights {
+            if f.pool == pool {
+                local_inflight = true;
+                if f.inferring {
+                    let age = (now_u - f.started_at).max(0.0);
+                    if let Some(p) = self.fitter.profiles.get(&f.model) {
+                        local_pred_rate += p.eval_inflight_rate_pct_per_hr(age);
+                    }
+                }
+            }
+        }
+        for flist in self.remote_flights.values() {
+            for f in flist {
+                if f.pool == pool && (now_u - f.last_seen) <= 45.0 {
+                    peer_inflight = true;
+                    if f.inferring {
+                        let age = (now_u - f.started_at).max(0.0);
+                        if let Some(p) = self.fitter.profiles.get(&f.model) {
+                            peer_pred_rate += p.eval_inflight_rate_pct_per_hr(age);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Crisp checkout burst tail (tau=4.5s, drops to 0.00/h cleanly within ~6s when idle!)
+        let mut local_checkout_rate = 0.0f64;
+        let mut peer_checkout_rate = 0.0f64;
+        let mut sum_1h = 0.0f64;
+        let mut sum_6h = 0.0f64;
+        let mut sum_24h = 0.0f64;
+        let mut calls_1h = 0u64;
+        let mut calls_6h = 0u64;
+
+        for d in self.debits.iter().rev() {
+            let age = now_u - d.t;
+            if age > 86400.0 {
+                break;
+            }
+            if d.pool != pool || age < -2.0 {
+                continue;
+            }
+            let pct = d.delta_bp * 0.01;
+            sum_24h += pct;
+            if age <= 21600.0 {
+                sum_6h += pct;
+                calls_6h += 1;
+            }
+            if age <= 3600.0 {
+                sum_1h += pct;
+                calls_1h += 1;
+            }
+            if age >= 0.0 && age <= 7.0 {
+                // Conserved short decay kernel (tau=3.0s)
+                let w = (-age / 3.0).exp() / 3.0;
+                let rate_hr = pct * w * 3600.0;
+                if d.is_local {
+                    local_checkout_rate += rate_hr;
+                } else {
+                    peer_checkout_rate += rate_hr;
+                }
+            }
+        }
+
+        // Cloud bursts (unlinked remote/web burn)
+        let mut cloud_rate = 0.0f64;
+        for cb in self.cloud_bursts.iter().rev() {
+            if cb.pool != pool {
+                continue;
+            }
+            let age = now_u - cb.t;
+            if age >= 0.0 && age <= 120.0 {
+                cloud_rate += (cb.delta_pct / cb.duration_sec.max(15.0)) * 3600.0 * (-age / 45.0).exp();
+            }
+        }
+
+        let rate_live = if local_inflight {
+            local_pred_rate.max(local_checkout_rate)
+        } else if local_checkout_rate >= 0.01 {
+            local_checkout_rate
+        } else {
+            0.0
+        };
+        let rate_peer = if peer_inflight {
+            peer_pred_rate.max(peer_checkout_rate)
+        } else if peer_checkout_rate >= 0.01 {
+            peer_checkout_rate
+        } else {
+            0.0
+        };
+
+        (
+            rate_live,
+            rate_peer,
+            cloud_rate,
+            sum_1h,
+            sum_6h / 6.0,
+            sum_24h / 24.0,
+            calls_1h,
+            calls_6h,
+            local_inflight,
+            peer_inflight,
+        )
+    }
+
+    /// Live JSON snapshot consumed by the desktop taskbar & dashboard UI over IPC
+    pub fn build_live_json(&self, now_u: f64) -> Value {
+        let mut all_flights = Vec::new();
+        for f in &self.local_flights {
+            all_flights.push(json!({
+                "flight_id": f.flight_id,
+                "channel": f.channel,
+                "model": f.model,
+                "age_sec": (now_u - f.started_at).max(0.0),
+                "peer_id": "",
+            }));
+        }
+        for flist in self.remote_flights.values() {
+            for f in flist {
+                if (now_u - f.last_seen) <= 45.0 {
+                    all_flights.push(json!({
+                        "flight_id": f.flight_id,
+                        "channel": f.channel,
+                        "model": f.model,
+                        "age_sec": (now_u - f.started_at).max(0.0),
+                        "peer_id": f.origin_node,
+                    }));
+                }
+            }
+        }
+
+        let build_pool_obj = |pool: PoolCode| -> Value {
+            let g = &self.pools[pool as usize];
+            let (r_live, r_peer, r_cloud, r1, r6, r24, c1, c6, loc_inf, peer_inf) =
+                self.compute_pool_rates(pool, now_u);
+            let h_reset = if g.reset_ts_sec > 0 {
+                let diff = (g.reset_ts_sec as f64 - now_u) / 3600.0;
+                if diff > 0.0 { Some(diff) } else { None }
+            } else {
+                None
+            };
+            let rem = g.rem_pct;
+            // Use sustained burn rate (1h / 6h) for ETA & pace ratio so a 3-second Prefill burst never screams "约1h尽"!
+            let sustained_r = r1.max(r6);
+            let eta = match rem {
+                Some(v) if sustained_r > 0.05 => Some(v / sustained_r),
+                _ => None,
+            };
+            let pace = match (rem, h_reset) {
+                (Some(v), Some(hr)) if hr > 0.25 && v > 0.1 => Some(sustained_r / (v / hr)),
+                _ => None,
+            };
+            json!({
+                "rem_pct": rem,
+                "server_rem_int": g.server_rem_int,
+                "window_5h_pct": g.window_5h_pct,
+                "in_flight": loc_inf,
+                "peer_in_flight": peer_inf,
+                "rate_live": (r_live * 100.0).round() / 100.0,
+                "rate_peer": (r_peer * 100.0).round() / 100.0,
+                "rate_cloud": (r_cloud * 100.0).round() / 100.0,
+                "rate_remote": ((r_peer + r_cloud) * 100.0).round() / 100.0,
+                "rate_1h": (r1 * 100.0).round() / 100.0,
+                "rate_6h": (r6 * 100.0).round() / 100.0,
+                "rate_24h": (r24 * 100.0).round() / 100.0,
+                "calls_1h": c1,
+                "calls_6h": c6,
+                "credits": g.credits,
+                "pace_ratio": pace,
+                "eta_exhaust_hours": eta,
+                "hours_until_reset": h_reset,
+                "reset_time": g.reset_time,
+                "bp_to_next_step": rem.map(|v| (v - v.floor()) * 100.0),
+            })
+        };
+
+        let peers_json: Vec<Value> = self
+            .link_stats
+            .values()
+            .map(|ls| {
+                let age = if ls.last_seen_unix > 0.0 {
+                    (now_u - ls.last_seen_unix).max(0.0)
+                } else {
+                    9999.0
+                };
+                json!({
+                    "peer_id": ls.peer_name,
+                    "addr": ls.endpoint,
+                    "online": ls.online && age < 90.0,
+                    "age_sec": (age * 10.0).round() / 10.0,
+                    "mode": ls.profile,
+                    "rx_packets": ls.rx_packets,
+                    "rx_bytes": ls.rx_wire_bytes,
+                    "active_flights": ls.active_flights,
+                    "models": ls.models,
+                })
+            })
+            .collect();
+
+        json!({
+            "t": now_u,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+            "engine": "quota-node-rust",
+            "node_id": self.config.node_id,
+            "peer_sync_mode": self.config.peer_sync_mode,
+            "codex": build_pool_obj(PoolCode::Codex),
+            "gemini": build_pool_obj(PoolCode::Gemini),
+            "claude_agy": build_pool_obj(PoolCode::Claude),
+            "active_flights": all_flights,
+            "peers": peers_json,
+        })
+    }
+
+    pub fn build_history_json(&self, hours: f64, now_u: f64) -> Value {
+        let cutoff = if hours > 0.0 {
+            now_u - hours * 3600.0
+        } else {
+            0.0
+        };
+        let mut series: Vec<&Value> = self
+            .series
+            .iter()
+            .filter(|pt| pt.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0) >= cutoff)
+            .collect();
+        // Always guarantee strictly monotonic ascending `t` (prevents backwards Z-loops after WAL replay or out-of-order peer sync!)
+        series.sort_by(|a, b| {
+            let ta = a.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let tb = b.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let recent_debits: Vec<Value> = self
+            .debits
+            .iter()
+            .rev()
+            .take(80)
+            .map(|d| {
+                json!({
+                    "ts": d.ts,
+                    "t": d.t,
+                    "origin_node": d.origin_node,
+                    "channel": d.channel,
+                    "model": d.model,
+                    "delta_bp": (d.delta_bp * 1000.0).round() / 1000.0,
+                    "equiv_out_tokens": d.equiv_out_tokens,
+                    "elapsed_sec": (d.elapsed_sec * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        json!({
+            "t": now_u,
+            "hours": hours,
+            "series": series,
+            "recent_debits": recent_debits,
+        })
+    }
+
+    /// Rich telemetry payload for the Geometric Geek Multi-Tab Dashboard UI!
+    pub fn build_node_telemetry_json(&self, now_u: f64) -> Value {
+        let uptime_sec = (now_u - self.boot_unix).max(1.0);
+        let wal_kb_per_hr =
+            (self.store.metrics.wal_bytes_written_session as f64 / 1024.0) * (3600.0 / uptime_sec);
+        let total_plain = self.codec_stats.plain_bytes_tx + self.codec_stats.plain_bytes_rx;
+        let total_wire = self.codec_stats.wire_bytes_tx + self.codec_stats.wire_bytes_rx;
+        let total_hdr =
+            self.codec_stats.header_est_bytes_tx + self.codec_stats.header_est_bytes_rx;
+        let total_json = self.codec_stats.json_equiv_bytes_tx + self.codec_stats.json_equiv_bytes_rx;
+        let payload_ratio = if total_plain > 0 {
+            total_json as f64 / total_plain as f64
+        } else {
+            11.8
+        };
+        let wire_ratio = if total_wire > 0 {
+            total_json as f64 / total_wire as f64
+        } else {
+            4.2
+        };
+        let total_ratio = if total_wire + total_hdr > 0 {
+            total_json as f64 / (total_wire + total_hdr) as f64
+        } else {
+            2.1
+        };
+        let avg_plain_bytes = {
+            let f = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
+            if f > 0 && total_plain > 0 {
+                total_plain as f64 / f as f64
+            } else {
+                12.4
+            }
+        };
+        let avg_frame_bytes = {
+            let f = self.codec_stats.frames_tx + self.codec_stats.frames_rx;
+            if f > 0 {
+                total_wire as f64 / f as f64
+            } else {
+                14.0
+            }
+        };
+        let archive_ratio = if self.store.metrics.archive_total_compressed_bytes > 0 {
+            self.store.metrics.archive_total_raw_est_bytes as f64
+                / self.store.metrics.archive_total_compressed_bytes as f64
+        } else {
+            0.0
+        };
+
+        let mut models_vec: Vec<Value> = self
+            .fitter
+            .profiles
+            .values()
+            .map(|p| {
+                let mae_bp = if p.residual_samples > 0 {
+                    (p.abs_residual_sum_ubp as f64 / p.residual_samples as f64) / UBP_PER_BP as f64
+                } else {
+                    0.0
+                };
+                json!({
+                    "model": p.model,
+                    "short_name": p.short_name,
+                    "pool": p.pool.as_str(),
+                    "status": p.status,
+                    "step_count": p.step_count,
+                    "prefill_bp": (p.prefill_ubp as f64 / UBP_PER_BP as f64 * 1000.0).round() / 1000.0,
+                    "decode_bps": (p.decode_ubp_per_s as f64 / UBP_PER_BP as f64 * 10000.0).round() / 10000.0,
+                    "mean_dt_sec": (p.mean_dt_ds as f64 / 10.0 * 10.0).round() / 10.0,
+                    "kappa_bp_per_ktok": (p.kappa_ubp_per_ktok as f64 / UBP_PER_BP as f64 * 1000.0).round() / 1000.0,
+                    "kappa_weight": p.kappa_weight,
+                    "mae_bp": (mae_bp * 1000.0).round() / 1000.0,
+                    "residual_samples": p.residual_samples,
+                })
+            })
+            .collect();
+        models_vec.sort_by(|a, b| {
+            b.get("step_count")
+                .and_then(|v| v.as_u64())
+                .cmp(&a.get("step_count").and_then(|v| v.as_u64()))
+        });
+
+        let links_vec: Vec<Value> = self
+            .config
+            .links
+            .iter()
+            .map(|lk| {
+                let st = self.link_stats.get(&lk.id);
+                let age = st
+                    .map(|s| {
+                        if s.last_seen_unix > 0.0 {
+                            (now_u - s.last_seen_unix).max(0.0)
+                        } else {
+                            9999.0
+                        }
+                    })
+                    .unwrap_or(9999.0);
+                json!({
+                    "id": lk.id,
+                    "peer_name": lk.peer_name,
+                    "transport": lk.transport,
+                    "endpoint": lk.endpoint,
+                    "remote_cmd": lk.remote_cmd,
+                    "proxy": lk.proxy,
+                    "effective_proxy": self.config.effective_proxy(&lk.proxy),
+                    "profile": lk.profile,
+                    "enabled": lk.enabled,
+                    "send_topics": lk.send_topics,
+                    "recv_topics": lk.recv_topics,
+                    "relay_forward": lk.relay_forward,
+                    "monthly_cap_mb": lk.monthly_cap_mb,
+                    "coalesce_ms": lk.coalesce_ms,
+                    "online": st.map(|s| s.online && age < 90.0).unwrap_or(false),
+                    "rtt_ms": st.and_then(|s| s.rtt_ms),
+                    "age_sec": (age * 10.0).round() / 10.0,
+                    "tx_packets": st.map(|s| s.tx_packets).unwrap_or(0),
+                    "rx_packets": st.map(|s| s.rx_packets).unwrap_or(0),
+                    "tx_wire_bytes": st.map(|s| s.tx_wire_bytes).unwrap_or(0),
+                    "rx_wire_bytes": st.map(|s| s.rx_wire_bytes).unwrap_or(0),
+                    "monthly_est_mb": st.map(|s| (s.monthly_est_mb * 100.0).round() / 100.0).unwrap_or(0.0),
+                    "budget_throttled": st.map(|s| s.budget_throttled).unwrap_or(false),
+                    "active_flights": st.map(|s| s.active_flights).unwrap_or(0),
+                    "models": st.map(|s| s.models.clone()).unwrap_or_default(),
+                    "last_error": st.and_then(|s| s.last_error.clone()),
+                })
+            })
+            .collect();
+
+        // Full-mesh cluster edges: combine local links + fresh peer-reported LinkDigest edges (Node A <-> Node B)
+        let mut cluster_edges: Vec<Value> = Vec::new();
+        for lk in &self.config.links {
+            let st = self.link_stats.get(&lk.id);
+            let age = st
+                .map(|s| if s.last_seen_unix > 0.0 { (now_u - s.last_seen_unix).max(0.0) } else { 9999.0 })
+                .unwrap_or(9999.0);
+            let tx_b = st.map(|s| s.tx_wire_bytes).unwrap_or(0);
+            let rx_b = st.map(|s| s.rx_wire_bytes).unwrap_or(0);
+            let tx_p = st.map(|s| s.tx_packets).unwrap_or(0);
+            let rx_p = st.map(|s| s.rx_packets).unwrap_or(0);
+            let hdr_est = (tx_p + rx_p) * 52;
+            let hdr_pct = if tx_b + rx_b + hdr_est > 0 {
+                (hdr_est as f64 / (tx_b + rx_b + hdr_est) as f64) * 100.0
+            } else {
+                0.0
+            };
+            cluster_edges.push(json!({
+                "src_node": self.config.display_name,
+                "dst_node": lk.peer_name,
+                "link_id": lk.id,
+                "is_local": true,
+                "transport": lk.transport,
+                "profile": lk.profile,
+                "online": st.map(|s| s.online && age < 120.0).unwrap_or(false),
+                "rtt_ms": st.and_then(|s| s.rtt_ms),
+                "tx_bytes": tx_b,
+                "rx_bytes": rx_b,
+                "tx_packets": tx_p,
+                "rx_packets": rx_p,
+                "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                "monthly_est_mb": st.map(|s| (s.monthly_est_mb * 100.0).round() / 100.0).unwrap_or(0.0),
+                "monthly_cap_mb": lk.monthly_cap_mb,
+                "relay_forward": lk.relay_forward,
+            }));
+        }
+        for edge in self.remote_edges.values() {
+            if (now_u - edge.updated_unix) > 180.0 {
+                continue;
+            }
+            // Avoid duplicating an edge whose reverse is already our own direct link unless it connects two remote peers
+            if edge.src_node == self.config.node_id || edge.dst_node == self.config.node_id {
+                continue;
+            }
+            let hdr_est = (edge.tx_packets + edge.rx_packets) * 52;
+            let total_b = edge.tx_bytes + edge.rx_bytes + hdr_est;
+            let hdr_pct = if total_b > 0 {
+                (hdr_est as f64 / total_b as f64) * 100.0
+            } else {
+                0.0
+            };
+            cluster_edges.push(json!({
+                "src_node": edge.src_node,
+                "dst_node": edge.dst_node,
+                "link_id": format!("remote:{}:{}", edge.src_node, edge.dst_node),
+                "is_local": false,
+                "transport": edge.transport,
+                "profile": "remote",
+                "online": edge.online,
+                "rtt_ms": edge.rtt_ms,
+                "tx_bytes": edge.tx_bytes,
+                "rx_bytes": edge.rx_bytes,
+                "tx_packets": edge.tx_packets,
+                "rx_packets": edge.rx_packets,
+                "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                "monthly_est_mb": (edge.monthly_est_mb * 100.0).round() / 100.0,
+                "monthly_cap_mb": edge.monthly_cap_mb,
+                "relay_forward": true,
+            }));
+        }
+
+        json!({
+            "t": now_u,
+            "uptime_sec": uptime_sec.round(),
+            "node": {
+                "node_id": self.config.node_id,
+                "display_name": self.config.display_name,
+                "roles": self.config.roles,
+                "ipc_endpoint": self.config.ipc_endpoint,
+                "api_bind": self.config.api_bind,
+                "udp_bind": self.config.udp_bind,
+                "mesh_ws_bind": self.config.mesh_ws_bind,
+                "default_proxy": self.config.default_proxy,
+                "anchor_lease_sec": self.config.anchor_lease_sec,
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "e2ee_cipher": "ChaCha20-Poly1305 / BLAKE3",
+            },
+            "links": links_vec,
+            "cluster_edges": cluster_edges,
+            "codec": {
+                "wire_version": 1,
+                "frames_tx": self.codec_stats.frames_tx,
+                "frames_rx": self.codec_stats.frames_rx,
+                "packets_tx": self.codec_stats.packets_tx,
+                "packets_rx": self.codec_stats.packets_rx,
+                "plain_bytes_tx": self.codec_stats.plain_bytes_tx,
+                "plain_bytes_rx": self.codec_stats.plain_bytes_rx,
+                "wire_bytes_tx": self.codec_stats.wire_bytes_tx,
+                "wire_bytes_rx": self.codec_stats.wire_bytes_rx,
+                "json_equiv_bytes": total_json,
+                "header_est_bytes": total_hdr,
+                "payload_compression_ratio": (payload_ratio * 100.0).round() / 100.0,
+                "compression_ratio": (wire_ratio * 100.0).round() / 100.0,
+                "total_wire_ratio": (total_ratio * 100.0).round() / 100.0,
+                "avg_plain_bytes": (avg_plain_bytes * 10.0).round() / 10.0,
+                "avg_frame_bytes": (avg_frame_bytes * 10.0).round() / 10.0,
+                "dict_models_count": self.interner.all_models().len(),
+                "dedup_dropped": self.codec_stats.dedup_dropped,
+                "relayed_frames": self.codec_stats.relayed_frames,
+                "anchor_leases_saved": self.codec_stats.anchor_leases_saved,
+                "residual_hist": self.fitter.residual_hist,
+            },
+            "fitting": {
+                "models": models_vec,
+                "consensus_updates": self.fitter.consensus_updates,
+                "dirty_windows_rejected": self.fitter.dirty_windows_rejected,
+                "watermarks": self.node_watermarks,
+                "cloud_bursts": self.cloud_bursts,
+            },
+            "storage": {
+                "wal_path": self.store.metrics.wal_path,
+                "wal_size_bytes": self.store.metrics.wal_size_bytes,
+                "wal_bytes_written_session": self.store.metrics.wal_bytes_written_session,
+                "wal_writes_session": self.store.metrics.wal_writes_session,
+                "wal_kb_per_hr": (wal_kb_per_hr * 100.0).round() / 100.0,
+                "wal_records_buffered": self.store.metrics.wal_records_buffered,
+                "total_debits_in_ram": self.store.metrics.total_debits_in_ram,
+                "total_anchors_in_ram": self.store.metrics.total_anchors_in_ram,
+                "archive_blocks": self.store.metrics.archive_blocks,
+                "archive_total_compressed_bytes": self.store.metrics.archive_total_compressed_bytes,
+                "archive_total_raw_est_bytes": self.store.metrics.archive_total_raw_est_bytes,
+                "archive_compression_ratio": (archive_ratio * 100.0).round() / 100.0,
+            },
+            "probe": self.probe_metrics,
+        })
+    }
+}

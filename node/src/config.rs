@@ -1,0 +1,251 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    Probe,
+    Ui,
+    Backup,
+    Relay,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTransport {
+    LanUdp,
+    TcpE2ee,
+    Wss,
+    SshStdio,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncProfile {
+    /// Local/LAN ultra-low-latency edge push + 1s sync heartbeat
+    Turbo,
+    /// Edge-triggered instant push + 30s NAT keepalive (<50MB/mo internet target)
+    LowBw,
+    /// Micro-batched ultra-frugal mode
+    Eco,
+}
+
+impl Default for SyncProfile {
+    fn default() -> Self {
+        Self::LowBw
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTopic {
+    Flights,
+    Debits,
+    Anchors,
+    Curves,
+    History,
+}
+
+impl SyncTopic {
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::Flights,
+            Self::Debits,
+            Self::Anchors,
+            Self::Curves,
+            Self::History,
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkConfig {
+    pub id: String,
+    pub peer_name: String,
+    pub transport: LinkTransport,
+    /// Endpoint address: "192.0.2.10:31750", "wss://host/mesh/ws", or SSH host alias "relay-vps"
+    pub endpoint: String,
+    /// Optional remote command override for SshStdio
+    pub remote_cmd: Option<String>,
+    /// Proxy setting: "direct" | "system" | "socks5://127.0.0.1:7890" | "http://127.0.0.1:7890"
+    pub proxy: String,
+    pub profile: SyncProfile,
+    pub enabled: bool,
+    /// Topics this node sends over this link
+    pub send_topics: Vec<SyncTopic>,
+    /// Topics accepted from this link
+    pub recv_topics: Vec<SyncTopic>,
+    /// Whether packets received on this link may be forwarded (relayed) to other links (loop-free via TTL+VersionVector)
+    pub relay_forward: bool,
+    /// Hard monthly traffic cap in MB (full L3/L4 header-inclusive budget governor; 0 = unlimited, e.g. LAN)
+    pub monthly_cap_mb: f64,
+    /// Micro-batch coalesce window in ms (0 = immediate 0ms edge push)
+    pub coalesce_ms: u64,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            id: "link-1".to_string(),
+            peer_name: "peer".to_string(),
+            transport: LinkTransport::LanUdp,
+            endpoint: "127.0.0.1:31750".to_string(),
+            remote_cmd: None,
+            proxy: "direct".to_string(),
+            profile: SyncProfile::LowBw,
+            enabled: true,
+            send_topics: SyncTopic::all(),
+            recv_topics: SyncTopic::all(),
+            relay_forward: true,
+            monthly_cap_mb: 50.0,
+            coalesce_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeConfig {
+    pub node_id: String,
+    pub display_name: String,
+    pub roles: Vec<NodeRole>,
+    /// OS-native local IPC endpoint (Windows Named Pipe `\\.\pipe\quota-node-v1` or Unix Domain Socket)
+    pub ipc_endpoint: String,
+    /// Optional local HTTP/WS API bind (empty by default = ZERO open TCP ports! Set e.g. "127.0.0.1:3174" for debug)
+    pub api_bind: String,
+    /// Optional Mesh UDP listen port (only bound on-demand when a `lan_udp` link exists or explicitly configured)
+    pub udp_bind: String,
+    /// Optional legacy JSON UDP port (empty by default = zero legacy exposure)
+    pub legacy_udp_bind: String,
+    /// Optional Mesh WSS/HTTP listen bind (e.g. "0.0.0.0:31751" or empty to disable)
+    pub mesh_ws_bind: String,
+    /// Pre-shared cluster secret for ChaCha20-Poly1305 E2EE (auto-generated random 256-bit hex on first boot)
+    pub cluster_psk: String,
+    /// Anchor lease deduplication TTL in seconds (skip redundant official CLI probes if fresh peer anchor < lease_sec)
+    pub anchor_lease_sec: f64,
+    /// Data directory for append-only WAL & daily columnar Zstd blocks
+    pub data_dir: String,
+    /// Global default outbound proxy ("system" | "direct" | "socks5://..." | "http://...")
+    pub default_proxy: String,
+    /// Default peer sync mode label ("turbo" | "low_bw" | "eco")
+    pub peer_sync_mode: String,
+    /// Declarative outbound/bidirectional mesh links
+    pub links: Vec<LinkConfig>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "quota-node".to_string());
+        let data_dir = default_data_dir().to_string_lossy().to_string();
+        Self {
+            node_id: host.clone(),
+            display_name: host,
+            roles: vec![NodeRole::Probe, NodeRole::Ui, NodeRole::Backup, NodeRole::Relay],
+            ipc_endpoint: default_ipc_endpoint(),
+            api_bind: String::new(),
+            udp_bind: String::new(),
+            legacy_udp_bind: String::new(),
+            mesh_ws_bind: String::new(),
+            cluster_psk: generate_random_psk(),
+            anchor_lease_sec: 120.0,
+            data_dir,
+            default_proxy: "system".to_string(),
+            peer_sync_mode: "low_bw".to_string(),
+            links: Vec::new(),
+        }
+    }
+}
+
+impl NodeConfig {
+    pub fn has_role(&self, role: NodeRole) -> bool {
+        self.roles.iter().any(|r| *r == role)
+    }
+
+    pub fn data_path(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir)
+    }
+
+    pub fn effective_proxy(&self, link_proxy: &str) -> String {
+        let p = link_proxy.trim();
+        if p.is_empty() || p.eq_ignore_ascii_case("default") {
+            self.default_proxy.clone()
+        } else {
+            p.to_string()
+        }
+    }
+}
+
+fn generate_random_psk() -> String {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("QuotaNode");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join(".config").join("quota-node");
+    }
+    PathBuf::from(".quota-node")
+}
+
+pub fn default_ipc_endpoint() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        return r"\\.\pipe\quota-node-v1".to_string();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+            return PathBuf::from(rt)
+                .join("quota-node-v1.sock")
+                .to_string_lossy()
+                .to_string();
+        }
+        default_data_dir()
+            .join("quota-node-v1.sock")
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    default_data_dir().join("node.toml")
+}
+
+pub fn load_or_create_config(path: &Path) -> NodeConfig {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(cfg) = toml::from_str::<NodeConfig>(&raw) {
+            return cfg;
+        }
+    }
+    let cfg = NodeConfig::default();
+    let _ = save_config(path, &cfg);
+    cfg
+}
+
+pub fn save_config(path: &Path, cfg: &NodeConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
