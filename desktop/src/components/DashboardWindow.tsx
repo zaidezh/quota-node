@@ -90,9 +90,52 @@ const KpiPoolCard: React.FC<{
       ? Math.max(0, Math.min(100, pool.remPct))
       : 0;
   const live = pool.rateLive ?? 0;
+  const peerRate = pool.ratePeer ?? 0;
+  const cloudRate = pool.rateCloud ?? 0;
+  const remoteRate = pool.rateRemote ?? peerRate + cloudRate;
   const pace = pool.paceRatio;
   const accent = poolColor(pool.shortTag);
   const isBurning = live >= 0.005 || Boolean(pool.inFlight);
+
+  // Endurance & concurrency advisor (live burn when active, else 1h / 6h trailing pace)
+  const combinedLive = live + remoteRate;
+  const effectiveBurn =
+    combinedLive >= 0.05
+      ? combinedLive
+      : (pool.rate1h ?? 0) >= 0.05
+        ? (pool.rate1h ?? 0)
+        : (pool.rate6h ?? 0) >= 0.05
+          ? (pool.rate6h ?? 0)
+          : 0;
+  const etaHours =
+    effectiveBurn > 0 && pool.remPct !== null && pool.remPct !== undefined
+      ? pool.remPct / effectiveBurn
+      : null;
+  const targetRate =
+    pool.hoursUntilReset && pool.hoursUntilReset > 0 && pool.remPct !== null && pool.remPct !== undefined
+      ? pool.remPct / pool.hoursUntilReset
+      : null;
+  const trimPct =
+    targetRate && effectiveBurn > targetRate * 1.05
+      ? Math.min(99, Math.round((1 - targetRate / effectiveBurn) * 100))
+      : null;
+  const headroomPct =
+    targetRate && effectiveBurn > 0 && effectiveBurn <= targetRate * 0.95
+      ? Math.min(999, Math.round((targetRate / effectiveBurn - 1) * 100))
+      : null;
+  const activeThreads = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
+  const anchorAgeSec =
+    pool.lastAnchorTs && pool.lastAnchorTs > 0
+      ? Math.max(0, Math.floor(Date.now() / 1000 - pool.lastAnchorTs))
+      : null;
+  const anchorAgeLabel =
+    anchorAgeSec === null
+      ? null
+      : anchorAgeSec < 60
+        ? `${anchorAgeSec}s`
+        : anchorAgeSec < 3600
+          ? `${Math.floor(anchorAgeSec / 60)}m`
+          : `${Math.floor(anchorAgeSec / 3600)}h`;
 
   const paceCls =
     pace === null || pace === undefined
@@ -106,7 +149,7 @@ const KpiPoolCard: React.FC<{
   return (
     <ArchPanel
       glowColor={isBurning ? accent : undefined}
-      bodyClassName="p-4 flex flex-col justify-between gap-3.5"
+      bodyClassName="p-4 flex flex-col justify-between gap-3"
     >
       {/* Top row: identity + pace badge */}
       <div className="flex items-center justify-between gap-2">
@@ -119,6 +162,11 @@ const KpiPoolCard: React.FC<{
             {pool.id === "google-claude" ? pool.label : account.name}
           </span>
           <span className="text-[11px] font-mono text-[#7D8799] shrink-0">{pool.shortTag}</span>
+          {activeThreads > 0 && (
+            <span className="text-[10.5px] font-mono tabular-nums px-1.5 py-0.25 rounded-[4px] bg-[#3DD598]/14 text-[#3DD598]">
+              ×{activeThreads}
+            </span>
+          )}
         </div>
         {pace !== null && pace !== undefined && (
           <span className={`text-[11px] font-mono font-semibold tabular-nums px-2 py-0.5 rounded-[4px] ${paceCls}`}>
@@ -137,6 +185,13 @@ const KpiPoolCard: React.FC<{
               : "--.--"}
           </span>
           <span className="text-[14px] font-medium text-[#7D8799]">%</span>
+          {pool.estUncertaintyPct !== null &&
+            pool.estUncertaintyPct !== undefined &&
+            pool.estUncertaintyPct > 0.004 && (
+              <span className="text-[11px] text-[#7D8799] tabular-nums">
+                ±{pool.estUncertaintyPct.toFixed(2)}%
+              </span>
+            )}
         </div>
 
         <div className="text-right tabular-nums">
@@ -151,13 +206,15 @@ const KpiPoolCard: React.FC<{
           >
             {live >= 0.005 ? `-${live.toFixed(2)}%/h` : pool.inFlight ? "···" : "0.00%/h"}
           </div>
-          {((pool.rateRemote ?? 0) >= 0.005 || pool.peerInFlight) && (
-            <div className="text-[11px] font-medium text-[#A896F5] mt-1">
-              {(pool.rateRemote ?? 0) >= 0.005
-                ? `☁ -${(pool.rateRemote ?? 0).toFixed(2)}%/h`
-                : "☁ ···"}
+          {cloudRate >= 0.005 ? (
+            <div className="text-[11px] font-medium text-[#F472B6] mt-1">
+              ☁ {t.unlinkedBurn} -{cloudRate.toFixed(2)}%/h
             </div>
-          )}
+          ) : peerRate >= 0.005 || pool.peerInFlight ? (
+            <div className="text-[11px] font-medium text-[#A896F5] mt-1">
+              {peerRate >= 0.005 ? `${t.peerBurn} -${peerRate.toFixed(2)}%/h` : `${t.peerBurn} ···`}
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -167,6 +224,33 @@ const KpiPoolCard: React.FC<{
           className="h-full rounded-full transition-[width] duration-200"
           style={{ width: `${rem}%`, backgroundColor: accent }}
         />
+      </div>
+
+      {/* Endurance & Concurrency Advisor Strip */}
+      <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums pt-0.5 border-t border-white/[0.05]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[#7D8799]">{t.enduranceLabel}</span>
+          <span
+            className={
+              etaHours !== null && pool.hoursUntilReset && etaHours < pool.hoursUntilReset
+                ? "text-[#E58E52] font-semibold"
+                : "text-[#3DD598] font-medium"
+            }
+          >
+            {etaHours !== null ? fmtResetFull(etaHours, t) : "∞"}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {trimPct !== null ? (
+            <span className="px-1.5 py-0.5 rounded-[4px] bg-[#E58E52]/16 text-[#E58E52] font-semibold">
+              {t.trimConcurrency} -{trimPct}%
+            </span>
+          ) : headroomPct !== null ? (
+            <span className="px-1.5 py-0.5 rounded-[4px] bg-[#3DD598]/12 text-[#3DD598]">
+              {t.headroomLabel} +{headroomPct}%
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {/* Micro Context Row (Tufte proximity) */}
@@ -186,6 +270,7 @@ const KpiPoolCard: React.FC<{
             <span>
               {t.serverShort}{" "}
               <strong className="text-[#C6CEDD] font-medium">{pool.subIntPct.toFixed(0)}%</strong>
+              {anchorAgeLabel ? ` · ${anchorAgeLabel}` : ""}
             </span>
           )}
           {pool.window5hPct !== null && pool.window5hPct !== undefined && (

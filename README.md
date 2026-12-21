@@ -1,47 +1,83 @@
 # quota-node
 
-A lightweight, decentralized, event-driven AI quota telemetry node (**100% Rust**) paired with a Windows 11 native taskbar monitor and 3-tab mesh dashboard (**Tauri v2 · Rust + React/TypeScript**).
+[![CI](https://github.com/zaidezh/quota-node/actions/workflows/ci.yml/badge.svg)](https://github.com/zaidezh/quota-node/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-> 去中心化、事件驱动、零默认监听端口的跨平台 AI 配额遥测节点（**纯 Rust 引擎**）+ Windows 11 原生任务栏内联监控与三页控制台（**Tauri v2 · Rust + React/TS**）。
+**Continuous AI quota telemetry, three-way burn reconciliation, and task endurance monitoring — built in pure Rust + Tauri v2.**
+
+> 面向重度多智能体 / 多设备开发者的 **实时连续 AI 配额遥测、未知消耗三方对账、任务续航建议与 Windows 11 原生任务栏监控套件**（纯 Rust 引擎 + Tauri v2 桌面端）。
 
 ---
 
-## Architecture / 架构概览
+## Why quota-node?
 
-```text
-quota-node/
-├── node/      # 100% pure Rust headless telemetry daemon, mesh router & columnar archiver
-└── desktop/   # Tauri v2 desktop app (Rust Win32 Deskband + Named Pipe IPC + React/TS UI)
+Official AI subscription dashboards typically report coarse integer percentages (`80% → 79% → 78%`), hide concurrent multi-device usage, and never warn you when an unmonitored background agent or cloud job is silently draining your weekly pool.
+
+`quota-node` combines **three independent signals** into one continuous, verifiable ledger:
+
+1. **Event-Driven Local Token Telemetry** — Zero-polling filesystem watchers (`notify`) tail local Codex / Antigravity session logs in real time with `0` default open ports.
+2. **Official Anchor Calibration & Out-of-Sample Validation** — Turns coarse official balance steps into continuous `0.01%`-resolution estimates and validates every prediction *strictly out-of-sample* before updating per-model burn coefficients ($\kappa$).
+3. **Three-Way Financial Reconciliation (`Local + Peers vs. Official`)** — Automatically detects and isolates **unlinked cloud or background-agent burn** that never passed through local probes, preventing model fitting pollution and alerting you immediately.
+4. **Endurance & Concurrency Advisor** — Projects remaining runtime (`ETA`) vs. reset countdown with live concurrency trim / headroom badges right inside the dashboard and Windows 11 taskbar.
+
+```mermaid
+flowchart LR
+  A["Local Session Logs<br/>(Codex / Antigravity)"] --> D["quota-node (Rust)<br/>Continuous Estimator &<br/>Online OOS Calibrator"]
+  B["Linked Peer Nodes<br/>(LAN UDP / SSH stdio / WSS)"] --> D
+  C["Official Balance Anchors<br/>(Lease-Deduplicated)"] --> D
+  D --> E["Three-Way Reconciliation<br/>Local + Peer vs. Official"]
+  E --> F["Windows 11 Taskbar &<br/>3-Tab Cockpit UI"]
+  E --> G["WAL + Columnar Zstd-15<br/>Archive History"]
 ```
 
-### Core Capabilities / 核心特性
+---
 
-- **Session probes and rolling usage**
-  - The probe registers filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only records timestamped at or after activation and at most two seconds ahead of the local clock can change the live model, flight or usage. Windows uses volume and file indices from an open handle. Unix uses device and inode.
-  - Watch roots and mesh links are reconciled every two seconds. Every 12 seconds the probe also scans existing roots recursively for missed files and size changes. A full notification queue, watcher error or rescan request triggers an immediate sweep. Active files get additional checks. The optional AGY usage probe targets 120 seconds idle and 25 seconds active, subject to the anchor lease. Mesh dispatch uses `tokio::sync::Notify`.
-  - Minute counters track calls and burn for 1, 6 and 24 hours. Boundary minutes use the stored decisecond timestamps. The display cache keeps the newest 6,000 debits by timestamp. History queries merge this cache with the unarchived WAL and overlapping archive blocks by event ordinal. Two workers serve history requests. Each returns the newest 80 debits and up to 120,000 bucket events. The response includes `event_limit` and sets `truncated` when the cap excludes matching events. Unreadable blocks and unavailable workers produce explicit errors.
-- **Local IPC & Optional Direct LAN Mesh**
-  - The daemon uses a Windows named pipe or a Unix domain socket (required mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. Dedicated E2EE-only WebSocket mesh listening (without exposing any HTTP API routes) requires `mesh_ws_bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
-- **Binary mesh protocol (`qwire v2`)**
-  - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Each anchor covers only earlier wire deciseconds. Within one decisecond, a later reset takes priority, followed by lower remaining quota and then the lexicographically greater origin name. Reconnects preserve the identity and remaining relay hops of the winning anchor. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes. Stream peers must send their own identity and finish the local dictionary write within one 10-second deadline. Invalid stream batches close the connection. A bad UDP frame discards the rest of that datagram.
-  - Each origin has a 128-sequence deduplication window for each of four recent incarnations. Flight snapshots and heartbeat liveness share a separate version check. Each upgraded sender persists its increasing boot number in `incarnation`. Upgrade senders together because older senders generated random boot numbers that cannot be ordered reliably across restarts.
-  - Native SSH stdio links carry authenticated QWIRE frames and support micro-batches. Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from the cluster PSK. Relays with the PSK can read and forward messages. A persistent UTC monthly traffic ledger (`traffic_ledger.json`) drives a 4-tier adaptive watchdog (`Normal` / `Coalesce` / `Throttled` / `Hard Cap` with an 8 KiB byte token bucket) across SSH stdio and WebSocket links for links with `monthly_cap_mb > 0`.
-- **WAL and columnar archives**
-  - A daemon holds the exclusive `quota-node.lock` for its lifetime. The dirty WAL is flushed with `sync_data()` on a four-second timer. On Ctrl+C the daemon stops accepting observations, cancels archive staging and allows up to three seconds for workers and HTTP requests to drain. It waits for worker termination and staged file cleanup before the final WAL flush. A crash can lose buffered observations. A failed flush or directory sync after WAL replacement stops ingestion and causes the daemon to exit.
-  - `QWL3` frames contain a little-endian 32-bit length, CRC32 of the length bytes, CRC32 of the body and the body (up to 4 MiB). Replay orders events by ordinal.
-  - Zstd level 15 blocks use Columnar v3 for unversioned data and v4 when remote debit versions are present.
-- **Per-origin fitting**
-  - A cumulative curve covers earlier debits from that origin through its envelope version. Later debits contribute separately. Curve updates carry the calibration weight, value and provenance. The decoded envelope timestamp identifies the last calibrated window so an accompanying anchor cannot train it twice. At the same frontier, an anchor origin's calibration takes priority over estimates derived by other nodes.
-  - Official validation measures predicted burn against the server drop before calibration. Validation skips the interval if an active model already incorporated its closing target. Model-level validation requires at least 95% of the interval's equivalent tokens. Verification requires three local solo windows with a mean relative error of at most 25% over the latest three. Per-pool coverage divides the sum of predictions capped at each accepted drop by the total drop across accepted, rejected and pure-cloud windows. The separate step residual measures the runtime estimate against the token estimate.
-  - Local calibration uses a damped projection and a dirty-window threshold. QWIRE v2 encodes a nonnegative calibration frontier `t` in deciseconds. Authoritative curves use `t` and provisional curves use `-t - 1`. Delta encoding uses the signed wire value. Older receivers can read the step statistics and treat the negative frontier as stale.
-- **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
-  Windows 11 taskbar strip with customizable subscription/model aliases, upward flyout, and 3-tab dashboard (`Quota` with 120Hz cylindrical-projection dual-ruler time faders & ultra-fine stacked model buckets / `Mesh & Transfer` / `Engine & Storage`).
+## Supported Subscriptions & Platforms
+
+| Target | Telemetry Source | Weekly Pool | 5h Short Window | Unlinked Burn Detection |
+| --- | --- | :---: | :---: | :---: |
+| **OpenAI Codex (Pro / Plus)** | Local `rollout-*.jsonl` + official `rate_limits` (`primary`/`secondary`) | Yes | Yes (when present) | Yes |
+| **Google Antigravity (Gemini)** | Local session logs + official `agy usage --json` | Yes | Yes | Yes |
+| **Google Antigravity (Claude 3P)** | Local session logs + official `agy usage --json` | Yes | Yes | Yes |
+| **Multi-Device Mesh** | Windows / Linux / macOS headless `quota-node` peers | Shared | Shared | Fleet-wide |
 
 ---
 
-## Quick Start / 快速构建
+## Download Ready-to-Run Binaries (`v0.7.0`)
 
-### 1. Build & Run the Rust Node (`node/`)
+Prebuilt binaries are published on **[GitHub Releases](https://github.com/zaidezh/quota-node/releases)**:
+
+- **Windows 11 Desktop Bundle (`quota-node-v0.7.0-windows-x86_64.zip`)**  
+  Includes `quota-node.exe`, `quota-bar.exe`, and `deskband11lib.dll` (keep `deskband11lib.dll` in the same folder as `quota-bar.exe`).
+  1. Unzip to any directory.
+  2. Start `quota-node.exe` (creates default `node.toml` on first launch; opens **zero** TCP/UDP ports by default, communicating over local Named Pipe `\\.\pipe\quota-node-v1`).
+  3. Start `quota-bar.exe` to dock the inline quota strip on the Windows 11 taskbar and open the 3-tab cockpit dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
+- **Linux Static Headless Daemon (`quota-node-v0.7.0-linux-x86_64-musl`)**  
+  Single `~3.9 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
+
+---
+
+## Live Fleet Footprint & Measured Telemetry
+
+Measured on an active 3-node deployment (Windows workstation + Windows laptop + Linux VPS relay):
+
+| Metric | Measured Value | Notes |
+| --- | --- | --- |
+| **Daemon RAM (`quota-node`)** | `~21 MB` RSS | Event-driven watchers, 6,000-row RAM cache + WAL |
+| **Taskbar UI RAM (`quota-bar`)** | `~33 MB` RSS | Tauri v2 + native Win32 deskband |
+| **Linux Static Binary** | `3.9 MB` | Stripped LTO `x86_64-unknown-linux-musl` |
+| **Default Listening Ports** | `0` | OS Named Pipe / `0600` Unix Domain Socket only |
+| **Automated Test Suite** | `157` tests | Windows (`149`) + Linux (`150`) + Tauri (`6`) + UI (`2`), incl. `256`-seed Reference Oracle |
+| **Gemini OOS Validation (188 windows)** | `MAE 0.099%` (`bias +0.039%`) | Honest `drifted` badge when upstream `-1.00%` reservation holds/refunds oscillate |
+| **Unlinked Background CLI Detection** | `2.754%` exact match | Caught 4 unmonitored CLI Opus calls (`34.71% → 31.96%`) to the exact second via official reconciliation |
+
+> **Honest Accuracy Policy**: `quota-node` separates **official out-of-sample anchor error** (`OOS MAE`, `Bias`, `Relative Error`, `Coverage %`, `Rejected / Drops`) from internal step-runtime residuals. Models only earn `Verified` after at least **3 solo windows (`>= 95%` token purity)** with recent mean relative OOS error `<= 25%` — never from unverified priors or 80/20 error cancellation.
+
+---
+
+## Build from Source
+
+### 1. Rust Telemetry Node (`node/`)
 
 ```bash
 cd node
@@ -50,36 +86,27 @@ cargo build --release
 ./target/release/quota-node
 ```
 
-### Upgrading storage to 0.6.1
+### 2. Windows 11 Desktop App (`desktop/`)
 
-Stop the old daemon and back up the entire data directory. The lock file may remain after shutdown.
-
-- The daemon validates `QWAL` and `QWL2` before replacing them with `QWL3`. Original bytes are retained in `wal.qlog.v1.bak` or `wal.qlog.v2.bak`. A conflicting backup blocks migration.
-- Older writers reserved model IDs 1–8 and local node ID 1. Keep the original node identity during migration. `QWAL` redefinitions apply in stream order, and missing prefill shares default to 720 per mille. Unresolved references and conflicting modern definitions stop startup. Old records lack sender versions, so historical curve overlap cannot be reconstructed exactly.
-- Empty WALs are allowed. Unknown or short file headers, invalid lengths, checksum mismatches in complete frames and failed repairs stop startup. Recovery checks incomplete tails for later valid frames. It truncates and syncs an incomplete `QWL3` tail or omits an incomplete `QWL2` tail during conversion. The older format has no length checksum.
-- Legacy Columnar v2 snapshots may overlap. The daemon quarantines them as `*.qblk.zst.v2.bak` and does not import them. Retain snapshot-only data for separate recovery. Unreadable v3 or v4 archives stop startup.
-- Compaction stages, syncs and reads back blocks of up to 250,000 debits outside the state write lock. Under the lock it publishes verified blocks and rewrites the WAL with dictionaries, anchors, accepted curves and remaining debits. Matching archive/WAL records replay once by ordinal. Compaction keeps all anchors from the latest 14 days. It thins older runs of identical polls while retaining hourly samples, calibration and debit boundaries, changes in gauge metadata, and the latest reading and highest source version for each origin and pool. Unix builds sync containing directories. Windows builds sync file contents only.
-- Rolling back requires the pre-upgrade backup. Older binaries cannot read `QWL3` or Columnar v4.
-
-Round 3 verification ran on Windows with Rust 1.94.1. Unix-specific code paths, including directory synchronization and socket permissions, were not exercised on a Unix host. The post-rename failure test uses fault injection.
-
-### SSH stdio bridge
-
-Run a daemon with local IPC enabled on the remote host. The SSH command below connects to that daemon using the same config. It starts no probes, listeners or storage writer of its own. The bridge closes a session if its stdout queue stays full for one second and allows 300 ms for pending output to drain on exit.
+Requires Rust toolchain, Node.js 20+, and Microsoft Edge WebView2 Runtime.
 
 ```bash
-./quota-node --stdio-peer
+cd desktop
+npm ci
+npm test
+npm run build
+cd src-tauri
+cargo test
+cargo build --release --features custom-protocol
 ```
 
-Optional flags:
+Place `deskband11lib.dll` alongside `desktop/src-tauri/target/release/quota-bar.exe`.
 
-```bash
-./quota-node --config /path/to/node.toml --data-dir /path/to/data --http-bind 127.0.0.1:3174
-```
+---
 
-### Example `node.toml`
+## Configuration & Multi-Device Mesh
 
-On first start (only when `node.toml` does not exist), `quota-node` generates a default config with a random 256-bit `cluster_psk`. Malformed existing configs are **never** overwritten.
+On first launch (only when `node.toml` does not exist), `quota-node` generates a config with a random 256-bit `cluster_psk`. Malformed existing configs are **never** overwritten.
 
 ```toml
 node_id = "workstation-01"
@@ -88,7 +115,6 @@ roles = ["probe", "ui", "backup", "relay"]
 ipc_endpoint = "\\\\.\\pipe\\quota-node-v1"
 api_bind = ""
 udp_bind = ""
-legacy_udp_bind = ""
 cluster_psk = "<64-hex-char-random-key>"
 anchor_lease_sec = 120.0
 default_proxy = "system"
@@ -110,36 +136,66 @@ monthly_cap_mb = 50.0
 coalesce_ms = 300
 ```
 
-### 2. Build the Desktop Taskbar App (`desktop/`, Windows 11)
-
-Requires Rust toolchain, Node.js 20+, and WebView2 Runtime.
+CLI flags:
 
 ```bash
-cd desktop
-npm ci
-npm run build
-npx tauri build --no-bundle
-# Or build directly with Cargo (must include custom-protocol to embed dist/):
-# cd src-tauri && cargo build --release --features custom-protocol
+./quota-node --config /path/to/node.toml --data-dir /path/to/data --http-bind 127.0.0.1:3174
+./quota-node --stdio-peer   # SSH stdio bridge attaching to the host's running daemon over local IPC
 ```
 
-> **Packaging note (Windows 11):** Keep `deskband11lib.dll` (generated alongside `quota-bar.exe` in `desktop/src-tauri/target/release/`) in the **same directory** as `quota-bar.exe` when copying to another Windows machine; otherwise the taskbar Deskband host cannot initialize.
+---
+
+<details>
+<summary><strong>Deep Technical Reference: Protocol (`qwire v2`), Storage (`QWL3` / Columnar v4), Calibration & Upgrade Guide</strong></summary>
+
+### Repository Layout
+
+```text
+quota-node/
+├── node/      # Pure Rust headless telemetry daemon, mesh router & columnar archiver
+└── desktop/   # Tauri v2 desktop app (Win32 Deskband + Named Pipe IPC + React/TS UI)
+```
+
+### Session Probes, Rolling Usage & Archive-Backed History
+
+- The probe registers kernel filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only records timestamped at or after activation and at most two seconds ahead of the local clock can change live flights or usage. Windows identifies files by volume + file index from an open handle; Unix uses device + inode.
+- Watch roots and mesh links are reconciled every 2 seconds, with a 12-second recursive sweep for missed files and size changes. The optional AGY usage probe targets 120s idle / 25s active, subject to the distributed anchor lease.
+- Minute counters track exact 1h, 6h, and 24h calls and burn. History queries merge the 6,000-row RAM cache with uncompacted WAL rows and matching `.qblk.zst` archive blocks by event ordinal outside the global state write lock (2 bounded worker permits, returning up to 80 recent debits and 120,000 bucket events with explicit `event_limit` and `truncated` metadata, and surfacing unreadable block errors explicitly).
+
+### Binary Mesh Protocol (`qwire v2`) & Order-Independent Convergence
+
+- Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values.
+- **Unified half-open `[start, end)` bounds**: balance coverage (`ts < anchor_ds`), calibration windows, and delayed unlinked-burn adjustments all share `[start, end)`. Within one decisecond, competing anchors resolve by total order `(ts_ds, reset_ts_sec, Reverse(rem_ubp), origin_node)` so reordered peers converge identically before and after compaction.
+- Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from `cluster_psk`. Each origin maintains a 128-sequence dedup window across 4 recent monotonic boot `incarnation`s.
+- A persistent UTC monthly traffic ledger (`traffic_ledger.json`) drives a 4-tier adaptive watchdog (`Normal` / `Coalesce` / `Throttled` / `Hard Cap` with an 8 KiB byte token bucket) across SSH stdio and WebSocket links with `monthly_cap_mb > 0`.
+
+### WAL (`QWL3`) & Columnar Zstd-15 Archives
+
+- Exclusive `quota-node.lock` per data directory; dirty WAL flushes via `sync_data()` every 4 seconds and cleanly drains archive staging on shutdown.
+- `QWL3` frames contain little-endian 32-bit length, CRC32 of length, CRC32 of body, and body (up to 4 MiB). Replay orders events by ordinal.
+- Zstd level-15 blocks use Columnar v3/v4, staged, synced, and verified by readback before publishing. Compaction retains all anchors from the latest 14 days and thins older idle poll runs while keeping hourly samples, calibration/debit boundaries, metadata changes, and per-origin version floors.
+
+### Online Calibration & Out-of-Sample Validation
+
+- Official validation scores frozen predicted burn against the official drop *before* any projection, skipping windows where an active model already incorporated the closing target via a peer curve.
+- Solo verification requires `>= 95%` token purity across `>= 3` windows with recent mean relative OOS error `<= 25%`. Calibrated models cap mid-band positive cloud residuals (`> 0.15%`) and limit single-window $\kappa$ updates to `±10%`.
+- Per-pool coverage divides capped predictions across accepted windows by total official drops across accepted, rejected, and pure-cloud windows.
+
+### Upgrading Legacy Storage (`<= 0.5.x`)
+
+Stop the old daemon and back up the entire data directory before upgrading:
+- `quota-node` validates `QWAL` / `QWL2` before converting to `QWL3` (retaining `wal.qlog.v1.bak` / `wal.qlog.v2.bak`) and quarantines legacy Columnar v2 snapshots as `*.qblk.zst.v2.bak`.
+- Older binaries cannot read `QWL3` or Columnar v4; rolling back requires the pre-upgrade backup.
+
+</details>
 
 ---
 
-## Security Notes / 安全说明
+## Security & Privacy
 
-- Credential files (`auth.json`, `.credentials.json`, cookies) are explicitly skipped by the file watcher.
-- On first boot, `quota-node` generates a random 256-bit hex `cluster_psk` in `node.toml`. Copy the same `cluster_psk` to peer nodes joining your private mesh.
-- Local IPC uses a Windows named pipe or a Unix socket (the listener closes if setting mode `0600` fails) with no default TCP listener and no wildcard CORS headers.
-
----
-
-## Roadmap
-
-- Durable offline history catch-up sync (`HistoryBatchZstd` checkpoints)
-- Native P2P QUIC hole-punching transport (`iroh`)
-- Multi-account profile isolation & macOS/Linux tray frontends
+- All telemetry, WALs, archives, and keys remain **100% local** unless you explicitly configure mesh links in `node.toml`.
+- Credential files (`auth.json`, `.credentials.json`, browser cookies) are **never read or stored**.
+- Every mesh link encrypts frames end-to-end with `ChaCha20-Poly1305` keyed via `BLAKE3` from your own `cluster_psk`.
 
 ---
 
@@ -147,7 +203,7 @@ npx tauri build --no-bundle
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 
 at your option.

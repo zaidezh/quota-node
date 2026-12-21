@@ -162,6 +162,13 @@ export interface I18nDict {
   anchorBias: string;
   calibrationWindows: string;
   soloMixed: string;
+  explainedCoverage: string;
+  rejectedTotal: string;
+  enduranceLabel: string;
+  trimConcurrency: string;
+  headroomLabel: string;
+  unlinkedBurn: string;
+  peerBurn: string;
   meanDt: string;
   // Storage & IO Tab
   walWriteRate: string;
@@ -340,6 +347,13 @@ const ZH: I18nDict = {
   anchorBias: "偏差",
   calibrationWindows: "校准窗",
   soloMixed: "单模型主导 / 混合",
+  explainedCoverage: "解释率",
+  rejectedTotal: "拒收 / 总降窗",
+  enduranceLabel: "续航",
+  trimConcurrency: "降速",
+  headroomLabel: "余量",
+  unlinkedBurn: "未关联",
+  peerBurn: "他机",
   meanDt: "均值耗时",
   walWriteRate: "WAL 写入速率",
   kernelFsEvents: "内核文件事件",
@@ -535,6 +549,13 @@ const EN: I18nDict = {
   anchorBias: "Bias",
   calibrationWindows: "Windows",
   soloMixed: "Solo / Mixed",
+  explainedCoverage: "Coverage",
+  rejectedTotal: "Rejected / Drops",
+  enduranceLabel: "ETA",
+  trimConcurrency: "Trim",
+  headroomLabel: "Margin",
+  unlinkedBurn: "Unlinked",
+  peerBurn: "Peer",
   meanDt: "MEAN Δt",
   walWriteRate: "WAL WRITE RATE",
   kernelFsEvents: "KERNEL FS EVENTS",

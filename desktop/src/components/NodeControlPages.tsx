@@ -1030,7 +1030,14 @@ export const EngineStoragePage: React.FC<{
             <thead className="bg-[#12151B] text-[11px] text-[#7D8799]">
               <tr>
                 <th className="text-left font-medium px-4 py-2">{t.colPool}</th>
-                {[t.calibrationWindows, t.oosMae, t.anchorBias, t.relativeError].map((label) => (
+                {[
+                  t.calibrationWindows,
+                  t.oosMae,
+                  t.anchorBias,
+                  t.relativeError,
+                  t.explainedCoverage,
+                  t.rejectedTotal,
+                ].map((label) => (
                   <th key={label} className="font-medium px-4 py-2">{label}</th>
                 ))}
               </tr>
@@ -1038,6 +1045,10 @@ export const EngineStoragePage: React.FC<{
             <tbody className="font-mono text-[#C6CEDD] divide-y divide-white/[0.05]">
               {(["codex", "gemini", "claude"] as const).map((pool) => {
                 const v = fitting.anchor_validation?.[pool];
+                const rejectedText =
+                  v?.total_drop_windows !== undefined
+                    ? `${v.rejected_windows ?? 0} / ${v.total_drop_windows}`
+                    : "—";
                 return (
                   <tr key={pool} className="hover:bg-white/[0.025]">
                     <th scope="row" className="text-left px-4 py-2 font-medium uppercase tracking-wide" style={{ color: poolColor(pool) }}>
@@ -1047,6 +1058,8 @@ export const EngineStoragePage: React.FC<{
                     <td className="px-4 py-2 text-[#EDF0F5]">{fmtPct(v?.mae_pct)}</td>
                     <td className="px-4 py-2">{(v?.bias_pct ?? 0) > 0 && "+"}{fmtPct(v?.bias_pct)}</td>
                     <td className="px-4 py-2">{fmtPct(v?.rel_err_pct, 1)}</td>
+                    <td className="px-4 py-2 text-[#3DD598]">{fmtPct(v?.explained_coverage_pct, 1)}</td>
+                    <td className="px-4 py-2 text-[#9AA3B2]">{rejectedText}</td>
                   </tr>
                 );
               })}

@@ -30,7 +30,15 @@ test("engine renders confidence states, official errors and legacy telemetry in 
     }));
     const html = render({
       anchor_validation: {
-        codex: { windows: 4, mae_pct: 0.105, bias_pct: -0.025, rel_err_pct: 52.5 },
+        codex: {
+          windows: 4,
+          total_drop_windows: 6,
+          rejected_windows: 1,
+          explained_coverage_pct: 86.4,
+          mae_pct: 0.105,
+          bias_pct: -0.025,
+          rel_err_pct: 52.5,
+        },
         gemini: { windows: 0, mae_pct: null, bias_pct: null, rel_err_pct: null },
       },
       models: ["prior", "calibrating", "mixed", "verified", "drifted"].map((status) => ({
@@ -38,10 +46,10 @@ test("engine renders confidence states, official errors and legacy telemetry in 
         oos_mae_pct: status === "verified" ? 0 : null,
       })),
     });
-    for (const key of ["anchorValidation", "statePrior", "stateCalibrating", "stateMixed", "stateVerified", "stateDrifted"]) {
+    for (const key of ["anchorValidation", "explainedCoverage", "rejectedTotal", "statePrior", "stateCalibrating", "stateMixed", "stateVerified", "stateDrifted"]) {
       assert.ok(html.includes(labels[key]), key);
     }
-    for (const value of ["0.105%", "-0.025%", "52.5%", "0.000%", "—", "0.123"]) {
+    for (const value of ["0.105%", "-0.025%", "52.5%", "86.4%", "1 / 6", "0.000%", "—", "0.123"]) {
       assert.ok(html.includes(value), value);
     }
     const legacy = render({ models: [{ ...model, model: "legacy", status: "locked" }] });
