@@ -216,6 +216,9 @@ export interface FittedModelItem {
 
 export interface AnchorValidation {
   windows: number;
+  total_drop_windows?: number;
+  rejected_windows?: number;
+  explained_coverage_pct?: number | null;
   mae_pct: number | null;
   bias_pct: number | null;
   rel_err_pct: number | null;

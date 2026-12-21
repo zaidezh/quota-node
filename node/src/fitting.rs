@@ -137,6 +137,10 @@ impl IncarnationSteps {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnchorValidationStats {
+    pub total_drop_windows: u64,
+    pub rejected_windows: u64,
+    pub total_server_drop_ubp: u64,
+    pub explained_server_drop_ubp: u64,
     pub windows: u64,
     pub abs_err_sum_ubp: u64,
     pub signed_err_sum_ubp: i128,
@@ -727,12 +731,8 @@ impl ConsensusFitter {
             }
         }
 
-        // Pure cloud activity (zero linked node tokens)
-        if norm_sq < 1e-6 {
-            return (delta_server_ubp, rollback);
-        }
-
-        if pending.is_empty() {
+        let pure_cloud = total_ktok <= 0.01;
+        if !pure_cloud && pending.is_empty() {
             return (0, rollback);
         }
         let oos_err = pred_total_ubp - delta_server_ubp as f64;
@@ -742,20 +742,47 @@ impl ConsensusFitter {
         } else {
             (35_000.0, 1.85)
         };
-        if err_ubp > excess && delta_server_ubp as f64 > pred_total_ubp * ratio {
+        let dirty =
+            !pure_cloud && err_ubp > excess && delta_server_ubp as f64 > pred_total_ubp * ratio;
+        let drop = delta_server_ubp as u64;
+        // Coverage also includes unlinked and rejected drops (excluding already-calibrated
+        // contaminated windows consistently across both accepted and dirty paths).
+        if pure_cloud || !contaminated_for_oos {
+            let stats = &mut self.anchor_validation[pool as usize];
+            rollback.validation = Some(stats.clone());
+            stats.total_drop_windows = stats.total_drop_windows.saturating_add(1);
+            stats.total_server_drop_ubp = stats.total_server_drop_ubp.saturating_add(drop);
+            if dirty {
+                stats.rejected_windows = stats.rejected_windows.saturating_add(1);
+            }
+        }
+        if pure_cloud {
+            return (delta_server_ubp, rollback);
+        }
+        if dirty {
             self.dirty_windows_rejected += 1;
             rollback.rejected = true;
             return (err_ubp.round() as i64, rollback);
         }
 
         // Score the frozen prediction against the official drop before any projection.
-        let drop = delta_server_ubp as u64;
         let error = oos_err.round() as i64;
         let permille = (oos_err.abs() * 1000.0 / delta_server_ubp as f64).round() as u32;
         if !contaminated_for_oos {
-            rollback.validation = Some(self.anchor_validation[pool as usize].clone());
-            self.anchor_validation[pool as usize].record(error, drop, permille);
+            let stats = &mut self.anchor_validation[pool as usize];
+            let explained = (pred_total_ubp.max(0.0).round() as u64).min(drop);
+            stats.explained_server_drop_ubp =
+                stats.explained_server_drop_ubp.saturating_add(explained);
+            stats.record(error, drop, permille);
         }
+        // Report the full residual, but limit how much a settled curve learns from cloud burn.
+        const CLOUD_THRESHOLD: f64 = 15_000.0;
+        let cloud_residual = err_ubp.max(0.0);
+        let cloud_out = if cloud_residual > CLOUD_THRESHOLD {
+            cloud_residual.round() as i64
+        } else {
+            0
+        };
         let damping = 0.35f64;
         let reg = 0.5f64;
         for (m, ktok) in pending {
@@ -764,7 +791,7 @@ impl ConsensusFitter {
                 .models
                 .push((m.clone(), ModelCalibration::capture(prof, local_origin)));
             if !contaminated_for_oos {
-                if ktok / total_ktok >= 0.80 {
+                if ktok * 100.0 >= total_ktok * 95.0 - 1e-9 {
                     prof.clean_solo_windows = prof.clean_solo_windows.saturating_add(1);
                     prof.oos_windows = prof.oos_windows.saturating_add(1);
                     prof.oos_abs_err_sum_ubp = prof
@@ -778,8 +805,21 @@ impl ConsensusFitter {
             }
             prof.calibrated_until_ts_ds = anchor_ts_ds;
             prof.calibration_provisional = provisional;
-            let step = damping * err_ubp * ktok / (norm_sq + reg);
-            let next_k = (prof.kappa_ubp_per_ktok as f64 + step).clamp(15.0, 2500.0);
+            let settled = !matches!(prof.status.as_str(), "prior" | "calibrating");
+            let model_err_ubp = if settled && cloud_out > 0 {
+                err_ubp.min(CLOUD_THRESHOLD)
+            } else {
+                err_ubp
+            };
+            let step = damping * model_err_ubp * ktok / (norm_sq + reg);
+            let kappa = prof.kappa_ubp_per_ktok as f64;
+            let clipped_step = if !settled {
+                step
+            } else {
+                let max_step = (kappa * 0.10).max(1.0);
+                step.clamp(-max_step, max_step)
+            };
+            let next_k = (kappa + clipped_step).clamp(15.0, 2500.0);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
             prof.kappa_weight = prof.kappa_weight.saturating_add(1);
             let local = prof.by_origin.entry(local_origin.to_owned()).or_default();
@@ -790,13 +830,6 @@ impl ConsensusFitter {
             prof.recompute_status();
         }
         self.consensus_updates += 1;
-        let cloud_residual = (delta_server_ubp as f64 - pred_total_ubp).max(0.0);
-        // Minor calibration residual is not flagged as cloud burn unless significant (> 0.15%)
-        let cloud_out = if cloud_residual > 15_000.0 {
-            cloud_residual.round() as i64
-        } else {
-            0
-        };
         (cloud_out, rollback)
     }
 }
@@ -916,6 +949,55 @@ mod tests {
     }
 
     #[test]
+    fn mixed_model_errors_can_cancel_without_verifying_either_model() {
+        let mut f = ConsensusFitter::default();
+        let pool = PoolCode::Codex;
+        let usage = HashMap::from([("alpha".into(), 80.0), ("beta".into(), 20.0)]);
+        // Actual prices 75 and 175 produce the same total as two 95 priors.
+        for tick in 1..=8 {
+            f.reconcile_causal_window(pool, &usage, 80 * 75 + 20 * 175, tick, "local", false);
+            for model in ["alpha", "beta"] {
+                let p = &f.profiles[model];
+                assert_eq!(
+                    (p.mixed_windows, p.clean_solo_windows, p.oos_windows),
+                    (tick as u64, 0, 0)
+                );
+                assert_ne!(p.status, "verified");
+                if tick >= 2 {
+                    assert_eq!(p.status, "mixed");
+                }
+            }
+        }
+        assert_eq!(f.anchor_validation[0].abs_err_sum_ubp, 0);
+    }
+
+    #[test]
+    fn calibrated_projection_limits_cloud_residual_and_each_price_step() {
+        let pool = PoolCode::Codex;
+        for (ktok, drop, expected_cloud, expected_kappa) in [
+            (350.0, 65_000, 30_000, 110),  // 0.35% linked + 0.30% cloud
+            (750.0, 105_000, 30_000, 107), // residual cap alone limits the step
+            (350.0, 10_000, 0, 90),
+        ] {
+            let mut f = ConsensusFitter::default();
+            f.get_or_create("gpt-5", pool).kappa_ubp_per_ktok = 100;
+            let usage = HashMap::from([("gpt-5".into(), ktok)]);
+            let predicted = (100.0 * ktok) as i64;
+            for tick in 1..=3 {
+                f.reconcile_causal_window(pool, &usage, predicted, tick, "local", false);
+            }
+            assert_eq!(f.profiles["gpt-5"].status, "verified");
+            let (cloud, _) = f.reconcile_causal_window(pool, &usage, drop, 4, "local", false);
+            assert_eq!(cloud, expected_cloud);
+            assert_eq!(f.profiles["gpt-5"].kappa_ubp_per_ktok, expected_kappa);
+            assert_eq!(
+                f.anchor_validation[0].explained_server_drop_ubp,
+                (3 * predicted + predicted.min(drop)) as u64
+            );
+        }
+    }
+
+    #[test]
     fn dominance_and_recent_error_thresholds_distinguish_all_states() {
         let mut f = ConsensusFitter::default();
         let pool = PoolCode::Gemini;
@@ -939,7 +1021,7 @@ mod tests {
         );
         assert_eq!(f.profiles["alpha"].status, "mixed");
         for ts in 6..=8 {
-            window(&mut f, ts, 80.0);
+            window(&mut f, ts, 95.0);
         }
         assert_eq!(f.anchor_validation[1].windows, 8);
         assert_eq!(f.profiles["beta"].mixed_windows, 8);

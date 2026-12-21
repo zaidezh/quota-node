@@ -170,14 +170,14 @@ impl DebitRow {
     }
 }
 
-const MIN_CLOUD_UBP: i64 = 25_000;
+pub(crate) const MIN_CLOUD_UBP: i64 = 25_000;
 const MAX_CLOUD_BURSTS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CloudBurst {
     // The displayed duration is clamped, so it cannot recover the window start.
     #[serde(skip)]
-    window_start_ts: f64,
+    pub(crate) window_start_ts: f64,
     pub t: f64,
     pub pool: PoolCode,
     pub delta_pct: f64,
@@ -186,7 +186,7 @@ pub struct CloudBurst {
 
 impl CloudBurst {
     fn apply_delayed_debit(&mut self, ts: i64, amount: i64) -> bool {
-        if ts <= deciseconds(self.window_start_ts) || ts > deciseconds(self.t) {
+        if ts < deciseconds(self.window_start_ts) || ts >= deciseconds(self.t) {
             return true;
         }
         let unexplained = (self.delta_pct * UBP_PER_PCT as f64).round() as i64;
@@ -1074,7 +1074,9 @@ impl NodeState {
             }
         }
         self.pending_balance[idx].debit(&mut self.pools[idx], ts, actual_ubp);
-        self.apply_delayed_cloud_debit(idx, ts, actual_ubp);
+        if debit.equiv_out_tokens > 0 {
+            self.apply_delayed_cloud_debit(idx, ts, actual_ubp);
+        }
         // Keep the newest timestamps. Ordered appends and stale backfills are O(1).
         if self.debits.len() < 6000 || t >= self.debits[0].t {
             if self.debits.len() == 6000 {
@@ -1103,11 +1105,11 @@ impl NodeState {
         let Some(last) = &mut self.last_same_tick_cal[idx] else {
             return;
         };
-        if ts > last.anchor_ts_ds {
+        if ts >= last.anchor_ts_ds {
             return;
         }
         // Even a reading below the burst threshold may be superseded.
-        if last.previous.is_some_and(|(t, _)| ts > deciseconds(t)) {
+        if last.previous.is_some_and(|(t, _)| ts >= deciseconds(t)) {
             last.post_anchor_debit_ubp = last.post_anchor_debit_ubp.saturating_add(amount);
         }
         let bursts = &mut self.cloud_bursts[idx];
@@ -2121,6 +2123,8 @@ impl NodeState {
         };
         let range = cutoff..=now_u;
         let ticks = (cutoff * 10.0).ceil() as i64..=(now_u * 10.0).floor() as i64;
+        let (uncompacted_debits, wal_truncated) =
+            snapshot_wal_debits(&self.uncompacted_debits, &ticks);
         HistorySnapshot {
             hours,
             now_u,
@@ -2141,7 +2145,8 @@ impl NodeState {
                 .filter(|d| range.contains(&d.t))
                 .cloned()
                 .collect(),
-            uncompacted_debits: snapshot_wal_debits(&self.uncompacted_debits, &ticks),
+            uncompacted_debits,
+            wal_truncated,
             series: self
                 .series
                 .iter()
@@ -2167,10 +2172,12 @@ const HISTORY_EVENT_LIMIT: usize = 120_000;
 fn snapshot_wal_debits(
     wal: &[ColumnarDebitRecord],
     ticks: &std::ops::RangeInclusive<i64>,
-) -> Vec<ColumnarDebitRecord> {
+) -> (Vec<ColumnarDebitRecord>, bool) {
     let mut candidates = Vec::with_capacity(wal.len().min(HISTORY_EVENT_LIMIT * 2));
-    let retain_newest = |rows: &mut Vec<&ColumnarDebitRecord>| {
+    let mut truncated = false;
+    let mut retain_newest = |rows: &mut Vec<&ColumnarDebitRecord>| {
         if rows.len() > HISTORY_EVENT_LIMIT {
+            truncated = true;
             rows.select_nth_unstable_by_key(HISTORY_EVENT_LIMIT, |d| {
                 Reverse((d.ts_ds, d.event_ordinal))
             });
@@ -2184,7 +2191,7 @@ fn snapshot_wal_debits(
         }
     }
     retain_newest(&mut candidates);
-    candidates.into_iter().cloned().collect()
+    (candidates.into_iter().cloned().collect(), truncated)
 }
 
 pub struct HistorySnapshot {
@@ -2196,6 +2203,7 @@ pub struct HistorySnapshot {
     interner: StringInterner,
     debits: Vec<DebitRow>,
     uncompacted_debits: Vec<ColumnarDebitRecord>,
+    wal_truncated: bool,
     series: Vec<Value>,
     persisted_anchors: Vec<AnchorRecord>,
     ticks: std::ops::RangeInclusive<i64>,
@@ -2251,6 +2259,7 @@ impl HistorySnapshot {
 
         // WAL/archive overlap is identical by ordinal (checked during replay).
         // Keep only the newest keys while streaming blocks in arbitrary order.
+        let mut truncated = self.wal_truncated;
         let mut rows = BTreeMap::new();
         for row in self.debits {
             rows.insert((deciseconds(row.t), row.event_ordinal), row);
@@ -2266,13 +2275,15 @@ impl HistorySnapshot {
                 .ok_or_else(|| format!("unresolved history model ID {}", d.model_id))?;
             let key = (d.ts_ds, d.event_ordinal);
             if rows.len() == HISTORY_EVENT_LIMIT
-                && rows.first_key_value().is_some_and(|(k, _)| key <= *k)
+                && rows.first_key_value().is_some_and(|(k, _)| key < *k)
             {
+                truncated = true;
                 return Ok(());
             }
             rows.entry(key)
                 .or_insert_with(|| DebitRow::from_record(d, origin, model, origin == self.node_id));
             if rows.len() > HISTORY_EVENT_LIMIT {
+                truncated = true;
                 rows.pop_first();
             }
             Ok(())
@@ -2315,7 +2326,10 @@ impl HistorySnapshot {
                 })
             })
             .collect();
-        let mut history = json!({ "t": self.now_u, "hours": self.hours });
+        let mut history = json!({
+            "t": self.now_u, "hours": self.hours,
+            "truncated": truncated, "event_limit": HISTORY_EVENT_LIMIT,
+        });
         history["series"] = Value::Array(series.into_values().collect());
         history["recent_debits"] = Value::Array(recent_debits);
         history["bucket_events"] = Value::Array(bucket_events);
@@ -2388,6 +2402,10 @@ impl NodeState {
                 pool.as_str().to_owned(),
                 json!({
                     "windows": v.windows,
+                    "total_drop_windows": v.total_drop_windows,
+                    "rejected_windows": v.rejected_windows,
+                    "explained_coverage_pct": relative_pct(v.explained_server_drop_ubp, v.total_server_drop_ubp)
+                        .map(|pct| (pct * 10.0).round() / 10.0),
                     "mae_pct": mean_pct(v.abs_err_sum_ubp as f64, v.windows),
                     "bias_pct": mean_pct(v.signed_err_sum_ubp as f64, v.windows),
                     "rel_err_pct": relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp),
