@@ -8,7 +8,6 @@ import {
   Maximize2,
   Minimize2,
   Network,
-  Plus,
   RefreshCw,
   SlidersHorizontal,
   X,
@@ -241,8 +240,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [aliasMapDraft, setAliasMapDraft] = useState<Record<string, string>>(
     () => ({ ...(config.modelAliases ?? {}) })
   );
-  const [newAliasKey, setNewAliasKey] = useState("");
-  const [newAliasVal, setNewAliasVal] = useState("");
 
   useEffect(() => {
     setOpenaiName(config.openaiName);
@@ -253,7 +250,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 
   // Dynamically discover every observed model across fitting, active flights, history & saved aliases
   const detectedModels = useMemo(() => {
-    type Entry = { model: string; pool: "GPT" | "GEM" | "CLD" | "CUSTOM"; autoShort: string };
+    type Entry = { model: string; pool: "GPT" | "GEM" | "CLD" | "CUSTOM"; autoShort: string; observed: boolean };
     const map = new Map<string, Entry>();
     const inferPool = (rawPool?: string, model?: string): Entry["pool"] => {
       const p = (rawPool ?? "").toLowerCase();
@@ -266,7 +263,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       if (m.includes("gem") || m.includes("neon") || m.includes("carbon") || m.includes("hydrogen") || m.includes("helium") || m.includes("flash")) return "GEM";
       return "CUSTOM";
     };
-    const upsert = (model: string, rawPool?: string, autoShort?: string) => {
+    const upsert = (model: string, rawPool?: string, autoShort?: string, observed = true) => {
       const key = model.trim();
       if (!key) return;
       const prev = map.get(key);
@@ -275,26 +272,26 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         (autoShort && autoShort.trim()) ||
         prev?.autoShort ||
         shortModel(key);
-      map.set(key, { model: key, pool, autoShort: bestShort });
+      map.set(key, { model: key, pool, autoShort: bestShort, observed: (prev?.observed ?? false) || observed });
     };
     for (const f of nodeTelemetry?.fitting?.models ?? []) {
-      upsert(f.model, f.pool, f.short_name);
+      upsert(f.model, f.pool, f.short_name, true);
     }
     for (const acc of snapshot.accounts) {
       for (const p of acc.pools) {
         for (const m of p.activeModels ?? []) {
-          upsert(m.model, p.shortTag, m.shortName);
+          upsert(m.model, p.shortTag, m.shortName, true);
         }
       }
     }
     for (const fl of snapshot.activeFlights) {
-      upsert(fl.model, fl.channel);
+      upsert(fl.model, fl.channel, undefined, true);
     }
     for (const ev of history?.bucketEvents ?? []) {
-      upsert(ev.model, ev.pool);
+      upsert(ev.model, ev.pool, undefined, true);
     }
-    for (const key of Object.keys(aliasMapDraft)) {
-      upsert(key);
+    for (const [key, val] of Object.entries(aliasMapDraft)) {
+      if (val.trim()) upsert(key, undefined, undefined, false);
     }
     const order: Record<Entry["pool"], number> = { GPT: 0, GEM: 1, CLD: 2, CUSTOM: 3 };
     return Array.from(map.values()).sort(
@@ -308,13 +305,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       const kt = k.trim();
       const vt = v.trim();
       if (kt && vt) cleanedAliases[kt] = vt;
-    }
-    const extraK = newAliasKey.trim();
-    const extraV = newAliasVal.trim();
-    if (extraK && extraV) {
-      cleanedAliases[extraK] = extraV;
-      setNewAliasKey("");
-      setNewAliasVal("");
     }
     onUpdateConfig({
       ...config,
@@ -715,46 +705,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   {detectedModels.length}
                 </span>
               </span>
-              <div className="flex items-center gap-1.5">
-                <input
-                  value={newAliasKey}
-                  onChange={(e) => setNewAliasKey(e.target.value)}
-                  placeholder={lang === "en" ? "model / keyword" : "新增模型名或关键词"}
-                  className="w-40 px-2.5 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none focus:border-[#E6B84C]/60"
-                />
-                <span className="text-[#687182] font-mono">→</span>
-                <input
-                  value={newAliasVal}
-                  onChange={(e) => setNewAliasVal(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && newAliasKey.trim() && newAliasVal.trim()) {
-                      setAliasMapDraft((prev) => ({
-                        ...prev,
-                        [newAliasKey.trim()]: newAliasVal.trim(),
-                      }));
-                      setNewAliasKey("");
-                      setNewAliasVal("");
-                    }
-                  }}
-                  placeholder={lang === "en" ? "alias" : "代号"}
-                  className="w-20 px-2 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none focus:border-[#E6B84C]/60"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const k = newAliasKey.trim();
-                    const v = newAliasVal.trim();
-                    if (!k || !v) return;
-                    setAliasMapDraft((prev) => ({ ...prev, [k]: v }));
-                    setNewAliasKey("");
-                    setNewAliasVal("");
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] rounded-[4px] border border-white/[0.10] bg-[#1B202A] text-[#EDF0F5] hover:border-[#E6B84C]/50 cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" />
-                  {lang === "en" ? "Add" : "添加"}
-                </button>
-              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -785,18 +735,36 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                         {item.model}
                       </span>
                     </div>
-                    <input
-                      value={val}
-                      onChange={(e) => {
-                        const nextV = e.target.value;
-                        setAliasMapDraft((prev) => ({
-                          ...prev,
-                          [item.model]: nextV,
-                        }));
-                      }}
-                      placeholder={item.autoShort}
-                      className="w-20 shrink-0 px-2 py-0.5 text-[11.5px] font-mono text-right bg-[#161A22] border border-white/[0.08] rounded-[4px] text-[#E6B84C] placeholder:text-[#687182] outline-none focus:border-[#E6B84C]/60"
-                    />
+                    <div className="flex items-center gap-1 shrink-0">
+                      <input
+                        value={val}
+                        onChange={(e) => {
+                          const nextV = e.target.value;
+                          setAliasMapDraft((prev) => ({
+                            ...prev,
+                            [item.model]: nextV,
+                          }));
+                        }}
+                        placeholder={item.autoShort}
+                        className="w-20 px-2 py-0.5 text-[11.5px] font-mono text-right bg-[#161A22] border border-white/[0.08] rounded-[4px] text-[#E6B84C] placeholder:text-[#687182] outline-none focus:border-[#E6B84C]/60"
+                      />
+                      {val.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAliasMapDraft((prev) => {
+                              const next = { ...prev };
+                              delete next[item.model];
+                              return next;
+                            })
+                          }
+                          className="p-0.5 rounded text-[#687182] hover:text-[#EDF0F5] cursor-pointer"
+                          title={lang === "en" ? "Clear" : "恢复默认"}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
