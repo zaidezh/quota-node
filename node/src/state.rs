@@ -56,6 +56,10 @@ impl Default for PoolGauge {
     }
 }
 
+fn deciseconds(ts_sec: f64) -> i64 {
+    (ts_sec * 10.0).round() as i64
+}
+
 #[derive(Default)]
 struct PendingBalance {
     by_time: BTreeMap<i64, i128>,
@@ -64,8 +68,9 @@ struct PendingBalance {
 
 impl PendingBalance {
     fn debit(&mut self, gauge: &mut PoolGauge, ts_ds: i64, amount: i64) {
-        // Equal-time events are applied in WAL ordinal order.
-        if gauge.last_anchor_rem_pct.is_some() && (ts_ds as f64 / 10.0) < gauge.last_anchor_ts {
+        // Within a wire decisecond, WAL ordinal order decides coverage.
+        let anchor_ds = deciseconds(gauge.last_anchor_ts);
+        if gauge.last_anchor_rem_pct.is_some() && ts_ds < anchor_ds {
             return;
         }
         *self.by_time.entry(ts_ds).or_default() += i128::from(amount);
@@ -76,10 +81,11 @@ impl PendingBalance {
     }
 
     fn anchor(&mut self, anchor: &AnchorRecord) -> f64 {
+        let anchor_ds = deciseconds(anchor.ts_sec);
         while self
             .by_time
             .first_key_value()
-            .is_some_and(|(&ts, _)| ts as f64 / 10.0 <= anchor.ts_sec)
+            .is_some_and(|(&ts, _)| ts <= anchor_ds)
         {
             self.total -= self.by_time.pop_first().unwrap().1;
         }
@@ -107,8 +113,13 @@ pub struct DebitRow {
     pub elapsed_sec: f64,
 }
 
+const MIN_CLOUD_UBP: i64 = 25_000;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudBurst {
+    // The displayed duration is clamped, so it cannot recover the window start.
+    #[serde(skip)]
+    window_start_ts: f64,
     pub t: f64,
     pub pool: PoolCode,
     pub delta_pct: f64,
@@ -166,6 +177,8 @@ pub struct LinkLiveStats {
     pub rx_packets: u64,
     pub tx_wire_bytes: u64,
     pub rx_wire_bytes: u64,
+    pub tx_header_bytes: u64,
+    pub rx_header_bytes: u64,
     pub monthly_est_mb: f64,
     pub monthly_cap_mb: f64,
     pub budget_throttled: bool,
@@ -355,9 +368,9 @@ impl NodeState {
             config,
             interner,
             fitter: ConsensusFitter::default(),
+            compactions: store.compactions.clone(),
             store,
             shutting_down: false,
-            compactions: Arc::default(),
             config_generation: 1,
             local_id,
             last_flight_state_version: HashMap::new(),
@@ -554,7 +567,7 @@ impl NodeState {
         let pred_ubp = self.fitter.predict_step_ubp(model, pool, elapsed_ds);
         let self_node = self.config.node_id.clone();
         let pf_u16 = prefill_share_permille.clamp(150, 920) as u16;
-        let ts_ds = (now_u * 10.0).round() as i64;
+        let ts_ds = deciseconds(now_u);
         let Some((oid, mid)) = self.record_debit(
             &self_node,
             model,
@@ -610,7 +623,7 @@ impl NodeState {
         equiv_out_tokens: u64,
         elapsed_sec: f64,
     ) {
-        let ts = (t * 10.0).round() as i64;
+        let ts = deciseconds(t);
         let bucket = self.rolling[pool as usize]
             .entry(ts.div_euclid(MINUTE_DS))
             .or_default();
@@ -623,6 +636,16 @@ impl NodeState {
         let delta_bp = actual_ubp as f64 / UBP_PER_BP as f64;
         let g = &mut self.pools[pool as usize];
         self.pending_balance[pool as usize].debit(g, ts, actual_ubp);
+        // A linked debit can arrive after its anchor, including during replay.
+        self.cloud_bursts.retain_mut(|burst| {
+            if burst.pool != pool || t <= burst.window_start_ts || t > burst.t {
+                return true;
+            }
+            let unexplained_ubp = (burst.delta_pct * UBP_PER_PCT as f64).round() as i64;
+            let remaining = unexplained_ubp.saturating_sub(actual_ubp);
+            burst.delta_pct = remaining as f64 / UBP_PER_PCT as f64;
+            remaining >= MIN_CLOUD_UBP
+        });
         let ts_iso = chrono::DateTime::from_timestamp(t as i64, 0)
             .map(|d| d.to_rfc3339())
             .unwrap_or_default();
@@ -703,7 +726,7 @@ impl NodeState {
                     }
                 }
                 let delta_server_ubp = (drop_pct * UBP_PER_PCT as f64).round() as i64;
-                let anchor_ts_ds = (anchor.ts_sec * 10.0).round() as i64;
+                let anchor_ts_ds = deciseconds(anchor.ts_sec);
                 let (cloud_ubp, calibrated) = self.fitter.reconcile_causal_window(
                     anchor.pool,
                     &model_ktok,
@@ -717,8 +740,9 @@ impl NodeState {
                         self.broadcast_curve(&model);
                     }
                 }
-                if cloud_ubp > 25_000 {
+                if cloud_ubp > MIN_CLOUD_UBP {
                     self.cloud_bursts.push_back(CloudBurst {
+                        window_start_ts: prev_t,
                         t: anchor.ts_sec,
                         pool: anchor.pool,
                         delta_pct: cloud_ubp as f64 / UBP_PER_PCT as f64,
@@ -780,7 +804,7 @@ impl NodeState {
                 incarnation: inc,
                 seq,
                 ttl: 4,
-                ts_ds: (anchor.ts_sec * 10.0).round() as i64,
+                ts_ds: deciseconds(anchor.ts_sec),
                 payload: WirePayload::AnchorResidual {
                     pool: anchor.pool,
                     server_rem_ubp: (anchor.rem_pct * UBP_PER_PCT as f64).round() as i64,

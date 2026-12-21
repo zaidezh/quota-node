@@ -102,21 +102,15 @@ fn account_tx(
     if let Some(link) = state.link_stats.get_mut(link_id) {
         link.tx_packets = link.tx_packets.saturating_add(1);
         link.tx_wire_bytes = link.tx_wire_bytes.saturating_add(wire_bytes);
-        update_monthly_budget(link, state.boot_unix, now_unix(), header_bytes);
+        link.tx_header_bytes = link.tx_header_bytes.saturating_add(header_bytes);
+        update_monthly_budget(link, state.boot_unix, now_unix());
     }
 }
 
-fn update_monthly_budget(
-    ls: &mut LinkLiveStats,
-    boot_unix: f64,
-    now_u: f64,
-    overhead_per_pkt: u64,
-) {
+fn update_monthly_budget(ls: &mut LinkLiveStats, boot_unix: f64, now_u: f64) {
     let elapsed = (now_u - boot_unix).max(60.0);
-    let overhead = (u128::from(ls.tx_packets) + u128::from(ls.rx_packets))
-        .saturating_mul(u128::from(overhead_per_pkt));
-    let total_bytes =
-        (u128::from(ls.tx_wire_bytes) + u128::from(ls.rx_wire_bytes)).saturating_add(overhead);
+    let overhead = u128::from(ls.tx_header_bytes) + u128::from(ls.rx_header_bytes);
+    let total_bytes = u128::from(ls.tx_wire_bytes) + u128::from(ls.rx_wire_bytes) + overhead;
     let est_mb = (total_bytes as f64 / (1024.0 * 1024.0)) * (SECONDS_PER_MONTH / elapsed);
     ls.monthly_est_mb = est_mb;
     ls.budget_throttled = ls.monthly_cap_mb > 0.0 && est_mb >= ls.monthly_cap_mb * 0.85;
@@ -458,12 +452,13 @@ pub(crate) fn stream_frames(
     decoded
 }
 
-fn ssh_frames(
-    cipher: &E2eeCipher,
+async fn ssh_frames(
+    state: &RwLock<NodeState>,
     delta: &mut WireDeltaState,
     line: &str,
 ) -> Option<Vec<(MeshEnvelope, u64)>> {
-    stream_frames(cipher, delta, &line_packet(line)?)
+    let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
+    stream_frames(&cipher, delta, &line_packet(line)?)
 }
 
 fn line_packet(line: &str) -> Option<Vec<u8>> {
@@ -567,6 +562,7 @@ pub async fn handle_inbound_envelope(
         }
         if count_packet {
             ls.rx_packets = ls.rx_packets.saturating_add(1);
+            ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(header_overhead);
         }
         ls.rx_wire_bytes = ls.rx_wire_bytes.saturating_add(wire_bytes);
         if fresh {
@@ -574,7 +570,7 @@ pub async fn handle_inbound_envelope(
             ls.last_seen_unix = now_u;
             update_link_flights(ls, env);
         }
-        update_monthly_budget(ls, boot_u, now_u, header_overhead);
+        update_monthly_budget(ls, boot_u, now_u);
     }
 
     if should_relay {
@@ -722,9 +718,10 @@ pub async fn ingest_legacy_json_frame(
     ls.last_seen_unix = now_u;
     ls.rx_packets = ls.rx_packets.saturating_add(1);
     ls.rx_wire_bytes = ls.rx_wire_bytes.saturating_add(raw_json.len() as u64);
+    ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_TCP);
     ls.active_flights = fl_cnt;
     ls.models = model_names.join(",");
-    update_monthly_budget(ls, boot_u, now_u, L3_L4_OVERHEAD_TCP);
+    update_monthly_budget(ls, boot_u, now_u);
 
     g.config.peer_sync_mode.clone()
 }
@@ -889,8 +886,9 @@ async fn run_udp_link(
                                         ls.last_seen_unix = now_u;
                                         ls.rx_packets = ls.rx_packets.saturating_add(1);
                                         ls.rx_wire_bytes = ls.rx_wire_bytes.saturating_add(n as u64);
+                                        ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_UDP);
                                         ls.last_error = None;
-                                        update_monthly_budget(ls, boot_u, now_u, L3_L4_OVERHEAD_UDP);
+                                        update_monthly_budget(ls, boot_u, now_u);
                                     }
                                     break;
                                 }
@@ -1028,7 +1026,7 @@ async fn run_ssh_stdio_link(
                             let s = line.trim();
                             if s.is_empty() { continue; }
                             let now_u = now_unix();
-                            let Some(frames) = ssh_frames(&cipher, &mut rx_delta, s) else {
+                            let Some(frames) = ssh_frames(&state, &mut rx_delta, s).await else {
                                 break;
                             };
                             for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
@@ -1163,7 +1161,7 @@ pub(crate) async fn exchange_handshake<T, E, R>(
             }
         }
         // Synchronous inspection or the final send poll can overrun timeout_at.
-        if tokio::time::Instant::now() > deadline {
+        if tokio::time::Instant::now() >= deadline {
             return None;
         }
         Some(pending)
@@ -1665,7 +1663,7 @@ pub async fn run_stdio_peer_loop<
                 match line_res {
                     Ok(Some(line)) => {
                         let s = line.trim();
-                        let Some(frames) = ssh_frames(&cipher, &mut rx_delta, s) else {
+                        let Some(frames) = ssh_frames(&state, &mut rx_delta, s).await else {
                             break;
                         };
                         let now_u = now_unix();
@@ -1802,6 +1800,7 @@ mod tests {
             let mut g = state.write().await;
             assert_eq!(g.codec_stats.frames_tx, u64::MAX);
             assert!(g.link_stats["udp"].models.is_empty());
+            assert_eq!(g.link_stats["udp"].rx_header_bytes, 1 + L3_L4_OVERHEAD_UDP);
             assert!(!g.remote_flights.contains_key("remote"));
             ack.incarnation = 3;
             ack.seq = 20;
@@ -1975,6 +1974,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_stdio_peers_rotate_psk_and_reject_old_key() {
+        let left = TestDir::new();
+        let right = TestDir::new();
+        let a = Arc::new(RwLock::new(left.boot_as("left")));
+        let b = Arc::new(RwLock::new(right.boot_as("right")));
+        let (client, server) = tokio::io::duplex(4096);
+        let start = |state, pipe| {
+            let (read, write) = tokio::io::split(pipe);
+            let (tx, _) = broadcast::channel(8);
+            let task = tokio::spawn(run_stdio_peer_loop(
+                state,
+                tx.clone(),
+                BufReader::new(read).lines(),
+                write,
+            ));
+            (tx, task)
+        };
+        let old = "initial-test-key";
+        for state in [&a, &b] {
+            state.write().await.config.cluster_psk = old.into();
+        }
+        let (tx_a, task_a) = start(a.clone(), client);
+        let (tx_b, task_b) = start(b.clone(), server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for state in [&a, &b] {
+                while state.read().await.codec_stats.frames_rx == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            for state in [&a, &b] {
+                state.write().await.config.cluster_psk = "rotated-test-key".into();
+            }
+            for (state, tx) in [(&a, &tx_a), (&b, &tx_b)] {
+                let mut st = state.write().await;
+                st.record_local_debit(1010.0, PoolCode::Codex, "gpt-5", 100_000, 10.0, 700);
+                tx.send((String::new(), st.outbound_queue.pop_front().unwrap()))
+                    .unwrap();
+            }
+            for (state, origin) in [(&a, "right"), (&b, "left")] {
+                while state.read().await.debits.len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                let st = state.read().await;
+                assert!(st
+                    .debits
+                    .iter()
+                    .any(|d| !d.is_local && d.origin_node == origin));
+            }
+            // Send a fresh, correctly delta-encoded packet under the retired key.
+            let received = b.read().await.codec_stats.frames_rx;
+            a.write().await.config.cluster_psk = old.into();
+            tx_a.send((String::new(), flight("retired"))).unwrap();
+            task_b.await.unwrap();
+            task_a.await.unwrap();
+            let st = b.read().await;
+            assert_eq!(st.codec_stats.frames_rx, received);
+            assert!(st.link_stats.is_empty());
+        })
+        .await
+        .expect("live stdio key rotation stalled");
+    }
+
+    #[tokio::test]
     async fn simultaneous_large_stdio_handshakes_over_tiny_pipe() {
         exchange_over_tiny_pipe(350, 350).await;
         exchange_over_tiny_pipe(2000, 0).await;
@@ -2050,16 +2112,20 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[test]
-    fn native_ssh_rejects_legacy_json_and_unauthenticated_lines() {
-        let cipher = E2eeCipher::from_psk("test");
+    #[tokio::test]
+    async fn native_ssh_rejects_legacy_json_and_unauthenticated_lines() {
+        let dir = TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
         let mut delta = WireDeltaState::default();
-        assert!(ssh_frames(&cipher, &mut delta, r#"{"v":1,"fl":[]}"#).is_none());
-        assert!(ssh_frames(&cipher, &mut delta, "QW1:e30=").is_none());
+        assert!(ssh_frames(&state, &mut delta, r#"{"v":1,"fl":[]}"#)
+            .await
+            .is_none());
+        assert!(ssh_frames(&state, &mut delta, "QW1:e30=").await.is_none());
         let frames = WireDeltaState::default().encode_link(&[flight("model")]);
         let line = format!("QW1:{}", B64.encode(cipher.seal_batch(&frames)));
         assert_eq!(
-            ssh_frames(&cipher, &mut delta, &line).unwrap().len(),
+            ssh_frames(&state, &mut delta, &line).await.unwrap().len(),
             frames.len()
         );
     }
@@ -2154,6 +2220,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn monthly_projection_counts_headers_once_per_packet_across_frames() {
+        let dir = TestDir::new();
+        let state = Arc::new(RwLock::new(dir.boot()));
+        let (tx, _) = broadcast::channel(1);
+        let hdr = L3_L4_OVERHEAD_TCP;
+        for count in [1, 3] {
+            let id = count.to_string();
+            {
+                let mut st = state.write().await;
+                st.link_stats.insert(id.clone(), LinkLiveStats::default());
+                account_tx(&mut st, &id, &vec![vec![1]; count], 120, hdr, 0);
+            }
+            for i in 0..count {
+                let first = i == 0;
+                handle_inbound_envelope(
+                    &state,
+                    &tx,
+                    &id,
+                    &flight("model"),
+                    1,
+                    if first { 120 } else { 0 },
+                    if first { hdr } else { 0 },
+                    first,
+                    1060.0,
+                )
+                .await;
+            }
+            let st = state.read().await;
+            let link = &st.link_stats[&id];
+            assert_eq!((link.tx_header_bytes, link.rx_header_bytes), (hdr, hdr));
+            let project =
+                |bytes: u64| bytes as f64 / (1024.0 * 1024.0) * (SECONDS_PER_MONTH / 60.0);
+            assert_eq!(link.monthly_est_mb - project(240), project(2 * hdr));
+        }
+    }
+
+    #[tokio::test]
     async fn extreme_traffic_counters_remain_finite() {
         let dir = TestDir::new();
         let mut st = dir.boot();
@@ -2163,9 +2266,11 @@ mod tests {
             rx_packets: u64::MAX,
             tx_wire_bytes: u64::MAX,
             rx_wire_bytes: u64::MAX,
+            tx_header_bytes: u64::MAX,
+            rx_header_bytes: u64::MAX,
             ..Default::default()
         };
-        update_monthly_budget(&mut stats, 0.0, 60.0, L3_L4_OVERHEAD_TCP);
+        update_monthly_budget(&mut stats, 0.0, 60.0);
         assert!(stats.monthly_est_mb.is_finite() && stats.monthly_est_mb > 0.0);
         st.link_stats.insert(lk.id.clone(), stats);
         st.config.links.push(lk.clone());
@@ -2206,6 +2311,8 @@ mod tests {
         let st = state.read().await;
         assert_eq!(st.codec_stats.frames_rx, u64::MAX);
         assert_eq!(st.link_stats[&lk.id].rx_packets, u64::MAX);
+        assert_eq!(st.link_stats[&lk.id].rx_header_bytes, u64::MAX);
+        assert_eq!(st.link_stats[&lk.id].tx_header_bytes, u64::MAX);
         let data = st.build_node_telemetry_json(1000.0);
         assert_eq!(data["codec"]["json_equiv_bytes"], u64::MAX);
         assert_eq!(data["codec"]["header_est_bytes"], u64::MAX);

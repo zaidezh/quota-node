@@ -1247,6 +1247,47 @@ mod tests {
         assert_eq!(st.debits.len(), 4);
     }
 
+    #[tokio::test]
+    async fn codex_token_count_matches_qwire_balance_after_compaction() {
+        use crate::codec::WireDeltaState;
+        use crate::regression::{compact, TestDir};
+        for ms in [39, 61] {
+            let local = TestDir::new();
+            let remote = TestDir::new();
+            let mut sender = local.boot();
+            let mut receiver = remote.boot_as("peer");
+            let mut cur = TailCursor {
+                model: "gpt-5".into(),
+                ..Default::default()
+            };
+            let line = serde_json::json!({
+                "timestamp": format!("1970-01-01T00:16:40.{ms:03}Z"),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {"secondary": {"used_percent": 20}},
+                    "info": {"last_token_usage": {"output_tokens": 100_000}}
+                }
+            })
+            .to_string();
+            parse_codex_lines(&[line], &mut cur, 1001.0, 1000.0, &mut sender);
+            let frames =
+                WireDeltaState::default().encode_link(sender.outbound_queue.make_contiguous());
+            let mut rx = WireDeltaState::default();
+            for frame in frames {
+                let env = rx.decode_envelope(&frame).unwrap();
+                receiver.ingest_remote_envelope(&env, 1001.0);
+            }
+            let balance = |st: &NodeState| st.build_live_json(1001.0)["codex"]["rem_pct"].clone();
+            assert_eq!(balance(&sender), 79.905);
+            assert_eq!(balance(&sender), balance(&receiver));
+            compact(sender).await;
+            compact(receiver).await;
+            assert_eq!(balance(&local.boot()), 79.905);
+            assert_eq!(balance(&remote.boot_as("peer")), 79.905);
+        }
+    }
+
     #[test]
     fn codex_rejects_preboot_and_undated_token_counts() {
         let dir = crate::regression::TestDir::new();

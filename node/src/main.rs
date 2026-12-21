@@ -182,7 +182,7 @@ async fn main() {
     }
     let _ = tokio::signal::ctrl_c().await;
     if let Err(e) = shutdown_and_flush(&shared, shutdown_tx, workers).await {
-        eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
+        eprintln!("[quota-node] FATAL: shutdown failed: {e}");
         std::process::exit(5);
     }
 }
@@ -239,6 +239,13 @@ async fn shutdown_and_flush(
         workers.shutdown().await;
     }
     compactions.wait_idle().await;
-    state.write().await.store.flush_wal()?;
-    Ok(())
+    let flush = state.write().await.store.flush_wal();
+    match (flush, compactions.check_cleanup()) {
+        (Ok(_), cleanup) => cleanup,
+        (Err(wal), Ok(())) => Err(wal),
+        (Err(wal), Err(cleanup)) => Err(std::io::Error::new(
+            wal.kind(),
+            format!("final WAL flush failed: {wal}\n{cleanup}"),
+        )),
+    }
 }

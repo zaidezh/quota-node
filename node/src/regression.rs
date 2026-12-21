@@ -18,7 +18,7 @@ impl TestDir {
     pub fn boot(&self) -> NodeState {
         self.boot_as("local")
     }
-    fn boot_as(&self, id: &str) -> NodeState {
+    pub(crate) fn boot_as(&self, id: &str) -> NodeState {
         let config = NodeConfig {
             node_id: id.into(),
             display_name: id.into(),
@@ -54,7 +54,7 @@ fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
     }
 }
 
-async fn compact(state: NodeState) -> serde_json::Value {
+pub(crate) async fn compact(state: NodeState) -> serde_json::Value {
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
         shutdown,
@@ -68,6 +68,37 @@ async fn compact(state: NodeState) -> serde_json::Value {
     let result = post_compact_archive(State(ctx)).await.0;
     assert_eq!(result["ok"], true, "{result}");
     result
+}
+
+#[tokio::test]
+async fn same_decisecond_balance_follows_ordinal_across_compaction() {
+    let pool = PoolCode::Codex;
+    for ts in [1000.039, 1000.061] {
+        for anchor_first in [true, false] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            let anchor = |st: &mut NodeState| st.record_anchor(reading(pool, ts, 80.0), true, true);
+            let debit =
+                |st: &mut NodeState| st.record_local_debit(ts, pool, "gpt-5", 100_000, 10.0, 700);
+            if anchor_first {
+                anchor(&mut st);
+                debit(&mut st);
+            } else {
+                debit(&mut st);
+                anchor(&mut st);
+            }
+            let check = |st: &NodeState| {
+                assert_eq!(st.pools[0].last_anchor_ts, ts);
+                assert_eq!(
+                    st.pools[0].rem_pct,
+                    Some(if anchor_first { 79.905 } else { 80.0 })
+                );
+            };
+            check(&st);
+            compact(st).await;
+            check(&dir.boot());
+        }
+    }
 }
 
 #[tokio::test]
@@ -581,31 +612,94 @@ fn extreme_debits_remain_replayable_and_do_not_overflow_fitting() {
     assert_eq!(dir.boot().fitter, fitter);
 }
 
-#[tokio::test]
-async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
+const DCA_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[test]
+fn delayed_cloud_adjustments_respect_pool_window_and_threshold() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
     let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    st.record_anchor(reading(pool, 1060.0, 79.7), false, true);
+    for (ts, source) in [(1000.0, pool), (1060.1, pool), (1030.0, PoolCode::Gemini)] {
+        st.apply_debit_to_ram(ts, "remote", false, source, "model", 5000, 0, 5000, 0, 1.0);
+    }
+    assert_eq!(st.cloud_bursts[0].delta_pct, 0.30);
+    st.apply_debit_to_ram(
+        1060.0, "remote", false, pool, "model", 5000, 0, 5000, 0, 1.0,
+    );
+    assert_eq!(st.cloud_bursts[0].delta_pct, 0.25);
+    st.apply_debit_to_ram(1000.1, "remote", false, pool, "model", 1, 0, 1, 0, 1.0);
+    assert!(st.cloud_bursts.is_empty());
+}
+
+fn window_messages(tokens: u64, amount: i64, kappa: i64, server_rem_ubp: i64) -> [MeshEnvelope; 3] {
     let mut debit = remote_debit(1);
+    debit.ts_ds = 10_100;
     if let WirePayload::DebitResidual {
-        equiv_out_tokens, ..
+        actual_ubp,
+        equiv_out_tokens,
+        ..
     } = &mut debit.payload
     {
-        *equiv_out_tokens = 100_000;
+        *actual_ubp = amount;
+        *equiv_out_tokens = tokens;
     }
-    debit.ts_ds = 10_100;
-    let mut curve = remote_curve(2, 1, 132, 2);
+    let mut curve = remote_curve(2, 1, kappa, 2);
     curve.ts_ds = 10_600;
     let mut anchor = envelope(
         3,
         WirePayload::AnchorResidual {
-            pool,
-            server_rem_ubp: 7_980_000,
+            pool: PoolCode::Codex,
+            server_rem_ubp,
             window_5h_ubp: -1,
             reset_ts_sec: 0,
             credits_x100: -1,
         },
     );
     anchor.ts_ds = 10_600;
-    let messages = [debit, curve, anchor];
+    [debit, curve, anchor]
+}
+
+#[tokio::test]
+async fn delayed_linked_debit_clears_provisional_cloud_rate_in_every_order() {
+    let pool = PoolCode::Codex;
+    let messages = window_messages(300_000, 28_500, 95, 7_970_000);
+    for order in DCA_ORDERS {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+        for i in order {
+            assert!(st.ingest_remote_envelope(&messages[i], 1060.0));
+            if i == 2 && st.debits.is_empty() {
+                assert_eq!(st.build_live_json(1060.0)["codex"]["rate_cloud"], 9.0);
+            }
+        }
+        let check = |st: &NodeState| {
+            assert!(st.cloud_bursts.is_empty(), "{order:?}");
+            assert_eq!(
+                st.build_live_json(1060.0)["codex"]["rate_cloud"],
+                0.0,
+                "{order:?}"
+            );
+        };
+        check(&st);
+        compact(st).await;
+        check(&dir.boot());
+    }
+}
+
+#[tokio::test]
+async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
+    let pool = PoolCode::Codex;
+    let messages = window_messages(100_000, 1000, 132, 7_980_000);
     let profile = |s: &NodeState| {
         let p = &s.fitter.profiles["gpt-5"];
         (
@@ -616,14 +710,7 @@ async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
         )
     };
     for prior in [None, Some((132, 2)), Some((150, 8))] {
-        for order in [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ] {
+        for order in DCA_ORDERS {
             let dir = TestDir::new();
             let mut st = dir.boot();
             assert_eq!(profile(&st), (95, 1, 0, false));

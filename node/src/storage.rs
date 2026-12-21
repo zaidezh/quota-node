@@ -13,14 +13,14 @@ use crate::codec::{
     MAX_ARCHIVE_BLOCK_RECORDS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::sync::Notify;
 
@@ -153,35 +153,45 @@ fn sync_dir(_path: &Path) -> io::Result<()> {
 }
 
 // Unique staging files allow concurrent preparations and cleanup on cancellation.
-struct StagedFile(PathBuf);
+struct StagedFile {
+    path: PathBuf,
+    tracker: Arc<CompactionTracker>,
+}
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Err(e) = fs::remove_file(&self.path) {
+            if e.kind() != ErrorKind::NotFound {
+                let error = format!("failed to remove staged file {}: {e}", self.path.display());
+                eprintln!("[quota-node] WARNING: {error}");
+                self.tracker
+                    .cleanup_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(error);
+            }
+        }
     }
 }
 impl StagedFile {
-    fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
-        Self::write_checked(path, bytes, || Ok(()))
-    }
-    fn write_checked(
-        path: &Path,
-        bytes: &[u8],
-        check: impl Fn() -> io::Result<()>,
-    ) -> io::Result<Self> {
+    fn write(path: &Path, bytes: &[u8], tracker: &Arc<CompactionTracker>) -> io::Result<Self> {
         let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
-        check()?;
+        tracker.check()?;
         let mut file = File::create_new(&tmp)?;
-        let staged = Self(tmp);
-        let result = check()
+        let staged = Self {
+            path: tmp,
+            tracker: tracker.clone(),
+        };
+        let result = tracker
+            .check()
             .and_then(|_| file.write_all(bytes))
-            .and_then(|_| check())
+            .and_then(|_| tracker.check())
             .and_then(|_| file.sync_all());
         drop(file);
         result?;
         Ok(staged)
     }
     fn publish(self, path: &Path) -> io::Result<()> {
-        fs::rename(&self.0, path)?;
+        fs::rename(&self.path, path)?;
         sync_dir(path.parent().unwrap())
     }
 }
@@ -236,6 +246,7 @@ pub struct ReplayResult {
 }
 
 pub struct AppendOnlyStore {
+    pub(crate) compactions: Arc<CompactionTracker>,
     wal_path: PathBuf,
     pub(crate) archive_dir: PathBuf,
     #[cfg(test)]
@@ -267,6 +278,7 @@ impl AppendOnlyStore {
         };
         sync_dir(data_dir)?;
         let store = Self {
+            compactions: Arc::default(),
             wal_path: wal_path.clone(),
             archive_dir,
             #[cfg(test)]
@@ -313,8 +325,8 @@ impl AppendOnlyStore {
             remaining = &remaining[used..];
         }
         next_ordinal(&ordered)?;
-        let staged = StagedFile::write(&self.wal_path, bytes)?;
-        fs::rename(&staged.0, &self.wal_path)?;
+        let staged = StagedFile::write(&self.wal_path, bytes, &self.compactions)?;
+        fs::rename(&staged.path, &self.wal_path)?;
         // The destination has changed even if directory durability is uncertain.
         self.metrics.wal_size_bytes = bytes.len() as u64;
         let result = self
@@ -349,7 +361,7 @@ impl AppendOnlyStore {
             .checked_add(1)
             .ok_or_else(|| invalid("incarnation exhausted"))?
             .max(self.metrics.boot_started_unix as u32);
-        StagedFile::write(&path, &next.to_le_bytes())?.publish(&path)?;
+        StagedFile::write(&path, &next.to_le_bytes(), &self.compactions)?.publish(&path)?;
         Ok(next)
     }
 
@@ -624,6 +636,8 @@ impl AppendOnlyStore {
             &original
         };
         let mut pos = 4.min(buf.len());
+        // A matching archive entry stays Archived, even after its first WAL overlap.
+        let mut seen_wal_ordinals = HashSet::new();
         while pos < buf.len() {
             let Some((body, used)) = checked_frame(&buf[pos..], legacy == Some(2))? else {
                 break;
@@ -634,6 +648,10 @@ impl AppendOnlyStore {
             if let Some(event) = parse_body(body, None, &mut dict)
                 .ok_or_else(|| invalid(format!("invalid WAL record at offset {pos}")))?
             {
+                let ord = event.ordinal();
+                if !seen_wal_ordinals.insert(ord) {
+                    return Err(invalid(format!("duplicate WAL ordinal {ord}")));
+                }
                 if let WalEvent::Curve(c) = &event {
                     self.curves.push(c.clone());
                 }
@@ -660,7 +678,7 @@ impl AppendOnlyStore {
                     return Err(invalid("conflicting legacy WAL backup"));
                 }
             } else {
-                StagedFile::write(&backup, &original)?.publish(&backup)?;
+                StagedFile::write(&backup, &original, &self.compactions)?.publish(&backup)?;
             }
             self.replace_wal(if v == 1 { buf } else { &migrated })?;
         } else if pos < buf.len() {
@@ -714,6 +732,9 @@ fn insert_event(events: &mut BTreeMap<u64, WalEvent>, event: WalEvent) -> io::Re
         match (existing, &event) {
             (WalEvent::Archived(a), WalEvent::Archived(b) | WalEvent::Debit(b)) if a == b => {
                 return Ok(())
+            }
+            (WalEvent::Debit(_) | WalEvent::Anchor(_) | WalEvent::Curve(_), _) => {
+                return Err(invalid(format!("duplicate WAL ordinal {ord}")))
             }
             _ => return Err(invalid(format!("conflicting event ordinal {ord}"))),
         }
@@ -925,6 +946,7 @@ fn block_info(
 /// The guard follows blocking work even when its async caller is dropped.
 #[derive(Default)]
 pub struct CompactionTracker {
+    cleanup_errors: Mutex<Vec<String>>,
     active: AtomicUsize,
     cancel: AtomicBool,
     idle: Notify,
@@ -935,6 +957,18 @@ pub struct CompactionTracker {
 pub struct CompactionGuard(Arc<CompactionTracker>);
 
 impl CompactionTracker {
+    pub fn check_cleanup(&self) -> io::Result<()> {
+        let errors = self
+            .cleanup_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("\n")))
+        }
+    }
+
     pub fn start(self: &Arc<Self>) -> CompactionGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
         CompactionGuard(self.clone())
@@ -992,18 +1026,17 @@ pub struct StagedArchive {
 }
 
 impl PreparedArchiveBlock {
-    fn stage(self, dir: &Path, tracker: &CompactionTracker) -> io::Result<StagedArchive> {
+    fn stage(self, dir: &Path, tracker: &Arc<CompactionTracker>) -> io::Result<StagedArchive> {
         let mut chunks = Vec::new();
         for (info, bytes, records) in self.chunks {
-            let tmp =
-                StagedFile::write_checked(&dir.join(&info.file_name), &bytes, || tracker.check())?;
+            let tmp = StagedFile::write(&dir.join(&info.file_name), &bytes, tracker)?;
             #[cfg(test)]
             if let Some((started, release)) = tracker.before_readback.get() {
                 started.notify_one();
                 release.wait();
             }
             tracker.check()?;
-            let bytes = fs::read(&tmp.0)?;
+            let bytes = fs::read(&tmp.path)?;
             tracker.check()?;
             if decompress_columnar_debits(&bytes)? != records {
                 return Err(invalid("archive read-back mismatch"));
@@ -1100,9 +1133,8 @@ impl AppendOnlyStore {
         interner: &StringInterner,
         anchors: &[AnchorRecord],
     ) -> std::io::Result<Vec<ArchiveBlockInfo>> {
-        let tracker = CompactionTracker::default();
-        let prepared = Self::prepare_archive_block(day_tag, records, &tracker)?
-            .stage(&self.archive_dir, &tracker)?;
+        let prepared = Self::prepare_archive_block(day_tag, records, &self.compactions)?
+            .stage(&self.archive_dir, &self.compactions)?;
         self.commit_prepared_block(prepared, interner, anchors, &[])
     }
 }
@@ -1398,7 +1430,7 @@ mod tests {
         st.store.stage_debit(&debit(1));
         st.store.flush_wal().unwrap();
         let before = fs::read(&st.store.wal_path).unwrap();
-        let tracker = CompactionTracker::default();
+        let tracker = st.compactions.clone();
         let mut prepared =
             AppendOnlyStore::prepare_archive_block("bad", &[debit(1)], &tracker).unwrap();
         // Valid Zstd, wrong contents: checking decompression alone is insufficient.
@@ -1406,6 +1438,35 @@ mod tests {
         assert!(prepared.stage(&st.store.archive_dir, &tracker).is_err());
         assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
         assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_failed_staged_cleanup_after_flushing_wal() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(1000.0, PoolCode::Codex, "gpt-5", 100, 10.0, 700);
+        let path = dir.0.join("stuck.tmp");
+        let staged = || StagedFile {
+            path: path.clone(),
+            tracker: st.compactions.clone(),
+        };
+        drop(staged());
+        st.compactions.check_cleanup().unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("entry"), b"data").unwrap();
+        drop(staged());
+        let state = tokio::sync::RwLock::new(st);
+        let err = crate::shutdown_and_flush(
+            &state,
+            tokio::sync::watch::channel(false).0,
+            tokio::task::JoinSet::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to remove staged file"));
+        assert!(err.to_string().contains("stuck.tmp"));
+        drop(state);
+        assert_eq!(dir.boot().debits.len(), 1);
     }
 
     #[test]
@@ -1416,7 +1477,7 @@ mod tests {
             .map(debit)
             .collect();
         assert!(compress_columnar_debits(&records, 1).is_err());
-        let tracker = CompactionTracker::default();
+        let tracker = st.compactions.clone();
         let prepared = AppendOnlyStore::prepare_archive_block("batch", &records, &tracker).unwrap();
         let newer = debit(records.len() as u64 + 1);
         for d in records.iter().chain([&newer]) {
@@ -1470,7 +1531,7 @@ mod tests {
         bytes
     }
 
-    fn rejected(bytes: Vec<u8>) {
+    fn rejected(bytes: Vec<u8>) -> String {
         let dir = TestDir::new();
         let path = dir.0.join("wal.qlog");
         fs::write(&path, &bytes).unwrap();
@@ -1484,6 +1545,7 @@ mod tests {
         assert!(!dir.0.join("wal.qlog.v1.bak").exists());
         assert!(!dir.0.join("wal.qlog.v2.bak").exists());
         assert!(store.flush_wal().is_err());
+        e.to_string()
     }
 
     #[test]
@@ -1650,20 +1712,73 @@ mod tests {
         assert!(AppendOnlyStore::try_frame_record(&mut Vec::new(), &[]).is_err());
         assert!(st.store.replace_wal(&before[..before.len() - 1]).is_err());
         assert!(st.store.replace_wal(&wal(3, vec![vec![255]])).is_err());
-        for ordinals in [vec![0], vec![1, 1], vec![u64::MAX]] {
-            let mut bodies = vec![
-                AppendOnlyStore::encode_dict_body(true, 1, "origin"),
-                AppendOnlyStore::encode_dict_body(false, 1, "model"),
-            ];
-            for ord in ordinals {
-                bodies.push(AppendOnlyStore::encode_debit_body(&debit(ord)));
-            }
-            let bytes = wal(3, bodies);
-            assert!(st.store.replace_wal(&bytes).is_err());
+        for (ordinals, expected) in [
+            (vec![0], "zero WAL ordinal"),
+            (vec![1, 1], "duplicate WAL ordinal 1"),
+            (vec![u64::MAX], "ordinal overflow"),
+        ] {
+            let bytes = debit_wal(&ordinals);
+            assert_eq!(
+                st.store.replace_wal(&bytes).unwrap_err().to_string(),
+                expected
+            );
             assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
-            rejected(bytes);
+            assert_eq!(rejected(bytes), expected);
         }
         assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
+    }
+
+    fn debit_wal(ordinals: &[u64]) -> Vec<u8> {
+        let mut bodies = vec![
+            AppendOnlyStore::encode_dict_body(true, 1, "origin"),
+            AppendOnlyStore::encode_dict_body(false, 1, "gpt-5"),
+        ];
+        for &ord in ordinals {
+            bodies.push(AppendOnlyStore::encode_debit_body(&debit(ord)));
+        }
+        wal(3, bodies)
+    }
+
+    #[test]
+    fn valid_replacement_replays_distinct_ordinals() {
+        let dir = TestDir::new();
+        let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+        store.replace_wal(&debit_wal(&[41, 42])).unwrap();
+        let replay = store
+            .replay_all_ordered(&mut StringInterner::new())
+            .unwrap();
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .map(WalEvent::ordinal)
+                .collect::<Vec<_>>(),
+            [41, 42]
+        );
+    }
+
+    #[test]
+    fn archive_allows_only_one_matching_wal_debit() {
+        let dir = TestDir::new();
+        let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+        fs::write(
+            store.archive_dir.join("batch-42.qblk.zst"),
+            compress_columnar_debits(&[debit(42)], 1).unwrap(),
+        )
+        .unwrap();
+        fs::write(&store.wal_path, debit_wal(&[42])).unwrap();
+        let replay = store
+            .replay_all_ordered(&mut StringInterner::new())
+            .unwrap();
+        assert!(matches!(&replay.events[..], [WalEvent::Archived(d)] if d == &debit(42)));
+        let duplicate = debit_wal(&[42, 42]);
+        fs::write(&store.wal_path, &duplicate).unwrap();
+        let err = store
+            .replay_all_ordered(&mut StringInterner::new())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "duplicate WAL ordinal 42");
+        assert_eq!(fs::read(&store.wal_path).unwrap(), duplicate);
     }
 
     #[test]
