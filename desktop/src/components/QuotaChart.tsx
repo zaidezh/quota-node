@@ -3,6 +3,8 @@ import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
 import { useI18n } from "../i18n";
 
 export type AxisMode = "reset_split" | "reset_align" | "unified";
+export type ViewMode = "buckets" | "overlay";
+export type BucketDensity = "ultra" | "fine" | "std";
 
 export interface PoolMeta {
   name: string;
@@ -15,6 +17,10 @@ interface QuotaChartProps {
   series: HistorySeriesPoint[];
   bucketEvents?: BucketDebitEvent[];
   axisMode: AxisMode;
+  viewMode: ViewMode;
+  density: BucketDensity;
+  autoZoom: boolean;
+  show5h: boolean;
   rangeFrom: number;
   rangeTo: number;
   nowUnix: number;
@@ -22,9 +28,6 @@ interface QuotaChartProps {
   pools: { codex: PoolMeta; gemini: PoolMeta; claude: PoolMeta };
   lang?: AppLang;
 }
-
-type ViewMode = "buckets" | "overlay";
-type BucketDensity = "ultra" | "fine" | "std";
 
 interface AggregatedBucket {
   t0: number;
@@ -109,7 +112,7 @@ function getFamilyColor(fam: string): string {
   return FALLBACK_PALETTE[h % FALLBACK_PALETTE.length];
 }
 
-function chooseBucketSec(spanSec: number, density: BucketDensity): number {
+export function chooseBucketSec(spanSec: number, density: BucketDensity): number {
   const maxBuckets = density === "ultra" ? 210 : density === "fine" ? 135 : 72;
   const candidates =
     density === "ultra"
@@ -121,7 +124,7 @@ function chooseBucketSec(spanSec: number, density: BucketDensity): number {
   return 86400;
 }
 
-function fmtBucketLabel(sec: number): string {
+export function fmtBucketLabel(sec: number): string {
   if (sec < 60) return `${sec}s`;
   if (sec < 3600) return `${Math.round(sec / 60)}m`;
   if (sec < 86400) return `${(sec / 3600).toFixed(sec % 3600 === 0 ? 0 : 1)}h`;
@@ -507,6 +510,10 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   series,
   bucketEvents = [],
   axisMode,
+  viewMode,
+  density,
+  autoZoom,
+  show5h,
   rangeFrom,
   rangeTo,
   nowUnix,
@@ -518,10 +525,6 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   const isEn = lang === "en";
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [box, setBox] = useState<{ w: number; h: number }>({ w: 960, h: 420 });
-  const [viewMode, setViewMode] = useState<ViewMode>("buckets");
-  const [density, setDensity] = useState<BucketDensity>("fine");
-  const [autoZoom, setAutoZoom] = useState<boolean>(false);
-  const [show5h, setShow5h] = useState<boolean>(false);
   const [hoverInfo, setHoverInfo] = useState<{
     laneIdx: number;
     t: number;
@@ -854,93 +857,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   const noData = codexPts.length < 2 && geminiPts.length < 2 && claudePts.length < 2;
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 gap-2">
-      {/* Compact Chart Control Bar */}
-      <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <div className="flex items-center bg-[#0E1014] border border-white/[0.08] rounded-[4px] p-0.5 text-[10.5px] font-mono">
-            {(
-              [
-                ["buckets", isEn ? "Buckets" : "分桶泳道"],
-                ["overlay", isEn ? "Overlay" : "叠加曲线"],
-              ] as const
-            ).map(([m, lbl]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setViewMode(m)}
-                className={`px-2 py-0.5 rounded-[3px] cursor-pointer transition-colors ${
-                  viewMode === m
-                    ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
-                    : "text-[#7D8799] hover:text-[#EDF0F5]"
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          {viewMode === "buckets" && (
-            <div className="flex items-center bg-[#0E1014] border border-white/[0.08] rounded-[4px] p-0.5 text-[10.5px] font-mono">
-              {(
-                [
-                  ["ultra", isEn ? "Ultra" : "极细"],
-                  ["fine", isEn ? "Fine" : "细桶"],
-                  ["std", isEn ? "Std" : "标准"],
-                ] as const
-              ).map(([d, lbl]) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setDensity(d)}
-                  className={`px-1.5 py-0.5 rounded-[3px] cursor-pointer transition-colors ${
-                    density === d
-                      ? "bg-[#1D2129] text-[#EDF0F5] font-semibold"
-                      : "text-[#6E788A] hover:text-[#CBD3E1]"
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-              <span className="px-1.5 text-[#E6B84C] tabular-nums">
-                {fmtBucketLabel(bucketSec)}
-              </span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShow5h((v) => !v)}
-            className={`px-2 py-0.5 text-[10.5px] font-mono rounded-[4px] border cursor-pointer transition-colors ${
-              show5h
-                ? "bg-[#3DD598]/15 text-[#7CE5BA] border-[#3DD598]/35"
-                : "bg-[#12151B] text-[#7D8799] border-white/[0.07] hover:text-[#EDF0F5]"
-            }`}
-          >
-            5h
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="text-[10.5px] font-mono text-[#6E788A] hidden sm:inline">
-            {isEn ? "Drag plot to zoom" : "框选画布缩放"}
-          </span>
-          <button
-            type="button"
-            onClick={() => setAutoZoom((z) => !z)}
-            className={`px-2 py-0.5 text-[10.5px] font-medium rounded-[4px] border transition-colors cursor-pointer ${
-              autoZoom
-                ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40"
-                : "bg-[#15181E] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
-            }`}
-          >
-            {autoZoom ? t.yAxisAuto : t.yAxisFull}
-          </button>
-        </div>
-      </div>
-
-      {/* Responsive 1:1 Pixel SVG Plot Container (fills all available viewport height!) */}
-      <div ref={hostRef} className="relative flex-1 min-h-[300px] w-full">
+    <div ref={hostRef} className="relative flex-1 min-h-[260px] w-full">
         {noData ? (
           <div className="w-full h-full flex items-center justify-center text-[12px] text-[#7E889E] bg-[#0E1014] rounded-[4px] border border-white/[0.05]">
             {t.noChartData}
@@ -1578,7 +1495,6 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
             )}
           </div>
         )}
-      </div>
     </div>
   );
 };

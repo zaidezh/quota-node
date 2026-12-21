@@ -23,7 +23,14 @@ import type {
 } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
 import { updateTelemetry } from "../telemetryState";
-import { QuotaChart, type AxisMode } from "./QuotaChart";
+import {
+  QuotaChart,
+  chooseBucketSec,
+  fmtBucketLabel,
+  type AxisMode,
+  type BucketDensity,
+  type ViewMode,
+} from "./QuotaChart";
 import { VectorKnurledTimeFader } from "./VectorKnurledTimeFader";
 import {
   ArchPanel,
@@ -202,7 +209,11 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 }) => {
   const { lang, t } = useI18n(config.lang);
   const [activeTab, setActiveTab] = useState<DashTab>("quota");
-  const [axisMode, setAxisMode] = useState<AxisMode>("reset_split");
+  const [axisMode, setAxisMode] = useState<AxisMode>("reset_align");
+  const [viewMode, setViewMode] = useState<ViewMode>("buckets");
+  const [density, setDensity] = useState<BucketDensity>("ultra");
+  const [autoZoom, setAutoZoom] = useState<boolean>(false);
+  const [show5h, setShow5h] = useState<boolean>(false);
   const [hours, setHours] = useState<number>(24);
   const [chartExpanded, setChartExpanded] = useState<boolean>(false);
   const [nowUnix, setNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
@@ -477,61 +488,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           </nav>
         </div>
 
-        {/* Right Controls */}
+        {/* Right Controls (clean global tools only; chart controls live on the trajectory toolbar!) */}
         <div className="flex items-center gap-2 shrink-0">
-          {activeTab === "quota" && (
-            <div className="flex items-center bg-[#0E1014] border border-white/[0.07] rounded-[4px] p-0.5 text-[11px] font-mono">
-              <button
-                type="button"
-                onClick={() => setAxisMode("reset_split")}
-                className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
-                  axisMode === "reset_split"
-                    ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
-                    : "text-[#7D8799] hover:text-[#EDF0F5]"
-                }`}
-              >
-                {lang === "en" ? "To Reset" : "到重置"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setAxisMode("reset_align")}
-                className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
-                  axisMode === "reset_align"
-                    ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
-                    : "text-[#7D8799] hover:text-[#EDF0F5]"
-                }`}
-              >
-                {lang === "en" ? "Align Reset" : "对齐重置"}
-              </button>
-              <span className="w-[1px] h-3 bg-white/[0.10] mx-0.5" />
-              {[
-                { h: 24, label: lang === "en" ? "24H" : "近24h" },
-                { h: 6, label: "6H" },
-                { h: 3, label: "3H" },
-                { h: 72, label: "3D" },
-                { h: 168, label: "7D" },
-                { h: 0, label: t.all },
-              ].map((opt) => (
-                <button
-                  key={opt.h}
-                  type="button"
-                  onClick={() => applyPresetHours(opt.h)}
-                  className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
-                    axisMode === "unified" && hours === opt.h
-                      ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
-                      : "text-[#7D8799] hover:text-[#EDF0F5]"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          )}
-
           <button
             type="button"
             onClick={toggleLang}
-            className="arch-control inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-mono text-[#D7DCE6] cursor-pointer"
+            className="arch-control inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-sans font-medium text-[#D7DCE6] cursor-pointer"
             title={t.language}
           >
             <Languages className="w-3.5 h-3.5 text-[#E6B84C]" />
@@ -640,8 +602,14 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         </div>
       )}
 
-      {/* Main Scrollable Viewport */}
-      <main className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
+      {/* Main Scrollable Viewport (edge-to-edge zero-waste when trajectory is expanded!) */}
+      <main
+        className={`flex-1 min-h-0 ${
+          activeTab === "quota" && chartExpanded
+            ? "p-0 overflow-hidden flex flex-col"
+            : "overflow-y-auto px-3.5 py-3"
+        }`}
+      >
         {activeTab === "quota" && (() => {
           const codexPool = snapshot.accounts[0]?.pools[0];
           const geminiPool = snapshot.accounts[1]?.pools[0];
@@ -660,79 +628,175 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           const pickRate = (p?: QuotaPoolData): number =>
             p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0;
 
-          return (
-          <div className="space-y-4">
-            {!chartExpanded && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {allPools.map(({ account, pool }) => (
-                  <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
-                ))}
-              </div>
-            )}
+          const effFrom = previewFrom ?? rangeFrom;
+          const effTo = previewTo ?? (pinEndToNow ? nowUnix : rangeTo);
+          const refSpan = axisMode === "unified" ? Math.max(300, effTo - effFrom) : 7 * 86400;
+          const activeBucketLabel = fmtBucketLabel(chooseBucketSec(refSpan, density));
 
-            <ArchPanel
-              title={t.trajectory}
-              className={
-                chartExpanded
-                  ? "h-[calc(100vh-114px)] min-h-[480px] flex flex-col"
-                  : "h-[calc(100vh-286px)] min-h-[440px] flex flex-col"
-              }
-              right={
-                <div className="flex items-center gap-2">
+          const unifiedToolbar = (
+            <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.07] bg-[#14171E] flex-wrap font-sans text-[11.5px]">
+              {/* Left: Time Axis & Range Presets */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <div className="flex items-center bg-[#0E1014] border border-white/[0.08] rounded-[4px] p-0.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      const now = Math.floor(Date.now() / 1000);
-                      const span = Math.max(1800, rangeTo - rangeFrom);
-                      setAxisMode("unified");
-                      setPinEndToNow(true);
-                      setPreviewFrom(null);
-                      setPreviewTo(null);
-                      setRangeTo(now);
-                      setRangeFrom(now - span);
-                    }}
-                    className={`px-2 py-0.5 text-[10.5px] font-mono rounded-[3px] border cursor-pointer ${
-                      axisMode === "unified" && pinEndToNow
-                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/35"
-                        : "bg-[#12151B] text-[#7D8799] border-white/[0.08] hover:text-[#EDF0F5]"
+                    onClick={() => setAxisMode("reset_align")}
+                    className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
+                      axisMode === "reset_align"
+                        ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                        : "text-[#9AA3B2] hover:text-[#EDF0F5]"
                     }`}
                   >
-                    {lang === "en" ? "LIVE NOW" : "追随现在"}
+                    {lang === "en" ? "Align Reset" : "对齐重置"}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setChartExpanded((v) => !v)}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-mono rounded-[3px] border cursor-pointer ${
-                      chartExpanded
-                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/35"
-                        : "bg-[#12151B] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    onClick={() => setAxisMode("reset_split")}
+                    className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
+                      axisMode === "reset_split"
+                        ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                        : "text-[#9AA3B2] hover:text-[#EDF0F5]"
                     }`}
-                    title={lang === "en" ? "Expand trajectory to full window" : "全窗口展开轨迹"}
                   >
-                    {chartExpanded ? (
-                      <Minimize2 className="w-3 h-3" />
-                    ) : (
-                      <Maximize2 className="w-3 h-3" />
-                    )}
-                    {chartExpanded
-                      ? lang === "en"
-                        ? "Restore"
-                        : "还原"
-                      : lang === "en"
-                        ? "Full View"
-                        : "全窗"}
+                    {lang === "en" ? "To Reset" : "到重置"}
                   </button>
-                  <span className="text-[11px] font-mono text-[#7D8799] tabular-nums">
-                    {history?.series.length ?? 0} pts · {history?.bucketEvents?.length ?? 0} ev
-                  </span>
+                  <span className="w-[1px] h-3.5 bg-white/[0.10] mx-1" />
+                  {[
+                    { h: 24, label: lang === "en" ? "24h" : "近24h" },
+                    { h: 6, label: "6h" },
+                    { h: 3, label: "3h" },
+                    { h: 72, label: "3d" },
+                    { h: 168, label: "7d" },
+                    { h: 0, label: t.all },
+                  ].map((opt) => (
+                    <button
+                      key={opt.h}
+                      type="button"
+                      onClick={() => applyPresetHours(opt.h)}
+                      className={`px-2 py-0.5 rounded-[3px] tabular-nums transition-colors cursor-pointer ${
+                        axisMode === "unified" && hours === opt.h
+                          ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                          : "text-[#9AA3B2] hover:text-[#EDF0F5]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
-              }
-              bodyClassName="p-4 flex-1 min-h-0 flex flex-col gap-3"
+              </div>
+
+              {/* Right: Chart Display Controls + Full-Window Toggle */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <div className="flex items-center bg-[#0E1014] border border-white/[0.08] rounded-[4px] p-0.5">
+                  {(
+                    [
+                      ["buckets", lang === "en" ? "Buckets" : "分桶"],
+                      ["overlay", lang === "en" ? "Overlay" : "叠加"],
+                    ] as const
+                  ).map(([m, lbl]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setViewMode(m)}
+                      className={`px-2 py-0.5 rounded-[3px] cursor-pointer transition-colors ${
+                        viewMode === m
+                          ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                          : "text-[#9AA3B2] hover:text-[#EDF0F5]"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                {viewMode === "buckets" && (
+                  <div className="flex items-center bg-[#0E1014] border border-white/[0.08] rounded-[4px] p-0.5">
+                    {(
+                      [
+                        ["ultra", lang === "en" ? "Ultra" : "极细"],
+                        ["fine", lang === "en" ? "Fine" : "细桶"],
+                        ["std", lang === "en" ? "Std" : "标准"],
+                      ] as const
+                    ).map(([d, lbl]) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setDensity(d)}
+                        className={`px-2 py-0.5 rounded-[3px] cursor-pointer transition-colors ${
+                          density === d
+                            ? "bg-[#1D2129] text-[#EDF0F5] font-semibold"
+                            : "text-[#8A94A6] hover:text-[#D7DCE6]"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <span className="px-1.5 font-mono text-[11px] text-[#E6B84C] tabular-nums">
+                      {activeBucketLabel}
+                    </span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShow5h((v) => !v)}
+                  className={`px-2 py-0.5 rounded-[4px] border cursor-pointer transition-colors tabular-nums ${
+                    show5h
+                      ? "bg-[#3DD598]/15 text-[#7CE5BA] border-[#3DD598]/35 font-semibold"
+                      : "bg-[#0E1014] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                  }`}
+                >
+                  5h
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAutoZoom((z) => !z)}
+                  className={`px-2 py-0.5 rounded-[4px] border cursor-pointer transition-colors ${
+                    autoZoom
+                      ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
+                      : "bg-[#0E1014] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                  }`}
+                >
+                  {autoZoom ? t.yAxisAuto : t.yAxisFull}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setChartExpanded((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-[4px] border cursor-pointer transition-colors font-medium ${
+                    chartExpanded
+                      ? "bg-[#E6B84C]/16 text-[#E6B84C] border-[#E6B84C]/45"
+                      : "bg-[#1D2129] text-[#EDF0F5] border-white/[0.10] hover:border-white/[0.20]"
+                  }`}
+                >
+                  {chartExpanded ? (
+                    <Minimize2 className="w-3 h-3" />
+                  ) : (
+                    <Maximize2 className="w-3 h-3" />
+                  )}
+                  {chartExpanded
+                    ? lang === "en"
+                      ? "Restore"
+                      : "还原"
+                    : lang === "en"
+                      ? "Full"
+                      : "全窗"}
+                </button>
+              </div>
+            </div>
+          );
+
+          const trajectoryContent = (
+            <div
+              className={`flex-1 min-h-0 flex flex-col ${
+                chartExpanded ? "p-2 gap-1.5" : "p-2.5 gap-2"
+              }`}
             >
               {/* Dual Parallel Diamond-Knurled Linear Time Faders */}
               <div
-                className={`grid grid-cols-1 lg:grid-cols-2 gap-3 pb-1 border-b border-white/[0.06] shrink-0 transition-opacity ${
-                  axisMode !== "unified" ? "opacity-80 hover:opacity-100" : ""
+                className={`grid grid-cols-1 lg:grid-cols-2 gap-2.5 pb-1 border-b border-white/[0.06] shrink-0 transition-opacity ${
+                  axisMode !== "unified" ? "opacity-85 hover:opacity-100" : ""
                 }`}
               >
                 <VectorKnurledTimeFader
@@ -757,14 +821,14 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     setPreviewTo(p !== null ? Math.max(p, (previewFrom ?? rangeFrom) + 300) : null);
                   }}
                   anchorBadge={
-                    axisMode === "reset_split"
+                    axisMode === "reset_align"
                       ? lang === "en"
-                        ? "CYCLE"
-                        : "周期"
-                      : axisMode === "reset_align"
+                        ? "ALIGN"
+                        : "对齐"
+                      : axisMode === "reset_split"
                         ? lang === "en"
-                          ? "ALIGN"
-                          : "对齐"
+                          ? "CYCLE"
+                          : "周期"
                         : pinEndToNow
                           ? lang === "en"
                             ? "NOW"
@@ -780,8 +844,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 series={history?.series ?? []}
                 bucketEvents={history?.bucketEvents ?? []}
                 axisMode={axisMode}
-                rangeFrom={previewFrom ?? rangeFrom}
-                rangeTo={previewTo ?? (pinEndToNow ? nowUnix : rangeTo)}
+                viewMode={viewMode}
+                density={density}
+                autoZoom={autoZoom}
+                show5h={show5h}
+                rangeFrom={effFrom}
+                rangeTo={effTo}
                 nowUnix={nowUnix}
                 onZoomRange={handleChartZoom}
                 pools={{
@@ -798,10 +866,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     resetUnix: parseResetU(geminiPool),
                   },
                   claude: {
-                    name:
-                      claudePool?.label ||
-                      config.claudeName ||
-                      config.googleName,
+                    name: claudePool?.label || config.claudeName || config.googleName,
                     remPct: claudePool?.remPct ?? null,
                     ratePctPerH: pickRate(claudePool),
                     resetUnix: parseResetU(claudePool),
@@ -809,7 +874,30 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 }}
                 lang={lang}
               />
-            </ArchPanel>
+            </div>
+          );
+
+          if (chartExpanded) {
+            return (
+              <div className="flex-1 min-h-0 flex flex-col bg-[#12151B]">
+                {unifiedToolbar}
+                {trajectoryContent}
+              </div>
+            );
+          }
+
+          return (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {allPools.map(({ account, pool }) => (
+                <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
+              ))}
+            </div>
+
+            <div className="arch-panel overflow-hidden h-[calc(100vh-268px)] min-h-[450px] flex flex-col">
+              {unifiedToolbar}
+              {trajectoryContent}
+            </div>
 
             {!chartExpanded && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
