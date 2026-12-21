@@ -228,12 +228,18 @@ function aggregatePoolBuckets(
 }
 
 /**
- * Smooth high-precision official quota pools (Gemini / Claude) without either
- * upward reservation-refund hair OR flat backward-clamped staircases:
+ * Smooth high-precision official quota pools (Gemini / Claude) without upward
+ * reservation-refund hair OR multi-hour flat PAVA shelves:
  * 1) Prefer authoritative `agy_poll` points when present and deduplicate identical timestamps.
  * 2) Split cleanly at true quota resets (>5% jump) or long offline gaps (>75m).
- * 3) Within each cycle: 5-point median spike killer -> PAVA least-squares non-increasing
- *    regression -> 2-pass triangular smooth preserving endpoints!
+ * 3) Within each cycle:
+ *    - Suppress isolated 1-poll upward glitches (never lifting the upper envelope).
+ *    - Compute non-increasing suffix-max upper envelope to identify confirmed unheld
+ *      anchor knots (Google `agy usage` can hold a -1.00% reservation for 15-70m and
+ *      refund it later; points strictly below a later reading were temporarily held).
+ *    - Bridge depressed hold valleys monotonically across time between consecutive
+ *      unheld anchors (zero flat PAVA shelves, zero vertical cliffs, MAX_UP = 0%).
+ *    - Apply 2-pass endpoint-preserving triangular smooth to soften knot corners.
  */
 function smoothHighPrecisionSeries(
   series: HistorySeriesPoint[],
@@ -277,41 +283,48 @@ function smoothHighPrecisionSeries(
       out.push(...cyc);
       continue;
     }
-    // 1. 5-point median filter kills single-poll +/-0.5% reservation blips cleanly
-    const med = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      const lo = Math.max(0, i - 2);
-      const hi = Math.min(n - 1, i + 2);
-      const win: number[] = [];
-      for (let j = lo; j <= hi; j++) win.push(cyc[j].v);
-      win.sort((a, b) => a - b);
-      med[i] = win[win.length >> 1];
+    // 1. Suppress isolated 1-poll upward glitches so they never lift the suffix-max hull
+    const clean = new Float64Array(n);
+    clean[0] = cyc[0].v;
+    clean[n - 1] = cyc[n - 1].v;
+    for (let i = 1; i < n - 1; i++) {
+      const nbMax = Math.max(cyc[i - 1].v, cyc[i + 1].v);
+      clean[i] = cyc[i].v > nbMax ? nbMax : cyc[i].v;
     }
 
-    // 2. PAVA (Pool-Adjacent-Violators) least-squares optimal non-increasing sequence
-    const blocks: Array<{ sum: number; cnt: number }> = [];
+    // 2. Non-increasing suffix-max upper envelope identifies confirmed unheld anchors
+    const suf = new Float64Array(n);
+    suf[n - 1] = clean[n - 1];
+    for (let i = n - 2; i >= 0; i--) {
+      suf[i] = Math.max(clean[i], suf[i + 1]);
+    }
+    const knots: number[] = [];
     for (let i = 0; i < n; i++) {
-      blocks.push({ sum: med[i], cnt: 1 });
-      while (blocks.length >= 2) {
-        const b2 = blocks[blocks.length - 1];
-        const b1 = blocks[blocks.length - 2];
-        if (b2.sum / b2.cnt > b1.sum / b1.cnt) {
-          b1.sum += b2.sum;
-          b1.cnt += b2.cnt;
-          blocks.pop();
-        } else {
-          break;
+      if (clean[i] >= suf[i] - 1e-6) knots.push(i);
+    }
+    if (knots[0] !== 0) knots.unshift(0);
+    if (knots[knots.length - 1] !== n - 1) knots.push(n - 1);
+
+    // 3. Bridge depressed temporary-hold valleys monotonically across time between unheld knots
+    let vals = new Float64Array(n);
+    for (let k = 0; k < knots.length; k++) {
+      const a = knots[k];
+      vals[a] = suf[a];
+      if (k + 1 < knots.length) {
+        const b = knots[k + 1];
+        const ta = cyc[a].t;
+        const tb = cyc[b].t;
+        const va = suf[a];
+        const vb = suf[b];
+        const dt = Math.max(1e-6, tb - ta);
+        for (let i = a + 1; i < b; i++) {
+          const frac = (cyc[i].t - ta) / dt;
+          vals[i] = va + (vb - va) * frac;
         }
       }
     }
-    let vals = new Float64Array(n);
-    let idx = 0;
-    for (const b of blocks) {
-      const m = b.sum / b.cnt;
-      for (let k = 0; k < b.cnt; k++) vals[idx++] = m;
-    }
 
-    // 3. 2-pass triangular smooth (strictly preserves monotonicity & endpoints, eliminates flat corners!)
+    // 4. 2-pass triangular smooth (strictly preserves monotonicity & endpoints, softens corners)
     for (let pass = 0; pass < 2; pass++) {
       const nxt = new Float64Array(vals);
       for (let i = 1; i < n - 1; i++) {
