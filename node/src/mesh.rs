@@ -509,43 +509,22 @@ pub async fn handle_inbound_envelope(
             .saturating_add(estimate_json_equiv_bytes(&env.payload));
 
         // Check topic filter if this came from a configured link
-        let allowed = g
-            .config
-            .links
-            .iter()
-            .find(|l| l.id == source_link_id)
-            .map(|l| topic_allowed(&l.recv_topics, &env.payload))
-            .unwrap_or(true);
-
-        let fresh = allowed && g.ingest_remote_envelope(env, now_u);
-        if fresh {
-            let relay_enabled = g
-                .config
-                .links
-                .iter()
-                .find(|l| l.id == source_link_id)
-                .map(|l| l.relay_forward)
-                .unwrap_or(true);
-            if env.ttl > 1
-                && relay_enabled
-                && !matches!(
-                    env.payload,
-                    WirePayload::DictDefine { .. } | WirePayload::Heartbeat { .. }
-                )
-            {
-                g.codec_stats.relayed_frames = g.codec_stats.relayed_frames.saturating_add(1);
-                let mut forwarded = env.clone();
-                forwarded.ttl -= 1;
-                if let WirePayload::AnchorResidual { pool, .. } = env.payload {
-                    let gauge = &g.pools[pool as usize];
-                    if gauge.last_anchor_ts == env.ts_ds as f64 / 10.0
-                        && gauge.last_anchor_origin == env.origin_name
-                    {
-                        g.ws_anchors[pool as usize] = Some(forwarded.clone());
-                    }
-                }
-                relay = Some(forwarded);
-            }
+        let source = g.config.links.iter().find(|l| l.id == source_link_id);
+        let allowed = source.is_none_or(|l| topic_allowed(&l.recv_topics, &env.payload));
+        let relay_enabled = source.is_none_or(|l| l.relay_forward);
+        let fresh = allowed && g.ingest_remote_with_relay(env, now_u, relay_enabled);
+        if fresh
+            && env.ttl > 1
+            && relay_enabled
+            && !matches!(
+                env.payload,
+                WirePayload::DictDefine { .. } | WirePayload::Heartbeat { .. }
+            )
+        {
+            g.codec_stats.relayed_frames = g.codec_stats.relayed_frames.saturating_add(1);
+            let mut forwarded = env.clone();
+            forwarded.ttl -= 1;
+            relay = Some(forwarded);
         }
 
         let ls = g
@@ -2438,6 +2417,9 @@ mod tests {
         env.ttl = 1;
         handle_inbound_envelope(&state, &tx, "in", &env, 1, 1, 1, true, 1000.1).await;
         assert!(state.read().await.ws_anchors[0].is_none());
+        state.write().await.store.flush_wal().unwrap();
+        drop(state);
+        assert!(dir.boot().ws_anchors[0].is_none());
     }
 
     #[tokio::test]
@@ -2456,7 +2438,7 @@ mod tests {
         direct.origin_name = "local".into();
         let mut tx = WireDeltaState::default();
         let mut rx = WireDeltaState::default();
-        let cipher = E2eeCipher::from_psk("test");
+        let cipher = E2eeCipher::from_psk(&st.read().await.config.cluster_psk);
         let mut ids = Vec::new();
         for e in [&direct, &relayed, &direct] {
             let packets = cipher.seal_link_batches(&mut tx, std::slice::from_ref(e));
@@ -2615,10 +2597,10 @@ mod tests {
             ));
             (tx, task)
         };
-        let old = "initial-test-key";
-        for state in [&a, &b] {
-            state.write().await.config.cluster_psk = old.into();
-        }
+        let old = a.read().await.config.cluster_psk.clone();
+        let next = b.read().await.config.cluster_psk.clone();
+        b.write().await.config.cluster_psk = old.clone();
+
         let (tx_a, task_a) = start(a.clone(), client);
         let (tx_b, task_b) = start(b.clone(), server);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2628,7 +2610,7 @@ mod tests {
                 }
             }
             for state in [&a, &b] {
-                state.write().await.config.cluster_psk = "rotated-test-key".into();
+                state.write().await.config.cluster_psk = next.clone();
             }
             for (state, tx) in [(&a, &tx_a), (&b, &tx_b)] {
                 let mut st = state.write().await;
@@ -2648,7 +2630,7 @@ mod tests {
             }
             // Send a fresh, correctly delta-encoded packet under the retired key.
             let received = b.read().await.codec_stats.frames_rx;
-            a.write().await.config.cluster_psk = old.into();
+            a.write().await.config.cluster_psk = old;
             tx_a.send((String::new(), flight("retired"))).unwrap();
             task_b.await.unwrap();
             task_a.await.unwrap();
@@ -2756,7 +2738,7 @@ mod tests {
 
     #[tokio::test]
     async fn silent_and_partial_handshake_expire_under_one_deadline() {
-        let cipher = E2eeCipher::from_psk("test");
+        let cipher = E2eeCipher::from_psk(&crate::config::NodeConfig::default().cluster_psk);
         let model = envelope(
             0,
             WirePayload::DictDefine {

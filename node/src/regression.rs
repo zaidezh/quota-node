@@ -41,6 +41,8 @@ impl Drop for TestDir {
 
 fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
     AnchorRecord {
+        relay_ttl: None,
+        floor_only: false,
         source_version: None,
         event_ordinal: 0,
         ts_sec,
@@ -55,9 +57,10 @@ fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
     }
 }
 
-pub(crate) async fn compact(state: NodeState) -> serde_json::Value {
+pub(crate) fn test_api(state: NodeState) -> ApiCtx {
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
-    let ctx = ApiCtx {
+    ApiCtx {
+        history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown,
         state: Arc::new(RwLock::new(state)),
         config_path: PathBuf::new(),
@@ -65,14 +68,17 @@ pub(crate) async fn compact(state: NodeState) -> serde_json::Value {
         probe_ready: tokio::sync::watch::channel(1).1,
         force_tx: mpsc::channel(1).0,
         relay_tx: broadcast::channel(1).0,
-    };
-    let result = post_compact_archive(State(ctx)).await.0;
+    }
+}
+
+pub(crate) async fn compact(state: NodeState) -> serde_json::Value {
+    let result = post_compact_archive(State(test_api(state))).await.0;
     assert_eq!(result["ok"], true, "{result}");
     result
 }
 
 #[tokio::test]
-async fn same_decisecond_balance_follows_ordinal_across_compaction() {
+async fn same_decisecond_balance_converges_regardless_of_arrival_order_and_compaction() {
     let pool = PoolCode::Codex;
     for ts in [1000.039, 1000.061] {
         for anchor_first in [true, false] {
@@ -90,15 +96,192 @@ async fn same_decisecond_balance_follows_ordinal_across_compaction() {
             }
             let check = |st: &NodeState| {
                 assert_eq!(st.pools[0].last_anchor_ts, ts);
-                assert_eq!(
-                    st.pools[0].rem_pct,
-                    Some(if anchor_first { 79.905 } else { 80.0 })
-                );
+                assert_eq!(st.pools[0].rem_pct, Some(79.905));
+                let history = st
+                    .history_snapshot(0.0, 1001.0)
+                    .build_history_json()
+                    .unwrap();
+                let point = &history["series"][0];
+                assert_eq!(point["codex_server_pct"], 80.0);
+                assert_eq!(point["codex_smooth_pct"], 79.905);
             };
             check(&st);
             compact(st).await;
             check(&dir.boot());
         }
+    }
+}
+
+fn wire_anchor(origin: &str, seq: u64, ts_ds: i64, server_rem_ubp: i64) -> MeshEnvelope {
+    let mut a = envelope(
+        seq,
+        WirePayload::AnchorResidual {
+            pool: PoolCode::Codex,
+            server_rem_ubp,
+            window_5h_ubp: -1,
+            reset_ts_sec: 0,
+            credits_x100: -1,
+        },
+    );
+    a.origin_name = origin.to_owned();
+    a.ts_ds = ts_ds;
+    a
+}
+
+#[tokio::test]
+async fn every_wire_arrival_permutation_converges_before_and_after_compaction() {
+    let mut earlier = remote_debit(1);
+    earlier.ts_ds -= 1;
+    let mut later = remote_debit(3);
+    later.ts_ds += 1;
+    let events = [
+        wire_anchor("first", 1, 9_998, 6_000_000),
+        wire_anchor("first", 2, 10_000, 8_000_000),
+        wire_anchor("second", 1, 10_000, 9_000_000),
+        earlier,
+        remote_debit(2),
+        later,
+    ];
+    // Factoradic enumeration covers all 6! orders without a random seed.
+    for permutation in 0..720 {
+        let dir = TestDir::new();
+        let peer = format!("peer-{permutation}");
+        let mut st = dir.boot_as(&peer);
+        let mut indices = [0, 1, 2, 3, 4, 5];
+        let mut n = permutation;
+        for i in (1..indices.len()).rev() {
+            indices.swap(i, n % (i + 1));
+            n /= i + 1;
+        }
+        for i in indices {
+            st.ingest_remote_envelope(&events[i], 1001.0);
+        }
+        let check = |s: &NodeState| {
+            assert_eq!(
+                s.pools[0].rem_pct.unwrap().to_bits(),
+                79.98_f64.to_bits(),
+                "{indices:?}"
+            );
+            assert_eq!(s.debits.len(), 3);
+        };
+        check(&st);
+        compact(st).await;
+        check(&dir.boot_as(&peer));
+    }
+}
+
+#[tokio::test]
+async fn reset_and_equal_balance_permutations_choose_the_entire_winning_sample() {
+    for reset in [false, true] {
+        let sample = |origin: &str, rem, cycle, window, credits| {
+            let mut env = wire_anchor(origin, 1, 10_000, rem);
+            env.payload = WirePayload::AnchorResidual {
+                pool: PoolCode::Codex,
+                server_rem_ubp: rem,
+                reset_ts_sec: cycle,
+                window_5h_ubp: window,
+                credits_x100: credits,
+            };
+            env
+        };
+        let winner = if reset { "alpha" } else { "zulu" };
+        let loser = if reset { "zulu" } else { "alpha" };
+        let events = [
+            sample(
+                loser,
+                if reset { 1_000_000 } else { 10_000_000 },
+                if reset { 1000 } else { 2000 },
+                2_000_000,
+                500,
+            ),
+            sample(winner, 10_000_000, 2000, 8_250_000, 125),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            for i in order {
+                st.ingest_remote_envelope(&events[i], 1000.0);
+            }
+            let duplicate = sample(winner, 10_000_000, 2000, -1, -1);
+            assert!(!st.ingest_remote_envelope(
+                &MeshEnvelope {
+                    seq: 2,
+                    ..duplicate
+                },
+                1001.0
+            ));
+            let check = |s: &NodeState| {
+                let g = &s.pools[0];
+                assert_eq!(g.rem_pct, Some(100.0));
+                assert_eq!(g.last_anchor_origin, winner);
+                assert_eq!((g.reset_ts_sec, g.server_rem_int), (2000, Some(100.0)));
+                assert_eq!((g.credits, g.window_5h_pct), (Some(1.25), Some(82.5)));
+                assert!(s.has_fresh_anchor_lease(PoolCode::Codex, 1001.0));
+                let h = s
+                    .history_snapshot(0.0, 1001.0)
+                    .build_history_json()
+                    .unwrap();
+                assert_eq!(h["series"][0]["codex_server_pct"], 100.0);
+            };
+            check(&st);
+            compact(st).await;
+            check(&dir.boot());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_higher_version_survives_pruning_without_replacing_reconnect_anchor() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let mut winner = wire_anchor("peer", 4, 10_000, 8_000_000);
+    winner.ttl = 6;
+    assert!(st.ingest_remote_envelope(&winner, 1000.0));
+    assert!(!st.ingest_remote_envelope(&wire_anchor("peer", 9, 9_990, 5_000_000), 1001.0));
+    // Force an anchor-only rewrite with both peer records outside the retention window.
+    for t in [1000., 1010., 1020., 1030., 1_500_000.] {
+        st.record_anchor(reading(PoolCode::Gemini, t, 50.0), true, true);
+    }
+    let check = |s: &NodeState| {
+        assert_eq!(s.pools[0].rem_pct, Some(80.0));
+        let cached = s.ws_anchors[0].as_ref().unwrap();
+        assert_eq!(cached.origin_name, "peer");
+        assert_eq!(
+            (cached.incarnation, cached.seq, cached.ttl, cached.ts_ds),
+            (3, 4, 5, 10_000)
+        );
+        assert!(s.outbound_queue.iter().all(|e| e.origin_name == "local"));
+    };
+    check(&st);
+    let before = st.persisted_anchors.len();
+    compact(st).await;
+    let mut st = dir.boot();
+    assert!(st.persisted_anchors.len() < before);
+    check(&st);
+    for seq in [8, 9] {
+        assert!(!st.ingest_remote_envelope(&wire_anchor("peer", seq, 10_200, 1_000_000), 1020.0));
+    }
+    check(&st);
+}
+
+#[tokio::test]
+async fn same_origin_reordered_tie_keeps_winner_and_highest_version() {
+    for order in [[0, 1], [1, 0]] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let events = [
+            wire_anchor("source", 1, 10_000, 7_000_000),
+            wire_anchor("source", 2, 10_000, 8_000_000),
+        ];
+        for i in order {
+            st.ingest_remote_envelope(&events[i], 1001.0);
+        }
+        st.record_local_debit(1000.0, PoolCode::Codex, "gpt-5", 100_000, 10.0, 700);
+        assert_eq!(st.pools[0].rem_pct, Some(69.905));
+        compact(st).await;
+        let mut st = dir.boot();
+        assert_eq!(st.pools[0].rem_pct, Some(69.905));
+        assert!(!st.ingest_remote_envelope(&events[1], 1001.0));
     }
 }
 
@@ -136,7 +319,7 @@ async fn reconnect_anchor_with_new_sequence_preserves_same_decisecond_debit() {
     assert!(!peer.ingest_remote_envelope(&replay, 1001.0));
     // Older WS servers could reissue the same reading under a fresh sequence.
     replay.seq += 100;
-    assert!(peer.ingest_remote_envelope(&replay, 1001.0));
+    assert!(!peer.ingest_remote_envelope(&replay, 1001.0));
     assert_eq!(peer.pools[0].rem_pct, Some(79.905));
     compact(peer).await;
     assert_eq!(receiver.boot_as("peer").pools[0].rem_pct, Some(79.905));
@@ -186,15 +369,15 @@ async fn remote_anchor_versions_protect_same_decisecond_debit_across_restart() {
         // An intervening origin must neither inherit nor replace the first origin's floor.
         let mut other = anchor(pool, 1, 8_000_000);
         other.origin_name = "other".into();
-        assert!(st.ingest_remote_envelope(&other, 1001.0));
+        assert!(!st.ingest_remote_envelope(&other, 1001.0));
         assert!(!st.ingest_remote_envelope(&older, 1001.0));
         assert_eq!(st.pools[0].rem_pct, Some(79.905));
         assert!(st.ingest_remote_envelope(&anchor(pool, 11, 7_900_000), 1001.0));
-        assert_eq!(st.pools[0].rem_pct, Some(79.0));
+        assert_eq!(st.pools[0].rem_pct, Some(78.905));
         let mut restarted = anchor(pool, 1, 7_800_000);
         restarted.incarnation += 1;
         assert!(st.ingest_remote_envelope(&restarted, 1001.0));
-        assert_eq!(st.pools[0].rem_pct, Some(78.0));
+        assert_eq!(st.pools[0].rem_pct, Some(77.905));
     }
 }
 
@@ -218,6 +401,86 @@ async fn identical_anchor_compact_restart_preserves_exact_balance_and_fitter() {
     assert_eq!(restored.persisted_anchors, anchors);
     assert!(restored.uncompacted_debits.is_empty());
     assert!(compact(restored).await["block"].is_null());
+}
+
+#[tokio::test]
+async fn pruning_idle_polls_preserves_exact_calibration_validation_and_gauge() {
+    for early_drop in [false, true] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Codex;
+        st.record_anchor(reading(pool, 1000.0, 80.0), true, true);
+        st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+        if early_drop {
+            // The unchanged 1060 poll is the first eligible calibration boundary.
+            st.record_anchor(reading(pool, 1020.0, 79.8), true, true);
+        }
+        for t in [1060., 1070., 1080., 1090., 1100.] {
+            st.record_anchor(reading(pool, t, 79.8), true, true);
+        }
+        for day in 1..=16 {
+            st.record_anchor(
+                reading(pool, 1100.0 + day as f64 * 86400.0, 79.8),
+                true,
+                true,
+            );
+        }
+        let fitter = st.fitter.clone();
+        assert_eq!(fitter.profiles["gpt-5"].kappa_ubp_per_ktok, 132);
+        assert_eq!(fitter.profiles["gpt-5"].status, "calibrating");
+        assert_eq!(fitter.anchor_validation[0].windows, 1);
+        let gauge = serde_json::to_value(&st.pools[0]).unwrap();
+        let count = st.persisted_anchors.len();
+        compact(st).await;
+        let restored = dir.boot();
+        assert!(restored.persisted_anchors.len() < count);
+        assert!(restored
+            .persisted_anchors
+            .iter()
+            .any(|a| a.ts_sec == 1060.0));
+        assert!(!restored
+            .persisted_anchors
+            .iter()
+            .any(|a| a.ts_sec == 1080.0));
+        assert_eq!(restored.fitter, fitter);
+        assert_eq!(serde_json::to_value(&restored.pools[0]).unwrap(), gauge);
+    }
+}
+
+#[tokio::test]
+async fn old_poll_changes_and_debit_acknowledgements_survive_repeated_pruning() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    let mut a = reading(pool, 1000.0, 80.0);
+    for i in 0..12 {
+        a.ts_sec = 1000.0 + i as f64 * 10.0;
+        match i {
+            2 => a.window_5h_pct = None,
+            4 => a.credits = Some(5.0),
+            6 => a.reset_ts_sec = 12345,
+            8 => st.record_local_debit(1075.0, pool, "gpt-5", 1000, 10., 700),
+            _ => {}
+        }
+        st.record_anchor(a.clone(), true, true);
+    }
+    st.record_anchor(reading(PoolCode::Gemini, 1_500_000.0, 45.0), true, true);
+    for _ in 0..2 {
+        compact(st).await;
+        st = dir.boot();
+        let times: Vec<_> = st
+            .persisted_anchors
+            .iter()
+            .map(|a| a.ts_sec as i64)
+            .collect();
+        for t in [1020, 1040, 1060, 1080] {
+            assert!(times.contains(&t), "{times:?}");
+        }
+        assert!(!times.contains(&1090));
+        assert_eq!(st.pools[0].window_5h_pct, None);
+        assert_eq!(st.pools[0].credits, Some(5.0));
+        assert_eq!(st.pools[0].reset_ts_sec, 12345);
+    }
 }
 
 #[tokio::test]
@@ -247,6 +510,83 @@ async fn quiet_anchor_survives_busy_pool_and_two_compactions() {
 }
 
 #[tokio::test]
+async fn validation_includes_all_opening_tick_tokens_even_after_display_eviction() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.039, 80.0), true, true);
+    for _ in 0..6501 {
+        st.record_local_debit(1000.0, pool, "gpt-5", 1000, 10.0, 700);
+    }
+    st.record_local_debit(1060.0, pool, "other", 100_000, 10.0, 700);
+    st.record_anchor(reading(pool, 1060.039, 73.82405), true, true);
+    let check = |s: &NodeState| {
+        let stats = &s.fitter.anchor_validation[0];
+        assert_eq!(stats.windows, 1);
+        assert_eq!(stats.server_drop_sum_ubp, 617595);
+        assert_eq!(stats.abs_err_sum_ubp, 0);
+        assert_eq!(s.fitter.profiles["other"].status, "prior");
+        assert_eq!(s.fitter.profiles["gpt-5"].clean_solo_windows, 1);
+    };
+    check(&st);
+    compact(st).await;
+    check(&dir.boot());
+}
+
+#[tokio::test]
+async fn live_uncertainty_and_validation_telemetry_survive_replay() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    let live = |s: &NodeState| s.build_live_json(1100.0)["codex"].clone();
+    assert!(live(&st)["last_anchor_rem_pct"].is_null());
+    assert!(live(&st)["est_uncertainty_pct"].is_null());
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+    assert!(live(&st)["est_uncertainty_pct"].is_null());
+    st.record_anchor(reading(pool, 1060.0, 79.8), false, true);
+    assert_eq!(live(&st)["est_uncertainty_pct"], 0.0);
+    st.record_local_debit(1070.0, pool, "gpt-5", 100_000, 10.0, 700);
+    let check = |s: &NodeState| {
+        let c = live(s);
+        assert_eq!(c["last_anchor_rem_pct"], 79.8);
+        assert_eq!(c["last_anchor_ts"], 1060.0);
+        assert_eq!(c["est_uncertainty_pct"], 0.069);
+        let data = s.build_node_telemetry_json(1100.0);
+        let fitting = &data["fitting"];
+        let stats = &fitting["anchor_validation"];
+        for k in ["gemini", "claude"] {
+            assert_eq!(stats[k]["windows"], 0);
+            for field in ["mae_pct", "bias_pct", "rel_err_pct"] {
+                assert!(stats[k][field].is_null());
+            }
+        }
+        assert_eq!(stats["codex"]["windows"], 1);
+        assert_eq!(stats["codex"]["mae_pct"], 0.105);
+        assert_eq!(stats["codex"]["bias_pct"], -0.105);
+        assert_eq!(stats["codex"]["rel_err_pct"], 52.5);
+        let p = &fitting["models"][0];
+        assert_eq!(p["status"], "calibrating");
+        assert_eq!(p["clean_solo_windows"], 1);
+        assert_eq!(p["mixed_windows"], 0);
+        assert_eq!(p["oos_windows"], 1);
+        assert_eq!(p["oos_mae_pct"], 0.105);
+        assert_eq!(p["oos_rel_err_pct"], 52.5);
+        assert!(p["mae_bp"].is_number());
+        assert_eq!(p["residual_samples"], 2);
+        assert!(fitting["models"][1]["oos_mae_pct"].is_null());
+    };
+    check(&st);
+    compact(st).await;
+    let mut st = dir.boot();
+    check(&st);
+    st.fitter.anchor_validation[0].recent_rel_err_permille = [0].into();
+    assert_eq!(live(&st)["est_uncertainty_pct"], 0.007);
+    st.fitter.anchor_validation[0].recent_rel_err_permille = [2000].into();
+    assert_eq!(live(&st)["est_uncertainty_pct"], 0.132);
+}
+
+#[tokio::test]
 async fn unchanged_polls_do_not_starve_calibration_or_allow_regression() {
     let dir = TestDir::new();
     let mut st = dir.boot();
@@ -254,7 +594,8 @@ async fn unchanged_polls_do_not_starve_calibration_or_allow_regression() {
     st.record_anchor(reading(pool, 1000.01, 80.0), true, true);
     st.record_local_debit(1012.0, pool, "gpt-5", 100000, 10.0, 720);
     st.record_anchor(reading(pool, 1025.01, 80.0), true, true);
-    st.record_anchor(reading(pool, 1025.0, 50.0), true, true);
+    // A stale poll must be strictly older at wire precision.
+    st.record_anchor(reading(pool, 1024.9, 50.0), true, true);
     assert_eq!(st.pools[0].rem_pct, Some(80.0));
     st.record_anchor(reading(pool, 1050.01, 79.9), true, true);
     assert_eq!(st.fitter.consensus_updates, 1);
@@ -267,6 +608,22 @@ async fn unchanged_polls_do_not_starve_calibration_or_allow_regression() {
     assert_eq!(dir.boot().fitter, fitter);
 }
 
+fn synthetic_debit(t: f64, pool: PoolCode, actual_ubp: i64) -> crate::codec::ColumnarDebitRecord {
+    crate::codec::ColumnarDebitRecord {
+        source_version: None,
+        event_ordinal: 0,
+        ts_ds: (t * 10.0).round() as i64,
+        origin_id: 0,
+        model_id: 0,
+        pool,
+        elapsed_ds: 10,
+        actual_ubp,
+        pred_ubp: 0,
+        prefill_share_permille: 700,
+        equiv_out_tokens: 0,
+    }
+}
+
 #[test]
 fn rolling_window_scans_past_old_arrivals() {
     let dir = TestDir::new();
@@ -274,16 +631,9 @@ fn rolling_window_scans_past_old_arrivals() {
     let now = 100000.0;
     for age in [20.0, 90000.0, 40.0] {
         st.apply_debit_to_ram(
-            now - age,
+            &synthetic_debit(now - age, PoolCode::Codex, 120000),
             "local",
-            true,
-            PoolCode::Codex,
             "gpt-5",
-            120000,
-            0,
-            120000,
-            0,
-            1.0,
         );
     }
     let json = st.build_live_json(now);
@@ -414,6 +764,49 @@ fn remote_curve(seq: u64, n: u64, kappa: i64, weight: u64) -> MeshEnvelope {
             calibration_provisional: false,
         },
     )
+}
+
+#[tokio::test]
+async fn curve_first_excludes_the_entire_target_from_oos_but_trains_pending_models() {
+    for curve_first in [true, false] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Codex;
+        st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+        st.record_local_debit(1010.0, pool, "gpt-5", 10_000, 10.0, 700);
+        st.record_local_debit(1020.0, pool, "other", 90_000, 10.0, 700);
+        let mut curve = remote_curve(1, 1, 300, 5);
+        curve.ts_ds = 10_600;
+        let anchor = wire_anchor("remote", 2, 10_600, 7_980_000);
+        for e in if curve_first {
+            [&curve, &anchor]
+        } else {
+            [&anchor, &curve]
+        } {
+            assert!(st.ingest_remote_envelope(e, 1060.0));
+        }
+        let verify = |st: &NodeState| {
+            let stats = &st.fitter.anchor_validation[0];
+            let p = &st.fitter.profiles["other"];
+            assert_eq!((p.calibrated_until_ts_ds, p.kappa_weight), (10_600, 2));
+            assert_eq!(st.fitter.profiles["gpt-5"].status, "calibrating");
+            if curve_first {
+                assert_eq!(stats, &Default::default());
+                assert_eq!(
+                    (p.clean_solo_windows, p.mixed_windows, p.oos_windows),
+                    (0, 0, 0)
+                );
+                assert_eq!((p.oos_abs_err_sum_ubp, p.oos_server_sum_ubp), (0, 0));
+                assert!(p.oos_recent_rel_err_permille.is_empty());
+            } else {
+                assert_eq!((stats.windows, stats.signed_err_sum_ubp), (1, -10_500));
+                assert_eq!((p.oos_windows, p.oos_abs_err_sum_ubp), (1, 10_500));
+            }
+        };
+        verify(&st);
+        compact(st).await;
+        verify(&dir.boot());
+    }
 }
 
 #[tokio::test]
@@ -550,6 +943,169 @@ fn rolling_rates_are_exact_after_more_than_a_display_window_of_delayed_debits() 
 }
 
 #[tokio::test]
+async fn history_merges_out_of_order_wal_ram_and_archives_and_restores_anchor_series() {
+    let dir = TestDir::new();
+    let now = 800_000.0;
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    for age in [604800.0, 172800.0, 86400.0, 10.0] {
+        st.record_anchor(reading(pool, now - age, 80.0), false, true);
+    }
+    st.record_anchor(reading(PoolCode::Gemini, now - 10.0, 62.5), false, true);
+    for (age, count) in [
+        (3600.0, 6501),
+        (3600.1, 300),
+        (86400.0, 600),
+        (172800.0, 6600),
+    ] {
+        for _ in 0..count {
+            st.record_local_debit(now - age, pool, "gpt-5", 1000, 10.0, 700);
+        }
+    }
+    let check = |st: &NodeState, extra: usize| {
+        assert_eq!(st.debits.len(), 6000);
+        assert!(st.debits.iter().all(|d| d.t >= now - 3600.0));
+        for (hours, expected) in [(24.0, 7401), (168.0, 14001)] {
+            let h = st
+                .history_snapshot(hours, now)
+                .build_history_json()
+                .unwrap();
+            let events = h["bucket_events"].as_array().unwrap();
+            let recent = h["recent_debits"].as_array().unwrap();
+            assert_eq!(events.len(), expected + extra);
+            assert_eq!(recent.len(), 80);
+            assert!(events
+                .iter()
+                .rev()
+                .zip(recent.iter())
+                .all(|(a, b)| a["t"] == b["t"]));
+            assert_eq!(
+                events.iter().filter(|d| d["t"] == now - 3600.0).count(),
+                6501
+            );
+            assert_eq!(
+                events.iter().filter(|d| d["t"] == now - 86400.0).count(),
+                600
+            );
+            let series = h["series"].as_array().unwrap();
+            assert!(series
+                .windows(2)
+                .all(|w| w[0]["t"].as_f64() < w[1]["t"].as_f64()));
+            for age in [604800.0, 172800.0, 86400.0, 10.0] {
+                let point = series.iter().find(|p| p["t"] == now - age);
+                assert_eq!(point.is_some(), age <= hours * 3600.0);
+                if let Some(p) = point {
+                    assert_eq!(p["codex_server_pct"], 80.0);
+                    if age == 10.0 {
+                        assert_eq!(p["gemini_weekly_pct"], 62.5);
+                    }
+                }
+            }
+        }
+    };
+    check(&st, 0);
+    compact(st).await;
+    let mut st = dir.boot();
+    assert!(st.uncompacted_debits.is_empty());
+    check(&st, 0);
+    for (ticks, expected) in [(6_272_000..=6_272_000, 6600), (8_000_000..=8_000_100, 0)] {
+        let mut count = 0;
+        AppendOnlyStore::read_archived_debits_in_range(
+            &st.store.archive_dir,
+            &st.store.metrics.archive_blocks,
+            ticks,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, expected);
+    }
+    st.record_local_debit(now, pool, "gpt-5", 1000, 10.0, 700);
+    st.record_local_debit(now + 0.1, pool, "gpt-5", 1000, 10.0, 700);
+    check(&st, 1);
+    compact(st).await;
+    let st = dir.boot();
+    assert!(st.store.metrics.archive_blocks.len() >= 2);
+    check(&st, 1);
+}
+
+#[test]
+fn all_time_history_keeps_newest_events_even_for_unsorted_input() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    st.record_local_debit(10., PoolCode::Codex, "gpt-5", 1000, 10., 700);
+    let template = st.uncompacted_debits[0].clone();
+    for n in (2..=240_003).rev() {
+        st.uncompacted_debits
+            .push(crate::codec::ColumnarDebitRecord {
+                event_ordinal: template.event_ordinal + n,
+                ts_ds: template.ts_ds + n as i64,
+                ..template.clone()
+            });
+    }
+    let h = st
+        .history_snapshot(0.0, 30_000.)
+        .build_history_json()
+        .unwrap();
+    let bucket = h["bucket_events"].as_array().unwrap();
+    let recent = h["recent_debits"].as_array().unwrap();
+    assert_eq!(bucket.len(), 120_000);
+    assert_eq!(bucket.first().unwrap()["t"], 12010.4);
+    assert_eq!(recent.len(), 80);
+    assert_eq!(recent[0]["t"], 24010.3);
+    assert_eq!(bucket.last().unwrap()["t"], recent[0]["t"]);
+}
+
+#[tokio::test]
+async fn compaction_retains_two_weeks_hourly_samples_and_quiet_origin_floors() {
+    for with_debit in [true, false] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Codex;
+        for i in 1..=100 {
+            assert!(st.ingest_remote_envelope(
+                &wire_anchor("quiet", i, i as i64 * 250, 8_000_000),
+                3000.0
+            ));
+        }
+        let floor = wire_anchor("quiet", 100, 25000, 8_000_000);
+        for i in 101..=288 {
+            st.record_anchor(reading(pool, i as f64 * 25.0, 80.0), true, true);
+        }
+        let cutoff = 90_000.0;
+        for offset in [0.0, 25.0, 50.0, 14.0 * 86400.0] {
+            st.record_anchor(reading(pool, cutoff + offset, 79.0), true, true);
+        }
+        if with_debit {
+            st.record_local_debit(3000.0, pool, "gpt-5", 1000, 10.0, 700);
+        }
+        let result = compact(st).await;
+        // Keep the initial reading and metadata transition as well as hourly samples.
+        assert_eq!(result["storage"]["total_anchors_in_ram"], 10);
+        let mut st = dir.boot();
+        assert_eq!(st.persisted_anchors.len(), 10);
+        assert_eq!(
+            st.persisted_anchors
+                .iter()
+                .filter(|a| a.ts_sec >= cutoff)
+                .count(),
+            4
+        );
+        assert!(st
+            .persisted_anchors
+            .iter()
+            .any(|a| a.origin_node == "quiet" && a.source_version == Some((3, 100))));
+        assert_eq!(st.pools[0].rem_pct, Some(79.0));
+        let mut replay = floor;
+        replay.ts_ds = 20_000_000;
+        assert!(!st.ingest_remote_envelope(&replay, 2_000_000.0));
+        assert_eq!(st.pools[0].rem_pct, Some(79.0));
+    }
+}
+
+#[tokio::test]
 async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     use crate::codec::{E2eeCipher, WireDeltaState};
     use futures_util::{SinkExt, StreamExt};
@@ -566,6 +1122,7 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     let state = Arc::new(RwLock::new(node));
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown,
         state: state.clone(),
         config_path: PathBuf::new(),
@@ -816,16 +1373,19 @@ fn delayed_cloud_adjustments_respect_pool_window_and_threshold() {
     let pool = PoolCode::Codex;
     st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
     st.record_anchor(reading(pool, 1060.0, 79.7), false, true);
-    for (ts, source) in [(1000.0, pool), (1060.1, pool), (1030.0, PoolCode::Gemini)] {
-        st.apply_debit_to_ram(ts, "remote", false, source, "model", 5000, 0, 5000, 0, 1.0);
+    for (ts, source) in [
+        (999.9, pool),
+        (1000.0, pool),
+        (1060.1, pool),
+        (1030.0, PoolCode::Gemini),
+    ] {
+        st.apply_debit_to_ram(&synthetic_debit(ts, source, 5000), "remote", "model");
     }
-    assert_eq!(st.cloud_bursts[0].delta_pct, 0.30);
-    st.apply_debit_to_ram(
-        1060.0, "remote", false, pool, "model", 5000, 0, 5000, 0, 1.0,
-    );
-    assert_eq!(st.cloud_bursts[0].delta_pct, 0.25);
-    st.apply_debit_to_ram(1000.1, "remote", false, pool, "model", 1, 0, 1, 0, 1.0);
-    assert!(st.cloud_bursts.is_empty());
+    assert_eq!(st.cloud_bursts[0][0].delta_pct, 0.30);
+    st.apply_debit_to_ram(&synthetic_debit(1060.0, pool, 5000), "remote", "model");
+    assert_eq!(st.cloud_bursts[0][0].delta_pct, 0.25);
+    st.apply_debit_to_ram(&synthetic_debit(1000.1, pool, 1), "remote", "model");
+    assert!(st.cloud_bursts.iter().all(|q| q.is_empty()));
 }
 
 fn window_messages(tokens: u64, amount: i64, kappa: i64, server_rem_ubp: i64) -> [MeshEnvelope; 3] {
@@ -871,7 +1431,7 @@ async fn delayed_linked_debit_clears_provisional_cloud_rate_in_every_order() {
             }
         }
         let check = |st: &NodeState| {
-            assert!(st.cloud_bursts.is_empty(), "{order:?}");
+            assert!(st.cloud_bursts.iter().all(|q| q.is_empty()), "{order:?}");
             assert_eq!(
                 st.build_live_json(1060.0)["codex"]["rate_cloud"],
                 0.0,
@@ -1026,7 +1586,11 @@ async fn two_calibrated_peers_exchange_authoritative_curves_and_anchors() {
         assert!(left.ingest_remote_envelope(e, 1060.0));
     }
     for e in left.outbound_queue.iter().rev() {
-        assert!(right.ingest_remote_envelope(e, 1060.0));
+        let won = right.ingest_remote_envelope(e, 1060.0);
+        assert_eq!(
+            won,
+            !matches!(e.payload, WirePayload::AnchorResidual { .. })
+        );
     }
     let verify = |st: &NodeState| {
         let p = &st.fitter.profiles["gpt-5"];
@@ -1085,6 +1649,8 @@ async fn later_debits_survive_delayed_anchor_and_history_eviction() {
     let mut st = dir.boot();
     assert_eq!(st.pools[0].rem_pct, Some(79.99));
     st.record_anchor(reading(pool, 1070.0, 79.0), false, true);
+    assert_eq!(st.pools[0].rem_pct, Some(78.99));
+    st.record_anchor(reading(pool, 1070.1, 79.0), false, true);
     assert_eq!(st.pools[0].rem_pct, Some(79.0));
 }
 
@@ -1191,6 +1757,7 @@ async fn shutdown_waits_for_archive_cleanup_even_after_request_cancellation() {
         let state = Arc::new(RwLock::new(st));
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let ctx = ApiCtx {
+            history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             state: state.clone(),
             shutdown,
             config_path: PathBuf::new(),
@@ -1243,6 +1810,7 @@ async fn shutdown_drains_active_http_and_persists_every_admitted_debit() {
     let state = Arc::new(RwLock::new(dir.boot()));
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown: shutdown.clone(),
         state: state.clone(),
         config_path: PathBuf::new(),
@@ -1349,4 +1917,304 @@ async fn sender_stamps_anchor_time_on_curve_and_restores_local_frontier() {
         (10600, 2, 132)
     );
     assert_eq!(p.by_origin["local"].calibrated_until_ts_ds, 10600);
+}
+
+#[tokio::test]
+async fn legacy_versioned_remote_anchor_recovers_without_a_relay_budget() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let mut anchor = reading(PoolCode::Codex, 1000.0, 80.0);
+    anchor.origin_node = "peer".into();
+    anchor.source_version = Some((3, 10));
+    assert!(st.record_anchor(anchor, false, true));
+    assert!(st.ws_anchors[0].is_none());
+    compact(st).await;
+    let mut recovered = dir.boot();
+    assert_eq!(recovered.pools[0].rem_pct, Some(80.0));
+    assert!(recovered.ws_anchors[0].is_none());
+    assert!(!recovered.ingest_remote_envelope(&wire_anchor("peer", 9, 10_100, 7_900_000), 1010.0));
+}
+
+#[test]
+fn delayed_anchors_can_open_a_window_beyond_the_original_calibration_limit() {
+    let dir = TestDir::new();
+    let pool = PoolCode::Codex;
+    let mut st = dir.boot();
+    assert!(st.record_anchor(reading(pool, 1000.0, 80.0), false, true));
+    st.record_local_debit(8230.0, pool, "gpt-5", 100_000, 10.0, 700);
+    st.prune_rates(30.0 * 3600.0);
+    assert!(st.record_anchor(reading(pool, 8100.0, 79.8), false, true));
+    assert!(st.record_anchor(reading(pool, 8300.0, 79.6), false, true));
+    st.store.flush_wal().unwrap();
+    let live = st.fitter.clone();
+    drop(st);
+    let replay = dir.boot();
+    let p = &replay.fitter.profiles["gpt-5"];
+    assert_eq!((p.kappa_ubp_per_ktok, p.oos_windows), (132, 1));
+    assert_eq!(
+        replay.fitter.anchor_validation[0].signed_err_sum_ubp,
+        -10_500
+    );
+    assert_eq!(live, replay.fitter);
+}
+
+#[test]
+fn delayed_calibration_after_thirty_hours_matches_wal_recovery() {
+    let dir = TestDir::new();
+    let pool = PoolCode::Codex;
+    let mut st = dir.boot();
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    for ts in [1000.0, 1010.0, 8100.0, 8199.9] {
+        st.record_local_debit(ts, pool, "gpt-5", 25_000, 10.0, 700);
+    }
+    st.prune_rates(1000.0 + 30.0 * 3600.0);
+    st.record_anchor(reading(pool, 8199.9, 79.8), false, true);
+    st.store.flush_wal().unwrap();
+    let live = st.fitter.clone();
+    drop(st);
+    let recovered = dir.boot();
+    assert_eq!(
+        recovered.fitter.anchor_validation[0].signed_err_sum_ubp,
+        -12_875
+    );
+    assert_eq!(recovered.fitter.profiles["gpt-5"].oos_windows, 1);
+    assert_eq!(live, recovered.fitter);
+}
+
+#[tokio::test]
+async fn same_tick_calibration_converges_before_and_after_compaction() {
+    let pool = PoolCode::Codex;
+    for intervening in [true, false] {
+        let mut expected = None;
+        for [first, second] in [[79.8, 79.6], [79.6, 79.8]] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            assert!(st.record_anchor(reading(pool, 1000.0, 80.0), false, true));
+            let mut debit = synthetic_debit(1010.0, pool, 1000);
+            debit.equiv_out_tokens = 100_000;
+            if intervening {
+                assert!(st.record_anchor(reading(pool, 1060.0, first), false, true));
+            }
+            st.record_debit("local", "gpt-5", debit).unwrap();
+            if !intervening {
+                assert!(st.record_anchor(reading(pool, 1060.0, first), false, true));
+            }
+            assert_eq!(
+                st.record_anchor(reading(pool, 1060.0, second), false, true),
+                second < first
+            );
+            let check = |s: &NodeState| {
+                let p = &s.fitter.profiles["gpt-5"];
+                let (kappa, status, windows, cloud) = if intervening {
+                    (95, "prior", 0, 0.390_f64)
+                } else {
+                    (202, "calibrating", 1, 0.305_f64)
+                };
+                assert_eq!(s.pools[0].rem_pct.unwrap().to_bits(), 79.6_f64.to_bits());
+                assert_eq!(
+                    (p.kappa_ubp_per_ktok, p.status.as_str(), p.oos_windows),
+                    (kappa, status, windows)
+                );
+                assert_eq!(s.fitter.consensus_updates, windows);
+                assert_eq!(s.fitter.anchor_validation[0].windows, windows);
+                assert_eq!(
+                    s.fitter.anchor_validation[0].server_drop_sum_ubp,
+                    40_000 * windows
+                );
+                assert_eq!(s.cloud_bursts[0].len(), 1);
+                assert_eq!(s.cloud_bursts[0][0].delta_pct.to_bits(), cloud.to_bits());
+                (s.fitter.clone(), s.cloud_bursts.clone())
+            };
+            let live = check(&st);
+            assert_eq!(&live, expected.get_or_insert_with(|| live.clone()));
+            compact(st).await;
+            assert_eq!(live, check(&dir.boot()));
+        }
+    }
+}
+
+#[test]
+fn same_tick_flat_poll_preserves_frozen_input_and_can_reopen_for_a_later_tick() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    assert!(st.record_anchor(reading(pool, 1000.0, 80.0), false, true));
+    assert!(st.record_anchor(reading(pool, 1060.0, 80.0), false, true));
+    st.record_local_debit(1010.0, pool, "gpt-5", 50_000, 10.0, 700);
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.6), false, true));
+    assert_eq!(st.fitter.consensus_updates, 0);
+    assert_eq!(st.cloud_bursts[0][0].delta_pct, 0.3525);
+    st.record_local_debit(1020.0, pool, "gpt-5", 50_000, 10.0, 700);
+    let mut flat = reading(pool, 1060.0, 80.0);
+    flat.reset_ts_sec = 9000;
+    assert!(st.record_anchor(flat, false, true));
+    assert!(st.cloud_bursts[0].is_empty());
+    assert!(st.record_anchor(reading(pool, 1120.0, 79.8), false, true));
+    assert_eq!(st.fitter.anchor_validation[0].signed_err_sum_ubp, -10_500);
+    assert_eq!(st.fitter.profiles["gpt-5"].kappa_ubp_per_ktok, 132);
+}
+
+#[test]
+fn same_tick_replacements_carry_delayed_debits_across_the_burst_threshold() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    assert!(st.record_anchor(reading(pool, 1000.0, 80.0), false, true));
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.7), false, true));
+    // Zero-token debits still reduce unexplained burn. Neither an opening
+    // tick debit nor another pool's debit belongs to this cloud window.
+    for (ts, source, amount) in [
+        (1000.0, pool, 5000),
+        (1040.0, PoolCode::Gemini, 5000),
+        (1010.0, pool, 6000),
+    ] {
+        st.record_debit("remote", "gpt-5", synthetic_debit(ts, source, amount))
+            .unwrap();
+    }
+    assert!(st.cloud_bursts[0].is_empty());
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.69), false, true));
+    assert_eq!(
+        st.cloud_bursts[0][0].delta_pct.to_bits(),
+        0.25_f64.to_bits()
+    );
+    st.record_debit("remote", "gpt-5", synthetic_debit(1060.0, pool, 1000))
+        .unwrap();
+    assert!(st.cloud_bursts[0].is_empty());
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.6), false, true));
+    assert_eq!(st.cloud_bursts[0].len(), 1);
+    assert_eq!(
+        st.cloud_bursts[0][0].delta_pct.to_bits(),
+        0.33_f64.to_bits()
+    );
+}
+
+#[test]
+fn same_tick_rollback_restores_evicted_burst_and_isolates_full_pool_queues() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    let other = PoolCode::Gemini;
+    for i in 0..=65 {
+        let t = 1030.0 + 60.0 * i as f64;
+        assert!(st.record_anchor(reading(other, t, 80.0 - 0.5 * i as f64), false, true));
+    }
+    let untouched = st.cloud_bursts[1].clone();
+    assert_eq!(untouched.len(), 64);
+    for i in 0..=64 {
+        let t = 1000.0 + 60.0 * i as f64;
+        assert!(st.record_anchor(reading(pool, t, 80.0 - 0.5 * i as f64), false, true));
+    }
+    let before = st.cloud_bursts[0].clone();
+    assert_eq!(before.len(), 64);
+    let tick = 4900.0;
+    assert!(st.record_anchor(reading(pool, tick, 47.5), false, true));
+    assert_eq!(st.cloud_bursts[0].len(), 64);
+    assert_eq!(st.cloud_bursts[0][0], before[1]);
+    assert_eq!(st.cloud_bursts[1], untouched);
+    // A later reset wins the tick without producing a replacement burst.
+    let mut winner = reading(pool, tick, 99.0);
+    winner.reset_ts_sec = 9000;
+    assert!(st.record_anchor(winner, false, true));
+    assert_eq!(st.cloud_bursts[0], before);
+    assert_eq!(st.cloud_bursts[1], untouched);
+    let telemetry = st.build_node_telemetry_json(tick);
+    let bursts = telemetry["fitting"]["cloud_bursts"].as_array().unwrap();
+    assert_eq!(bursts.len(), 128);
+    assert!(bursts
+        .windows(2)
+        .all(|w| w[0]["t"].as_f64().unwrap() < w[1]["t"].as_f64().unwrap()));
+}
+
+#[tokio::test]
+async fn same_tick_replacement_preserves_later_steps_and_other_pools() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    let other = PoolCode::Gemini;
+    for (p, model) in [(pool, "gpt-5"), (other, "other")] {
+        st.record_anchor(reading(p, 1000.0, 80.0), false, true);
+        st.record_local_debit(1010.0, p, model, 100_000, 10.0, 700);
+    }
+    // Both pools produce a burst at the same wire tick. Only one is replaced.
+    st.record_anchor(reading(pool, 1060.01, 79.6), false, true);
+    st.record_anchor(reading(other, 1060.0, 79.6), false, true);
+    st.record_local_debit(1070.0, pool, "gpt-5", 20_000, 10.0, 700);
+    let before = st.fitter.clone();
+    let other_burst = st.cloud_bursts[1].clone();
+    compact(st).await;
+    let mut st = dir.boot();
+    assert!(st.record_anchor(reading(pool, 1060.04, 79.5), false, true));
+    let p = &st.fitter.profiles["gpt-5"];
+    let old = &before.profiles["gpt-5"];
+    assert_eq!((p.step_count, p.residual_samples), (2, 2));
+    assert_eq!(p.by_origin["local"].step_count, 2);
+    assert_eq!(p.abs_residual_sum_ubp, old.abs_residual_sum_ubp);
+    assert_eq!(st.fitter.residual_hist, before.residual_hist);
+    assert_eq!(st.fitter.consensus_updates, 2);
+    assert_eq!(st.fitter.profiles["other"], before.profiles["other"]);
+    assert_eq!(st.fitter.anchor_validation[1], before.anchor_validation[1]);
+    assert_eq!(
+        (p.kappa_weight, p.oos_windows, p.oos_server_sum_ubp),
+        (2, 1, 50_000)
+    );
+    assert_eq!(st.cloud_bursts[1], other_burst);
+    assert_eq!(st.cloud_bursts[0].len(), 1);
+    assert_eq!(st.cloud_bursts[0][0].delta_pct, 0.405);
+    let fit = st.fitter.clone();
+    let bursts = st.cloud_bursts.clone();
+    compact(st).await;
+    let st = dir.boot();
+    assert_eq!(st.fitter, fit);
+    assert_eq!(st.cloud_bursts, bursts);
+}
+
+#[test]
+fn same_tick_replacement_rechecks_peer_curve_and_dirty_gate() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+    st.record_anchor(reading(pool, 1060.0, 79.8), false, true);
+    for balance in [78.0, 77.0] {
+        assert!(st.record_anchor(reading(pool, 1060.0, balance), false, true));
+        assert_eq!(st.fitter.dirty_windows_rejected, 1);
+        assert_eq!(st.fitter.consensus_updates, 0);
+        assert_eq!(st.cloud_bursts[0].len(), 1);
+    }
+    let mut curve = remote_curve(1, 2, 300, 5);
+    curve.ts_ds = 10_600;
+    assert!(st.ingest_remote_envelope(&curve, 1060.0));
+    assert!(st.record_anchor(reading(pool, 1060.0, 76.0), false, true));
+    assert_eq!(st.fitter.dirty_windows_rejected, 0);
+    assert_eq!(st.fitter.anchor_validation[0], Default::default());
+    assert!(st.cloud_bursts.iter().all(|q| q.is_empty()));
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!(
+        (p.kappa_ubp_per_ktok, p.kappa_weight, p.oos_windows),
+        (300, 5, 0)
+    );
+}
+
+#[test]
+fn same_tick_replacement_keeps_an_intervening_authoritative_curve() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    let mut debit = remote_debit(1);
+    debit.ts_ds = 10_100;
+    assert!(st.ingest_remote_envelope(&debit, 1010.0));
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.8), false, true));
+    assert_eq!(st.fitter.consensus_updates, 1);
+    let mut curve = remote_curve(2, 1, 300, 5);
+    curve.ts_ds = 10_600;
+    assert!(st.ingest_remote_envelope(&curve, 1060.0));
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.6), false, true));
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!((p.kappa_ubp_per_ktok, p.kappa_weight), (300, 5));
+    assert!(!p.by_origin.contains_key("local"));
+    assert_eq!((p.step_count, p.residual_samples), (1, 1));
+    assert_eq!((p.oos_windows, st.fitter.consensus_updates), (0, 0));
+    assert_eq!(st.fitter.anchor_validation[0], Default::default());
 }

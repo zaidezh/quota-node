@@ -152,6 +152,16 @@ export interface I18nDict {
   colSamples: string;
   stateLocked: string;
   stateCalibrating: string;
+  statePrior: string;
+  stateMixed: string;
+  stateVerified: string;
+  stateDrifted: string;
+  anchorValidation: string;
+  oosMae: string;
+  relativeError: string;
+  anchorBias: string;
+  calibrationWindows: string;
+  soloMixed: string;
   meanDt: string;
   // Storage & IO Tab
   walWriteRate: string;
@@ -240,7 +250,7 @@ const ZH: I18nDict = {
   colRoute: "节点对",
   colTxRx: "发 / 收",
   colHdrPct: "包头占比",
-  medianErr: "均值误差",
+  medianErr: "步耗残差 MAE",
   focusNode: "聚焦节点",
   allNodes: "全网",
   ipcZeroPort: "IPC · 零端口",
@@ -320,6 +330,16 @@ const ZH: I18nDict = {
   colSamples: "样本",
   stateLocked: "已锁定",
   stateCalibrating: "校准中",
+  statePrior: "先验",
+  stateMixed: "混合",
+  stateVerified: "已验证",
+  stateDrifted: "已漂移",
+  anchorValidation: "官方锚点验证",
+  oosMae: "样本外 MAE",
+  relativeError: "相对误差",
+  anchorBias: "偏差",
+  calibrationWindows: "校准窗",
+  soloMixed: "单模型主导 / 混合",
   meanDt: "均值耗时",
   walWriteRate: "WAL 写入速率",
   kernelFsEvents: "内核文件事件",
@@ -425,7 +445,7 @@ const EN: I18nDict = {
   colRoute: "Route",
   colTxRx: "TX / RX",
   colHdrPct: "Hdr %",
-  medianErr: "Mean Error",
+  medianErr: "Step residual MAE",
   focusNode: "Focus Node",
   allNodes: "All",
   ipcZeroPort: "IPC · 0-Port",
@@ -504,7 +524,17 @@ const EN: I18nDict = {
   colKappa: "κ (bp/k)",
   colSamples: "N",
   stateLocked: "LOCKED",
-  stateCalibrating: "CALIB",
+  stateCalibrating: "Calibrating",
+  statePrior: "Prior",
+  stateMixed: "Mixed",
+  stateVerified: "Verified",
+  stateDrifted: "Drifted",
+  anchorValidation: "Official anchor validation",
+  oosMae: "OOS MAE",
+  relativeError: "Relative error",
+  anchorBias: "Bias",
+  calibrationWindows: "Windows",
+  soloMixed: "Solo / Mixed",
   meanDt: "MEAN Δt",
   walWriteRate: "WAL WRITE RATE",
   kernelFsEvents: "KERNEL FS EVENTS",

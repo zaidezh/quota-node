@@ -216,6 +216,7 @@ async fn main() {
     let mesh_ws_bind = cfg.mesh_ws_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
     let ctx = ApiCtx {
+        history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         state: shared.clone(),
         shutdown: shutdown.clone(),
         config_path: cfg_path,

@@ -24,6 +24,9 @@ pub struct QuotaPoolData {
     pub edge_color: String,
     pub accent: String,
     pub rem_pct: Option<f64>,
+    pub last_anchor_ts: Option<f64>,
+    pub last_anchor_rem_pct: Option<f64>,
+    pub est_uncertainty_pct: Option<f64>,
     pub sub_int_pct: Option<f64>,
     pub window_5h_pct: Option<f64>,
     pub in_flight: bool,
@@ -519,8 +522,11 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             edge_color: "#60A5FA".to_string(),
             accent: "#3B82F6".to_string(),
             rem_pct: as_f64(c.and_then(|x| x.get("rem_pct"))),
+            last_anchor_ts: as_f64(c.and_then(|x| x.get("last_anchor_ts"))),
+            last_anchor_rem_pct: as_f64(c.and_then(|x| x.get("last_anchor_rem_pct"))),
+            est_uncertainty_pct: as_f64(c.and_then(|x| x.get("est_uncertainty_pct"))),
             sub_int_pct: as_f64(c.and_then(|x| x.get("server_rem_int"))),
-            window_5h_pct: None,
+            window_5h_pct: as_f64(c.and_then(|x| x.get("window_5h_pct"))),
             in_flight: as_bool(c.and_then(|x| x.get("in_flight"))),
             peer_in_flight: as_bool(c.and_then(|x| x.get("peer_in_flight"))),
             active_count: c_loc,
@@ -570,6 +576,9 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 edge_color: "#34D399".to_string(),
                 accent: "#10B981".to_string(),
                 rem_pct: as_f64(g.and_then(|x| x.get("rem_pct"))),
+                last_anchor_ts: as_f64(g.and_then(|x| x.get("last_anchor_ts"))),
+                last_anchor_rem_pct: as_f64(g.and_then(|x| x.get("last_anchor_rem_pct"))),
+                est_uncertainty_pct: as_f64(g.and_then(|x| x.get("est_uncertainty_pct"))),
                 sub_int_pct: None,
                 window_5h_pct: g5,
                 in_flight: as_bool(g.and_then(|x| x.get("in_flight"))),
@@ -608,6 +617,9 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 edge_color: "#FBBF24".to_string(),
                 accent: "#F59E0B".to_string(),
                 rem_pct: as_f64(cl.and_then(|x| x.get("rem_pct"))),
+                last_anchor_ts: as_f64(cl.and_then(|x| x.get("last_anchor_ts"))),
+                last_anchor_rem_pct: as_f64(cl.and_then(|x| x.get("last_anchor_rem_pct"))),
+                est_uncertainty_pct: as_f64(cl.and_then(|x| x.get("est_uncertainty_pct"))),
                 sub_int_pct: None,
                 window_5h_pct: as_f64(cl.and_then(|x| x.get("window_5h_pct"))),
                 in_flight: as_bool(cl.and_then(|x| x.get("in_flight"))),
@@ -815,6 +827,24 @@ pub async fn trigger_force_refresh(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_anchor_fields_preserve_unknown_and_zero_across_the_bridge() {
+        let live = json!({
+            "codex": {"last_anchor_ts": 1000.1, "last_anchor_rem_pct": 68.0, "window_5h_pct": 82.5, "est_uncertainty_pct": 0.0},
+            "gemini": {"est_uncertainty_pct": 0.012},
+            "claude_agy": {}
+        });
+        let snap = parse_live_fast(&live, &UserConfig::default(), &CachedExtras::default());
+        let accounts = serde_json::to_value(snap.accounts).unwrap();
+        let codex = &accounts[0]["pools"][0];
+        assert_eq!(codex["window5hPct"], 82.5);
+        assert_eq!(codex["lastAnchorTs"], 1000.1);
+        assert_eq!(codex["lastAnchorRemPct"], 68.0);
+        assert_eq!(codex["estUncertaintyPct"], 0.0);
+        assert_eq!(accounts[1]["pools"][0]["estUncertaintyPct"], 0.012);
+        assert!(accounts[1]["pools"][1]["estUncertaintyPct"].is_null());
+    }
 
     #[test]
     fn flight_summaries_preserve_full_model_ids_for_aliases() {

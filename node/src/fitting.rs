@@ -9,7 +9,7 @@
 use crate::codec::ColumnarDebitRecord;
 use crate::codec::PoolCode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// 1 bp = 0.01% = 1000 ubp (micro-basis-points), so 100.00% = 10_000_000 ubp.
 pub const UBP_PER_BP: i64 = 1000;
@@ -135,6 +135,43 @@ impl IncarnationSteps {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchorValidationStats {
+    pub windows: u64,
+    pub abs_err_sum_ubp: u64,
+    pub signed_err_sum_ubp: i128,
+    pub server_drop_sum_ubp: u64,
+    pub recent_rel_err_permille: VecDeque<u32>,
+}
+
+fn push_error(recent: &mut VecDeque<u32>, error: u32, cap: usize) {
+    recent.push_back(error);
+    if recent.len() > cap {
+        recent.pop_front();
+    }
+}
+
+impl AnchorValidationStats {
+    fn record(&mut self, error: i64, drop: u64, permille: u32) {
+        self.windows = self.windows.saturating_add(1);
+        self.abs_err_sum_ubp = self.abs_err_sum_ubp.saturating_add(error.unsigned_abs());
+        self.signed_err_sum_ubp = self.signed_err_sum_ubp.saturating_add(i128::from(error));
+        self.server_drop_sum_ubp = self.server_drop_sum_ubp.saturating_add(drop);
+        push_error(&mut self.recent_rel_err_permille, permille, 12);
+    }
+
+    pub fn relative_error(&self) -> Option<f64> {
+        if self.windows == 0 {
+            return None;
+        }
+        let recent = &self.recent_rel_err_permille;
+        if recent.is_empty() {
+            return Some(self.abs_err_sum_ubp as f64 / self.server_drop_sum_ubp.max(1) as f64);
+        }
+        Some(recent.iter().map(|&v| f64::from(v)).sum::<f64>() / recent.len() as f64 / 1000.0)
+    }
+}
+
 /// CRDT-mergeable per-model profile (fixed-point integer arithmetic for bit-exact cross-OS determinism!)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelFitProfile {
@@ -166,7 +203,19 @@ pub struct ModelFitProfile {
     pub calibrated_until_ts_ds: i64,
     #[serde(default)]
     pub calibration_provisional: bool,
-    /// "calibrating" | "locked"
+    // Official-window evidence is local. QWIRE carries only the fitted curve.
+    #[serde(default)]
+    pub clean_solo_windows: u64,
+    #[serde(default)]
+    pub mixed_windows: u64,
+    #[serde(default)]
+    pub oos_windows: u64,
+    #[serde(default)]
+    pub oos_abs_err_sum_ubp: u64,
+    #[serde(default)]
+    pub oos_server_sum_ubp: u64,
+    #[serde(default)]
+    pub oos_recent_rel_err_permille: VecDeque<u32>,
     pub status: String,
     pub abs_residual_sum_ubp: u64,
     pub residual_samples: u64,
@@ -175,31 +224,30 @@ pub struct ModelFitProfile {
 impl ModelFitProfile {
     pub fn from_prior(model: &str, pool: PoolCode) -> Self {
         let low = model.to_lowercase();
-        let (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok, seeded) =
+        let (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok) =
             if low.contains("flash") || low.contains("mini") || low.contains("haiku") {
-                (0.150, 0.0053, 10.0, 0.045, false)
+                (0.150, 0.0053, 10.0, 0.045)
             } else if low.contains("opus") || low.contains("ultra") {
-                (1.100, 0.0180, 20.0, 0.175, false)
+                (1.100, 0.0180, 20.0, 0.175)
             } else if low.contains("sonnet") || low.contains("claude") {
-                (0.750, 0.0140, 16.0, 0.145, false)
+                (0.750, 0.0140, 16.0, 0.145)
             } else if low.contains("pro") || low.contains("high") || low.contains("o3") {
-                (0.550, 0.0110, 16.5, 0.115, false)
+                (0.550, 0.0110, 16.5, 0.115)
             } else {
                 // Unknown brand-new model: clean global median prior, zero manual maintenance!
-                (0.450, 0.0090, 15.0, 0.095, false)
+                (0.450, 0.0090, 15.0, 0.095)
             };
 
         let pre_u = (prefill_bp * UBP_PER_BP as f64).round() as i64;
         let dec_u = (decode_bps * UBP_PER_BP as f64).round() as i64;
         let dt_ds = (mean_dt * 10.0_f64).round() as u64;
         let kap_u = (kappa_bp_per_ktok * UBP_PER_BP as f64).round() as i64;
-        let init_n = if seeded { 4u64 } else { 2u64 };
 
         Self {
             model: model.to_string(),
             short_name: auto_short_model_name(model),
             pool,
-            prior_weight: init_n,
+            prior_weight: 2,
             prior_prefill_ubp: pre_u,
             prior_decode_ubp_per_s: dec_u,
             prior_dt_ds: dt_ds,
@@ -215,15 +263,36 @@ impl ModelFitProfile {
             kappa_ubp_per_ktok: kap_u,
             calibrated_until_ts_ds: 0,
             calibration_provisional: false,
-            kappa_weight: if seeded { 4 } else { 1 },
-            status: if seeded {
-                "locked".to_string()
-            } else {
-                "calibrating".to_string()
-            },
+            kappa_weight: 1,
+            clean_solo_windows: 0,
+            mixed_windows: 0,
+            oos_windows: 0,
+            oos_abs_err_sum_ubp: 0,
+            oos_server_sum_ubp: 0,
+            oos_recent_rel_err_permille: VecDeque::new(),
+            status: "prior".to_owned(),
             abs_residual_sum_ubp: 0,
             residual_samples: 0,
         }
+    }
+
+    fn recompute_status(&mut self) {
+        let recent = &self.oos_recent_rel_err_permille;
+        let enough = self.clean_solo_windows >= 3 && recent.len() >= 3;
+        let sum: u64 = recent.iter().rev().take(3).map(|&v| u64::from(v)).sum();
+        let status =
+            if self.kappa_weight <= 1 && self.clean_solo_windows == 0 && self.mixed_windows == 0 {
+                "prior"
+            } else if enough && sum > 3 * 350 {
+                "drifted"
+            } else if enough && sum <= 3 * 250 {
+                "verified"
+            } else if self.mixed_windows >= 2 && self.clean_solo_windows < 3 {
+                "mixed"
+            } else {
+                "calibrating"
+            };
+        status.clone_into(&mut self.status);
     }
 
     /// Bit-exact fixed-point prediction of total step cost (in ubp) given elapsed deciseconds
@@ -320,6 +389,12 @@ impl ModelFitProfile {
             !steps.recent.is_empty()
         });
         self.by_origin.insert(origin.to_owned(), combined);
+        self.select_calibration();
+        self.recompute_means();
+        true
+    }
+
+    fn select_calibration(&mut self) {
         // The local derivation is also a by_origin entry. Compare all origins
         // by the same key, with origin ID as the final deterministic tie break.
         if let Some((_, best)) = self
@@ -332,15 +407,8 @@ impl ModelFitProfile {
             self.calibration_provisional = best.calibration_provisional;
             self.kappa_weight = best.kappa_weight;
             self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
-            self.status = if self.kappa_weight >= 2 {
-                "locked"
-            } else {
-                "calibrating"
-            }
-            .to_owned();
         }
-        self.recompute_means();
-        true
+        self.recompute_status();
     }
 
     #[cfg(test)]
@@ -374,9 +442,6 @@ impl ModelFitProfile {
         self.prefill_ubp = (tot_pre / tot_n).clamp(10, 50_000) as i64;
         self.decode_ubp_per_s = (tot_dec / tot_n).clamp(1, 5_000) as i64;
         self.mean_dt_ds = (tot_dt / tot_n as u128).clamp(15, 900) as u64;
-        if self.step_count >= 5 && self.status == "calibrating" && self.kappa_weight >= 3 {
-            self.status = "locked".to_string();
-        }
     }
 }
 
@@ -446,10 +511,104 @@ pub fn auto_short_model_name(raw: &str) -> String {
     }
 }
 
+// Only fields written by a calibration window. Step evidence, residuals and
+// peer snapshots can all advance between two readings of the same tick.
+struct ModelCalibration {
+    kappa_ubp_per_ktok: i64,
+    kappa_weight: u64,
+    calibrated_until_ts_ds: i64,
+    calibration_provisional: bool,
+    clean_solo_windows: u64,
+    mixed_windows: u64,
+    oos_windows: u64,
+    oos_abs_err_sum_ubp: u64,
+    oos_server_sum_ubp: u64,
+    oos_recent_rel_err_permille: VecDeque<u32>,
+    status: String,
+    local: Option<(i64, bool, u64, i64)>,
+}
+
+impl ModelCalibration {
+    fn capture(p: &ModelFitProfile, origin: &str) -> Self {
+        Self {
+            kappa_ubp_per_ktok: p.kappa_ubp_per_ktok,
+            kappa_weight: p.kappa_weight,
+            calibrated_until_ts_ds: p.calibrated_until_ts_ds,
+            calibration_provisional: p.calibration_provisional,
+            clean_solo_windows: p.clean_solo_windows,
+            mixed_windows: p.mixed_windows,
+            oos_windows: p.oos_windows,
+            oos_abs_err_sum_ubp: p.oos_abs_err_sum_ubp,
+            oos_server_sum_ubp: p.oos_server_sum_ubp,
+            oos_recent_rel_err_permille: p.oos_recent_rel_err_permille.clone(),
+            status: p.status.clone(),
+            local: p.by_origin.get(origin).map(OriginFitStats::calibration),
+        }
+    }
+
+    fn restore(self, p: &mut ModelFitProfile, origin: &str, tick: i64) {
+        let Some(local) = p.by_origin.get_mut(origin) else {
+            return;
+        };
+        // Another pool may already have trained this model at a later tick.
+        if local.calibrated_until_ts_ds != tick {
+            return;
+        }
+        let (until, authoritative, weight, kappa) = self.local.unwrap_or((0, true, 0, 0));
+        local.calibrated_until_ts_ds = until;
+        local.calibration_provisional = !authoritative;
+        local.kappa_weight = weight;
+        local.kappa_ubp_per_ktok = kappa;
+        if self.local.is_none() && *local == OriginFitStats::default() {
+            p.by_origin.remove(origin);
+        }
+        p.kappa_ubp_per_ktok = self.kappa_ubp_per_ktok;
+        p.kappa_weight = self.kappa_weight;
+        p.calibrated_until_ts_ds = self.calibrated_until_ts_ds;
+        p.calibration_provisional = self.calibration_provisional;
+        p.clean_solo_windows = self.clean_solo_windows;
+        p.mixed_windows = self.mixed_windows;
+        p.oos_windows = self.oos_windows;
+        p.oos_abs_err_sum_ubp = self.oos_abs_err_sum_ubp;
+        p.oos_server_sum_ubp = self.oos_server_sum_ubp;
+        p.oos_recent_rel_err_permille = self.oos_recent_rel_err_permille;
+        p.status = self.status;
+        // Honor any peer curve that arrived after the superseded reading.
+        p.select_calibration();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WindowRollback {
+    models: Vec<(String, ModelCalibration)>,
+    validation: Option<AnchorValidationStats>,
+    rejected: bool,
+}
+
+impl WindowRollback {
+    pub fn calibrated_models(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|(name, _)| name.as_str())
+    }
+
+    pub fn restore(self, fitter: &mut ConsensusFitter, pool: PoolCode, origin: &str, tick: i64) {
+        if let Some(previous) = self.validation {
+            fitter.anchor_validation[pool as usize] = previous;
+        }
+        fitter.dirty_windows_rejected -= u64::from(self.rejected);
+        fitter.consensus_updates -= u64::from(!self.models.is_empty());
+        for (name, previous) in self.models {
+            if let Some(p) = fitter.profiles.get_mut(&name) {
+                previous.restore(p, origin, tick);
+            }
+        }
+    }
+}
+
 /// Multi-machine Causal-Complete Window Consensus Fitter
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConsensusFitter {
     pub profiles: HashMap<String, ModelFitProfile>,
+    pub anchor_validation: [AnchorValidationStats; 3],
     /// Residual histogram buckets (absolute residual in bp: [<0.02, 0.02-0.05, 0.05-0.1, 0.1-0.25, 0.25-0.5, >0.5])
     pub residual_hist: [u64; 6],
     /// Count of dirty windows rejected by Huber gate (unlinked cloud burn!)
@@ -472,6 +631,7 @@ impl Default for ConsensusFitter {
         }
         Self {
             profiles,
+            anchor_validation: Default::default(),
             residual_hist: [0; 6],
             dirty_windows_rejected: 0,
             consensus_updates: 0,
@@ -523,10 +683,10 @@ impl ConsensusFitter {
         self.residual_hist[b] = self.residual_hist[b].saturating_add(1);
     }
 
-    /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2]`:
-    /// - Input `model_ktok`: summed equiv_out_tokens / 1000 across ALL linked nodes in `[t1, t2]`
+    /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2)`.
+    /// - Input `model_ktok`: summed equiv_out_tokens / 1000 across all linked nodes in the interval
     /// - Input `delta_server_ubp`: official server quota drop in ubp (`>= 0`)
-    /// Returns cloud usage and the models calibrated by this window.
+    /// Returns cloud usage and the changes made by this window.
     /// - Uses Huber dirty-window gate to separate unlinked cloud burn from local+peer calibration!
     /// - Supports both 1D single-model clean windows AND multi-model concurrent Kaczmarz/RLS updates!
     pub fn reconcile_causal_window(
@@ -537,63 +697,87 @@ impl ConsensusFitter {
         anchor_ts_ds: i64,
         local_origin: &str,
         provisional: bool,
-    ) -> (i64, Vec<String>) {
+    ) -> (i64, WindowRollback) {
+        let mut rollback = WindowRollback::default();
         if delta_server_ubp <= 0 {
-            return (0, Vec::new());
+            return (0, rollback);
         }
         let mut pred_total_ubp = 0.0f64;
         let mut norm_sq = 0.0f64;
+        let mut total_ktok = 0.0;
+        let mut has_calibrating = false;
         let mut models: Vec<_> = model_ktok.iter().collect();
         models.sort_by_key(|(name, _)| *name);
         let mut pending = Vec::new();
+        let mut contaminated_for_oos = false;
         for (m, &ktok) in models {
-            if ktok <= 0.0 {
+            if !ktok.is_finite() || ktok <= 0.0 {
                 continue;
             }
             let prof = self.get_or_create(m, pool);
+            total_ktok += ktok;
+            has_calibrating |= matches!(prof.status.as_str(), "prior" | "calibrating");
             pred_total_ubp += (prof.kappa_ubp_per_ktok as f64) * ktok;
             norm_sq += ktok * ktok;
-            if ktok > 0.01 && anchor_ts_ds > prof.calibrated_until_ts_ds {
+            // Every prediction term can leak the target, even below the training cutoff.
+            if prof.calibrated_until_ts_ds >= anchor_ts_ds {
+                contaminated_for_oos = true;
+            } else if ktok > 0.01 {
                 pending.push((m, ktok));
             }
         }
 
         // Pure cloud activity (zero linked node tokens)
         if norm_sq < 1e-6 {
-            return (delta_server_ubp, Vec::new());
+            return (delta_server_ubp, rollback);
         }
 
         if pending.is_empty() {
-            return (0, Vec::new());
+            return (0, rollback);
         }
-        let err_ubp = delta_server_ubp as f64 - pred_total_ubp;
-        // Huber dirty-window gate: if server dropped > 1.8x predicted AND excess > 0.35% (35_000 ubp),
-        // an unlinked cloud/web device burned quota during this interval -> isolate cloud delta & do NOT corrupt kappa!
-        let has_calibrating = model_ktok.keys().any(|m| {
-            self.profiles
-                .get(m)
-                .map(|p| p.status == "calibrating")
-                .unwrap_or(true)
-        });
-
-        if !has_calibrating
-            && err_ubp > 35_000.0
-            && (delta_server_ubp as f64) > pred_total_ubp * 1.85
-        {
+        let oos_err = pred_total_ubp - delta_server_ubp as f64;
+        let err_ubp = -oos_err;
+        let (excess, ratio) = if has_calibrating {
+            (100_000.0, 4.0)
+        } else {
+            (35_000.0, 1.85)
+        };
+        if err_ubp > excess && delta_server_ubp as f64 > pred_total_ubp * ratio {
             self.dirty_windows_rejected += 1;
-            return (err_ubp.round() as i64, Vec::new());
+            rollback.rejected = true;
+            return (err_ubp.round() as i64, rollback);
         }
 
-        // Clean window (or new calibrating model): damped Kaczmarz / RLS projection update!
-        // Works seamlessly whether 1 model OR multiple concurrent models ran across N machines!
-        let mut calibrated = Vec::new();
+        // Score the frozen prediction against the official drop before any projection.
+        let drop = delta_server_ubp as u64;
+        let error = oos_err.round() as i64;
+        let permille = (oos_err.abs() * 1000.0 / delta_server_ubp as f64).round() as u32;
+        if !contaminated_for_oos {
+            rollback.validation = Some(self.anchor_validation[pool as usize].clone());
+            self.anchor_validation[pool as usize].record(error, drop, permille);
+        }
         let damping = 0.35f64;
         let reg = 0.5f64;
         for (m, ktok) in pending {
             let prof = self.get_or_create(m, pool);
+            rollback
+                .models
+                .push((m.clone(), ModelCalibration::capture(prof, local_origin)));
+            if !contaminated_for_oos {
+                if ktok / total_ktok >= 0.80 {
+                    prof.clean_solo_windows = prof.clean_solo_windows.saturating_add(1);
+                    prof.oos_windows = prof.oos_windows.saturating_add(1);
+                    prof.oos_abs_err_sum_ubp = prof
+                        .oos_abs_err_sum_ubp
+                        .saturating_add(error.unsigned_abs());
+                    prof.oos_server_sum_ubp = prof.oos_server_sum_ubp.saturating_add(drop);
+                    push_error(&mut prof.oos_recent_rel_err_permille, permille, 8);
+                } else {
+                    prof.mixed_windows = prof.mixed_windows.saturating_add(1);
+                }
+            }
             prof.calibrated_until_ts_ds = anchor_ts_ds;
             prof.calibration_provisional = provisional;
-            calibrated.push(m.clone());
             let step = damping * err_ubp * ktok / (norm_sq + reg);
             let next_k = (prof.kappa_ubp_per_ktok as f64 + step).clamp(15.0, 2500.0);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
@@ -603,9 +787,7 @@ impl ConsensusFitter {
             local.kappa_weight = prof.kappa_weight;
             local.calibrated_until_ts_ds = anchor_ts_ds;
             local.calibration_provisional = provisional;
-            if prof.kappa_weight >= 2 {
-                prof.status = "locked".to_string();
-            }
+            prof.recompute_status();
         }
         self.consensus_updates += 1;
         let cloud_residual = (delta_server_ubp as f64 - pred_total_ubp).max(0.0);
@@ -615,7 +797,7 @@ impl ConsensusFitter {
         } else {
             0
         };
-        (cloud_out, calibrated)
+        (cloud_out, rollback)
     }
 }
 
@@ -673,7 +855,120 @@ mod tests {
         }
         let k = fitter.profiles["gpt-7.0-nova"].kappa_ubp_per_ktok;
         assert!((k - 200).abs() <= 15, "Expected kappa ~200, got {}", k);
-        assert_eq!(fitter.profiles["gpt-7.0-nova"].status, "locked");
+        assert_eq!(fitter.profiles["gpt-7.0-nova"].status, "verified");
+    }
+
+    #[test]
+    fn five_calibrated_tokens_block_oos_but_allow_pending_training() {
+        let mut f = ConsensusFitter::default();
+        let pool = PoolCode::Codex;
+        f.get_or_create("peer", pool).calibrated_until_ts_ds = 10_600;
+        let usage = HashMap::from([("peer".into(), 0.005), ("gpt-5".into(), 100.0)]);
+        f.reconcile_causal_window(pool, &usage, 20_000, 10_600, "local", false);
+        let p = &f.profiles["gpt-5"];
+        assert_eq!((p.kappa_weight, p.calibrated_until_ts_ds), (2, 10_600));
+        assert_eq!(
+            (p.oos_windows, p.clean_solo_windows, p.mixed_windows),
+            (0, 0, 0)
+        );
+        assert_eq!(f.anchor_validation[0], AnchorValidationStats::default());
+    }
+
+    #[test]
+    fn official_errors_use_frozen_kappa_and_exclude_dirty_or_repeated_windows() {
+        let mut f = ConsensusFitter::default();
+        let pool = PoolCode::Codex;
+        let tokens = HashMap::from([("gpt-5".to_owned(), 100.0)]);
+        assert_eq!(f.profiles["gpt-5"].status, "prior");
+        let run = |f: &mut ConsensusFitter, ts, drop| {
+            f.reconcile_causal_window(pool, &tokens, drop, ts, "local", false)
+        };
+        assert_eq!(run(&mut f, 1, 110_000).0, 100_500);
+        assert_eq!(f.anchor_validation[0].windows, 0);
+        assert_eq!(f.profiles["gpt-5"].kappa_ubp_per_ktok, 95);
+        run(&mut f, 2, 20_000);
+        run(&mut f, 2, 20_000);
+        let p = &f.profiles["gpt-5"];
+        assert_eq!(p.status, "calibrating");
+        assert_eq!(p.kappa_ubp_per_ktok, 132);
+        assert_eq!(
+            (p.oos_windows, p.oos_abs_err_sum_ubp, p.oos_server_sum_ubp),
+            (1, 10_500, 20_000)
+        );
+        let stats = &f.anchor_validation[0];
+        assert_eq!((stats.windows, stats.signed_err_sum_ubp), (1, -10_500));
+        assert_eq!(stats.relative_error(), Some(0.525));
+        run(&mut f, 3, 10_000);
+        assert_eq!(f.anchor_validation[0].signed_err_sum_ubp, -7300);
+        assert_eq!(f.anchor_validation[0].abs_err_sum_ubp, 13700);
+        for ts in 4..=18 {
+            run(&mut f, ts, 12_100);
+        }
+        let p = &f.profiles["gpt-5"];
+        assert_eq!(p.status, "verified");
+        assert_eq!(p.oos_recent_rel_err_permille.len(), 8);
+        assert_eq!(f.anchor_validation[0].recent_rel_err_permille.len(), 12);
+        assert_eq!(f.anchor_validation[0].relative_error(), Some(0.0));
+        assert_eq!(run(&mut f, 19, 50_000).0, 37_900);
+        assert_eq!(f.dirty_windows_rejected, 2);
+        assert_eq!(f.anchor_validation[0].windows, 17);
+        assert_eq!(f.profiles["gpt-5"].oos_windows, 17);
+    }
+
+    #[test]
+    fn dominance_and_recent_error_thresholds_distinguish_all_states() {
+        let mut f = ConsensusFitter::default();
+        let pool = PoolCode::Gemini;
+        let window = |f: &mut ConsensusFitter, ts, share| {
+            let usage = HashMap::from([("alpha".into(), share), ("beta".into(), 100.0 - share)]);
+            f.reconcile_causal_window(pool, &usage, 9500, ts, "local", false);
+        };
+        for ts in 1..=5 {
+            window(&mut f, ts, 50.0);
+        }
+        let p = &f.profiles["alpha"];
+        assert_eq!((p.mixed_windows, p.oos_windows), (5, 0));
+        assert_eq!(p.status, "mixed");
+        // A snapshot with no calibration cannot turn a heavy local mixed fit into verification.
+        f.profiles.get_mut("alpha").unwrap().merge_origin_crdt(
+            "peer",
+            OriginFitStats {
+                step_count: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(f.profiles["alpha"].status, "mixed");
+        for ts in 6..=8 {
+            window(&mut f, ts, 80.0);
+        }
+        assert_eq!(f.anchor_validation[1].windows, 8);
+        assert_eq!(f.profiles["beta"].mixed_windows, 8);
+        assert_eq!(f.profiles["beta"].oos_windows, 0);
+        let p = f.profiles.get_mut("alpha").unwrap();
+        assert_eq!((p.clean_solo_windows, p.oos_windows), (3, 3));
+        assert_eq!(p.status, "verified");
+        for (error, expected) in [
+            (250, "verified"),
+            (251, "calibrating"),
+            (350, "calibrating"),
+            (351, "drifted"),
+        ] {
+            p.oos_recent_rel_err_permille = VecDeque::from([0, 0, error, error, error]);
+            p.recompute_status();
+            assert_eq!(p.status, expected);
+        }
+        let remote = OriginFitStats {
+            kappa_weight: 4,
+            calibrated_until_ts_ds: 100,
+            kappa_ubp_per_ktok: 99,
+            ..Default::default()
+        };
+        p.merge_origin_crdt("peer", remote.clone());
+        assert_eq!(p.status, "drifted");
+        let mut fresh = ModelFitProfile::from_prior("alpha", pool);
+        fresh.merge_origin_crdt("peer", remote);
+        assert_eq!(fresh.status, "calibrating");
+        assert_eq!(fresh.oos_windows, 0);
     }
 
     #[test]

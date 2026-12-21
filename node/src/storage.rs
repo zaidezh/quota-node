@@ -61,6 +61,12 @@ pub struct AnchorRecord {
     /// Legacy records without a version have no safe replay identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_version: Option<(u32, u64)>,
+    /// Remaining outbound hops after this relay. Zero also covers disabled forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ttl: Option<u8>,
+    /// A losing remote reading advances dedup only, even after an older poll is pruned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floor_only: bool,
     pub event_ordinal: u64,
     pub ts_sec: f64,
     pub pool: PoolCode,
@@ -96,6 +102,8 @@ pub struct ArchiveBlockInfo {
     pub file_name: String,
     pub day_tag: String,
     pub records: usize,
+    pub min_ts_ds: i64,
+    pub max_ts_ds: i64,
     pub compressed_bytes: u64,
     pub raw_json_est_bytes: u64,
     pub ratio: f64,
@@ -700,6 +708,41 @@ impl AppendOnlyStore {
         })
     }
 
+    /// Stream one block at a time so all-time queries never collect the full archive.
+    pub fn read_archived_debits_in_range(
+        archive_dir: &Path,
+        blocks: &[ArchiveBlockInfo],
+        ticks: std::ops::RangeInclusive<i64>,
+        mut visit: impl FnMut(&ColumnarDebitRecord) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for block in blocks {
+            if block.max_ts_ds < *ticks.start() || block.min_ts_ds > *ticks.end() {
+                continue;
+            }
+            let name = &block.file_name;
+            let records = File::open(archive_dir.join(name))
+                .and_then(|file| {
+                    let mut bytes = Vec::new();
+                    file.take(block.compressed_bytes.saturating_add(1))
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 != block.compressed_bytes {
+                        return Err(invalid("archive size changed"));
+                    }
+                    decompress_columnar_debits(&bytes)
+                })
+                .map_err(|e| format!("history archive {name}: {e}"))?;
+            if records.len() != block.records {
+                return Err(format!("history archive {name}: record count changed"));
+            }
+            for d in &records {
+                if ticks.contains(&d.ts_ds) {
+                    visit(d).map_err(|e| format!("history archive {name}: {e}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn cache_block(&mut self, info: ArchiveBlockInfo) {
         let m = &mut self.metrics;
         if let Some(index) = m
@@ -847,6 +890,8 @@ fn parse_body(
             let credits = read_svarint(b, &mut p)?;
             let origin_node = read_text(b, &mut p)?;
             WalEvent::Anchor(AnchorRecord {
+                relay_ttl: None,
+                floor_only: false,
                 source_version: None,
                 event_ordinal,
                 ts_sec: ts_ds as f64 / 10.0,
@@ -941,6 +986,8 @@ fn block_info(
         file_name,
         day_tag,
         records: records.len(),
+        min_ts_ds: records.iter().map(|r| r.ts_ds).min().unwrap_or(i64::MAX),
+        max_ts_ds: records.iter().map(|r| r.ts_ds).max().unwrap_or(i64::MIN),
         compressed_bytes: len as u64,
         raw_json_est_bytes,
         ratio: raw_json_est_bytes as f64 / len.max(1) as f64,
@@ -1096,6 +1143,20 @@ impl AppendOnlyStore {
         })
     }
 
+    pub fn compact_anchors_only(
+        &mut self,
+        interner: &StringInterner,
+        anchors: &[AnchorRecord],
+    ) -> io::Result<()> {
+        let empty = StagedArchive {
+            first_ord: 0,
+            max_archived_ord: 0,
+            chunks: vec![],
+        };
+        self.commit_prepared_block(empty, interner, anchors, &[])
+            .map(|_| ())
+    }
+
     pub fn commit_prepared_block(
         &mut self,
         prepared: StagedArchive,
@@ -1223,6 +1284,7 @@ mod tests {
         let mut int3 = StringInterner::new();
         let evs3 = store3.replay_all_ordered(&mut int3).unwrap().events;
         assert_eq!(evs3.len(), 2);
+        drop(store3);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1239,6 +1301,8 @@ mod tests {
             // Same decisecond timestamp: Anchor(80%) -> Debit(-0.02%) -> Anchor(79%) -> Debit(-0.03%)
             let o1 = store.alloc_ordinal();
             let a1 = AnchorRecord {
+                relay_ttl: None,
+                floor_only: false,
                 source_version: None,
                 event_ordinal: o1,
                 ts_sec: 1797791000.0,
@@ -1273,6 +1337,8 @@ mod tests {
 
             let o3 = store.alloc_ordinal();
             let a2 = AnchorRecord {
+                relay_ttl: None,
+                floor_only: false,
                 source_version: Some((u32::MAX, u64::MAX)),
                 event_ordinal: o3,
                 ts_sec: 1797791000.0,
@@ -1315,7 +1381,7 @@ mod tests {
                 .unwrap();
         }
 
-        // Restart & replay: must yield EXACTLY 4 events in EXACT ordinal order 1, 2, 3, 4 -> final balance 78.97%!
+        // The WAL preserves ordinal order even when the balance is independent of it.
         let mut store2 = AppendOnlyStore::open(&dir, 1005.0, true).unwrap();
         let mut int2 = StringInterner::new();
         let evs = store2.replay_all_ordered(&mut int2).unwrap().events;
@@ -1330,25 +1396,21 @@ mod tests {
             vec![1, 2, 3, 4],
             "Exact interleaved ordinal order must be preserved"
         );
-        let mut expected_anchors = anchors.iter();
-        let mut bal = 0.0f64;
-        for ev in evs {
-            match ev {
-                WalEvent::Curve(_) => unreachable!(),
-                WalEvent::Anchor(a) => {
-                    assert_eq!(Some(&a), expected_anchors.next());
-                    bal = a.rem_pct;
-                }
-                WalEvent::Archived(d) | WalEvent::Debit(d) => {
-                    bal -= d.actual_ubp as f64 / 100_000.0
-                }
-            }
-        }
-        assert!(expected_anchors.next().is_none());
-        assert!(
-            (bal - 78.97).abs() < 1e-6,
-            "Expected exact 78.97%, got {bal}"
-        );
+        let restored: Vec<_> = evs
+            .into_iter()
+            .filter_map(|event| match event {
+                WalEvent::Anchor(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored, anchors);
+        drop(store2);
+        let store = AppendOnlyStore::open(&dir, 1005.0, true).unwrap();
+        let mut state =
+            crate::state::NodeState::new(crate::config::NodeConfig::default(), store, 1005.0);
+        state.recover().unwrap();
+        assert_eq!(state.pools[0].rem_pct, Some(78.95));
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 

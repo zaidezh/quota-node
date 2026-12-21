@@ -1,15 +1,16 @@
 //! Hot In-Memory Telemetry State, Version-Vector Dedup, Anchor Lease & Live View Synthesizer
 //!
-//! 100% RAM-resident for sub-millisecond `/live`, `/history`, and `/api/node/telemetry` responses!
+//! Live telemetry stays in memory. History also reads overlapping archive blocks.
 
 use crate::codec::{ColumnarDebitRecord, MeshEnvelope, PoolCode, StringInterner, WirePayload};
 use crate::config::NodeConfig;
-use crate::fitting::{ConsensusFitter, OriginFitStats, UBP_PER_BP, UBP_PER_PCT};
-use crate::storage::{AnchorRecord, AppendOnlyStore, CurveRecord, WalEvent};
+use crate::fitting::{ConsensusFitter, OriginFitStats, WindowRollback, UBP_PER_BP, UBP_PER_PCT};
+use crate::storage::{AnchorRecord, AppendOnlyStore, ArchiveBlockInfo, CurveRecord, WalEvent};
 use chrono::{DateTime, Datelike, Months, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -41,6 +42,30 @@ pub struct PoolGauge {
     pub last_anchor_rem_pct: Option<f64>,
 }
 
+type AnchorRank<'a> = (i64, i64, Reverse<i64>, &'a str);
+
+impl AnchorRecord {
+    fn rank(&self) -> AnchorRank<'_> {
+        (
+            deciseconds(self.ts_sec),
+            self.reset_ts_sec,
+            Reverse((self.rem_pct * UBP_PER_PCT as f64).round() as i64),
+            &self.origin_node,
+        )
+    }
+}
+
+impl PoolGauge {
+    fn rank(&self) -> Option<AnchorRank<'_>> {
+        Some((
+            deciseconds(self.last_anchor_ts),
+            self.reset_ts_sec,
+            Reverse((self.last_anchor_rem_pct? * UBP_PER_PCT as f64).round() as i64),
+            &self.last_anchor_origin,
+        ))
+    }
+}
+
 impl Default for PoolGauge {
     fn default() -> Self {
         Self {
@@ -69,7 +94,7 @@ struct PendingBalance {
 
 impl PendingBalance {
     fn debit(&mut self, gauge: &mut PoolGauge, ts_ds: i64, amount: i64) {
-        // Within a wire decisecond, WAL ordinal order decides coverage.
+        // An anchor covers only earlier wire deciseconds, in either arrival order.
         let anchor_ds = deciseconds(gauge.last_anchor_ts);
         if gauge.last_anchor_rem_pct.is_some() && ts_ds < anchor_ds {
             return;
@@ -81,21 +106,12 @@ impl PendingBalance {
         }
     }
 
-    fn anchor(&mut self, gauge: &PoolGauge, anchor: &AnchorRecord) -> f64 {
+    fn anchor(&mut self, anchor: &AnchorRecord) -> f64 {
         let anchor_ds = deciseconds(anchor.ts_sec);
-        // A reconnect (including an older peer minting a new sequence) is
-        // not a new coverage boundary. Compare at the wire's precision.
-        if anchor_ds == deciseconds(gauge.last_anchor_ts)
-            && gauge.last_anchor_rem_pct.is_some_and(|last| {
-                (last * UBP_PER_PCT as f64).round() == (anchor.rem_pct * UBP_PER_PCT as f64).round()
-            })
-        {
-            return self.remaining(anchor.rem_pct);
-        }
         while self
             .by_time
             .first_key_value()
-            .is_some_and(|(&ts, _)| ts <= anchor_ds)
+            .is_some_and(|(&ts, _)| ts < anchor_ds)
         {
             self.total -= self.by_time.pop_first().unwrap().1;
         }
@@ -103,12 +119,15 @@ impl PendingBalance {
     }
 
     fn remaining(&self, base: f64) -> f64 {
+        let base = (base * UBP_PER_PCT as f64).round() / UBP_PER_PCT as f64;
         (base - self.total as f64 / UBP_PER_PCT as f64).clamp(0.0, 100.0)
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DebitRow {
+    #[serde(default)]
+    pub event_ordinal: u64,
     pub ts: String,
     pub t: f64,
     pub origin_node: String,
@@ -123,9 +142,38 @@ pub struct DebitRow {
     pub elapsed_sec: f64,
 }
 
-const MIN_CLOUD_UBP: i64 = 25_000;
+impl DebitRow {
+    fn from_record(d: &ColumnarDebitRecord, origin: &str, model: &str, is_local: bool) -> Self {
+        let t = d.ts_ds as f64 / 10.0;
+        Self {
+            event_ordinal: d.event_ordinal,
+            ts: DateTime::from_timestamp(t as i64, 0)
+                .map(|v| v.to_rfc3339())
+                .unwrap_or_default(),
+            t,
+            origin_node: origin.to_owned(),
+            is_local,
+            pool: d.pool,
+            channel: if d.pool == PoolCode::Codex {
+                "codex"
+            } else {
+                "agy"
+            }
+            .to_owned(),
+            model: model.to_owned(),
+            delta_bp: d.actual_ubp as f64 / UBP_PER_BP as f64,
+            pred_bp: d.pred_ubp as f64 / UBP_PER_BP as f64,
+            residual_bp: d.actual_ubp.saturating_sub(d.pred_ubp) as f64 / UBP_PER_BP as f64,
+            equiv_out_tokens: d.equiv_out_tokens,
+            elapsed_sec: d.elapsed_ds as f64 / 10.0,
+        }
+    }
+}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+const MIN_CLOUD_UBP: i64 = 25_000;
+const MAX_CLOUD_BURSTS: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CloudBurst {
     // The displayed duration is clamped, so it cannot recover the window start.
     #[serde(skip)]
@@ -134,6 +182,18 @@ pub struct CloudBurst {
     pub pool: PoolCode,
     pub delta_pct: f64,
     pub duration_sec: f64,
+}
+
+impl CloudBurst {
+    fn apply_delayed_debit(&mut self, ts: i64, amount: i64) -> bool {
+        if ts <= deciseconds(self.window_start_ts) || ts > deciseconds(self.t) {
+            return true;
+        }
+        let unexplained = (self.delta_pct * UBP_PER_PCT as f64).round() as i64;
+        let remaining = unexplained.saturating_sub(amount);
+        self.delta_pct = remaining as f64 / UBP_PER_PCT as f64;
+        remaining >= MIN_CLOUD_UBP
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -383,8 +443,10 @@ struct SeqWindow {
 }
 
 impl OriginDedupState {
-    fn stale_anchor(&self, pool: PoolCode, version: (u32, u64)) -> bool {
-        self.anchor_versions[pool as usize].is_some_and(|last| version <= last)
+    fn stale_anchor(&self, pool: PoolCode, version: (u32, u64), wins_tie: bool) -> bool {
+        // A reordered reading in the same wire tick can win without lowering the version floor.
+        self.anchor_versions[pool as usize]
+            .is_some_and(|last| version == last || (version < last && !wins_tie))
     }
 
     /// Returns true if `(incarnation, seq)` is fresh (restart-safe + tolerant to 128-packet reordering!)
@@ -466,6 +528,7 @@ impl DebitTotals {
 }
 
 const MINUTE_DS: i64 = 600;
+const CALIBRATION_LIMIT_SEC: f64 = 7200.0;
 
 #[derive(Default)]
 struct PoolBucket {
@@ -473,6 +536,88 @@ struct PoolBucket {
     // Only the boundary minutes and the seven-second checkout tail require
     // decisecond precision. Entire interior minutes use one subtotal each.
     times: BTreeMap<i64, DebitTotals>,
+}
+
+// Rate retention and calibration have different lifetimes. Keep wire precision
+// until the closing tick is known, then retain just one subtotal per model.
+#[derive(Default)]
+struct CalibrationTokens(BTreeMap<(i64, u16), u128>);
+
+impl CalibrationTokens {
+    fn add(&mut self, tick: i64, model: u16, amount: u128) {
+        *self.0.entry((tick, model)).or_default() += amount;
+    }
+
+    fn prune(&mut self, cutoff_min: i64, opening: Option<i64>) {
+        // A delayed anchor can open another valid window arbitrarily far
+        // beyond the current one. Only close() may consume protected ticks.
+        let keep_from = opening
+            .map(|ts| cutoff_min.min(ts.div_euclid(MINUTE_DS)))
+            .unwrap_or(cutoff_min)
+            .saturating_mul(MINUTE_DS);
+        while self
+            .0
+            .first_key_value()
+            .is_some_and(|(&(ts, _), _)| ts < keep_from)
+        {
+            self.0.pop_first();
+        }
+    }
+
+    fn close(&mut self, start: i64, end: i64) -> HashMap<u16, u128> {
+        let mut totals = HashMap::new();
+        while self
+            .0
+            .first_key_value()
+            .is_some_and(|(&(ts, _), _)| ts < end)
+        {
+            let ((ts, model), amount) = self.0.pop_first().unwrap();
+            if ts >= start {
+                *totals.entry(model).or_default() += amount;
+            }
+        }
+        totals
+    }
+}
+
+#[test]
+fn calibration_retention_is_inclusive_and_advancing_consumes_only_earlier_ticks() {
+    let mut tokens = CalibrationTokens::default();
+    let start = 10_000_i64;
+    let opening_min = start.div_euclid(MINUTE_DS) * MINUTE_DS;
+    let limit = start + (CALIBRATION_LIMIT_SEC * 10.0) as i64;
+    for ts in [
+        opening_min - 1,
+        opening_min,
+        start,
+        limit - 1,
+        limit,
+        limit + 1,
+        200_000,
+    ] {
+        tokens.add(ts, 1, 10);
+    }
+    tokens.prune(300, Some(start));
+    assert_eq!(tokens.0.keys().next(), Some(&(opening_min, 1)));
+    assert_eq!(tokens.close(start, limit), HashMap::from([(1, 20)]));
+    assert_eq!(
+        tokens.0,
+        BTreeMap::from([((limit, 1), 10), ((limit + 1, 1), 10), ((200_000, 1), 10)])
+    );
+    tokens.prune(300, Some(200_000));
+    assert_eq!(tokens.0, BTreeMap::from([((200_000, 1), 10)]));
+}
+
+struct SameTickCalRollback {
+    anchor_ts_ds: i64,
+    previous: Option<(f64, f64)>,
+    // Keep exact totals for reopening a flat window, separate from the
+    // immutable inputs used for every calibration at this tick.
+    reopen_tokens: HashMap<u16, u128>,
+    window_model_ktok: HashMap<String, f64>,
+    post_anchor_debit_ubp: i64,
+    fit: WindowRollback,
+    evicted_burst: Option<CloudBurst>,
 }
 
 pub struct NodeState {
@@ -497,6 +642,10 @@ pub struct NodeState {
     pub node_watermarks: HashMap<String, f64>,
     pub pools: [PoolGauge; 3],
     calibration: [Option<(f64, f64)>; 3],
+    calibration_tokens: [CalibrationTokens; 3],
+    last_same_tick_cal: [Option<SameTickCalRollback>; 3],
+    // Rebuilt in ordinal order, including debits that have already been archived.
+    anchor_boundaries: HashSet<u64>,
     pub local_flights: Vec<ActiveFlight>,
     last_flight_snapshot: f64,
     pub remote_flights: HashMap<String, Vec<ActiveFlight>>,
@@ -506,7 +655,7 @@ pub struct NodeState {
     /// Persisted anchors retained for atomic WAL rewrite during compaction
     pub persisted_anchors: Vec<AnchorRecord>,
     pub series: VecDeque<Value>,
-    pub cloud_bursts: VecDeque<CloudBurst>,
+    pub cloud_bursts: [VecDeque<CloudBurst>; 3],
     pub codec_stats: CodecTelemetry,
     traffic: TrafficLedger,
     pub link_stats: HashMap<String, LinkLiveStats>,
@@ -559,6 +708,9 @@ impl NodeState {
             dedup_table: HashMap::new(),
             node_watermarks: HashMap::new(),
             calibration: [None; 3],
+            calibration_tokens: Default::default(),
+            last_same_tick_cal: Default::default(),
+            anchor_boundaries: HashSet::new(),
             pools: [
                 PoolGauge::default(),
                 PoolGauge::default(),
@@ -571,7 +723,7 @@ impl NodeState {
             uncompacted_debits: Vec::with_capacity(1024),
             persisted_anchors: Vec::with_capacity(256),
             series: VecDeque::with_capacity(8192),
-            cloud_bursts: VecDeque::with_capacity(128),
+            cloud_bursts: Default::default(),
             codec_stats: CodecTelemetry::default(),
             traffic: TrafficLedger::default(),
             link_stats,
@@ -753,10 +905,12 @@ impl NodeState {
 
     pub fn prune_rates(&mut self, now: f64) {
         let cutoff = ((now - 25.0 * 3600.0) / 60.0).floor() as i64;
-        for buckets in &mut self.rolling {
+        for (idx, buckets) in self.rolling.iter_mut().enumerate() {
             while buckets.first_key_value().is_some_and(|(&t, _)| t < cutoff) {
                 buckets.pop_first();
             }
+            self.calibration_tokens[idx]
+                .prune(cutoff, self.calibration[idx].map(|(t, _)| deciseconds(t)));
         }
     }
 
@@ -789,18 +943,7 @@ impl NodeState {
         };
         self.fitter
             .observe_step_and_record_residual(&origin, &model, d);
-        self.apply_debit_to_ram(
-            d.ts_ds as f64 / 10.0,
-            &origin,
-            origin == self.config.node_id,
-            d.pool,
-            &model,
-            d.actual_ubp,
-            d.pred_ubp,
-            d.actual_ubp.saturating_sub(d.pred_ubp),
-            d.equiv_out_tokens,
-            d.elapsed_ds as f64 / 10.0,
-        );
+        self.apply_debit_to_ram(d, &origin, &model);
     }
 
     pub fn record_debit(
@@ -903,22 +1046,14 @@ impl NodeState {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_debit_to_ram(
-        &mut self,
-        t: f64,
-        origin_node: &str,
-        is_local: bool,
-        pool: PoolCode,
-        model: &str,
-        actual_ubp: i64,
-        pred_ubp: i64,
-        residual_ubp: i64,
-        equiv_out_tokens: u64,
-        elapsed_sec: f64,
-    ) {
-        let ts = deciseconds(t);
-        let bucket = self.rolling[pool as usize]
+    pub fn apply_debit_to_ram(&mut self, debit: &ColumnarDebitRecord, origin: &str, model: &str) {
+        let ts = debit.ts_ds;
+        let t = ts as f64 / 10.0;
+        let pool = debit.pool;
+        let actual_ubp = debit.actual_ubp;
+        let is_local = origin == self.config.node_id;
+        let idx = pool as usize;
+        let bucket = self.rolling[idx]
             .entry(ts.div_euclid(MINUTE_DS))
             .or_default();
         bucket.total.add(is_local, actual_ubp);
@@ -927,42 +1062,31 @@ impl NodeState {
             .entry(ts)
             .or_default()
             .add(is_local, actual_ubp);
-        let delta_bp = actual_ubp as f64 / UBP_PER_BP as f64;
-        let g = &mut self.pools[pool as usize];
-        self.pending_balance[pool as usize].debit(g, ts, actual_ubp);
-        // A linked debit can arrive after its anchor, including during replay.
-        self.cloud_bursts.retain_mut(|burst| {
-            if burst.pool != pool || t <= burst.window_start_ts || t > burst.t {
-                return true;
+        if debit.equiv_out_tokens > 0 {
+            let amount = u128::from(debit.equiv_out_tokens);
+            if self.calibration[idx].is_none_or(|(t, _)| ts >= deciseconds(t)) {
+                self.calibration_tokens[idx].add(ts, debit.model_id, amount);
+            } else if let Some(last) = &mut self.last_same_tick_cal[idx] {
+                // Only a flat replacement can return this debit to a future window.
+                if last.previous.is_some_and(|(t, _)| ts >= deciseconds(t)) {
+                    *last.reopen_tokens.entry(debit.model_id).or_default() += amount;
+                }
             }
-            let unexplained_ubp = (burst.delta_pct * UBP_PER_PCT as f64).round() as i64;
-            let remaining = unexplained_ubp.saturating_sub(actual_ubp);
-            burst.delta_pct = remaining as f64 / UBP_PER_PCT as f64;
-            remaining >= MIN_CLOUD_UBP
-        });
-        let ts_iso = chrono::DateTime::from_timestamp(t as i64, 0)
-            .map(|d| d.to_rfc3339())
-            .unwrap_or_default();
-        self.debits.push_back(DebitRow {
-            ts: ts_iso,
-            t,
-            origin_node: origin_node.to_string(),
-            is_local,
-            pool,
-            channel: if pool == PoolCode::Codex {
-                "codex".to_string()
+        }
+        self.pending_balance[idx].debit(&mut self.pools[idx], ts, actual_ubp);
+        self.apply_delayed_cloud_debit(idx, ts, actual_ubp);
+        // Keep the newest timestamps. Ordered appends and stale backfills are O(1).
+        if self.debits.len() < 6000 || t >= self.debits[0].t {
+            if self.debits.len() == 6000 {
+                self.debits.pop_front();
+            }
+            let row = DebitRow::from_record(debit, origin, model, is_local);
+            if self.debits.back().is_none_or(|last| last.t <= t) {
+                self.debits.push_back(row);
             } else {
-                "agy".to_string()
-            },
-            model: model.to_string(),
-            delta_bp,
-            pred_bp: pred_ubp as f64 / UBP_PER_BP as f64,
-            residual_bp: residual_ubp as f64 / UBP_PER_BP as f64,
-            equiv_out_tokens,
-            elapsed_sec,
-        });
-        while self.debits.len() > 6000 {
-            self.debits.pop_front();
+                let i = self.debits.partition_point(|d| d.t <= t);
+                self.debits.insert(i, row);
+            }
         }
         self.push_series_point(
             t,
@@ -975,9 +1099,41 @@ impl NodeState {
         self.store.metrics.total_debits_in_ram = self.debits.len();
     }
 
+    fn apply_delayed_cloud_debit(&mut self, idx: usize, ts: i64, amount: i64) {
+        let Some(last) = &mut self.last_same_tick_cal[idx] else {
+            return;
+        };
+        if ts > last.anchor_ts_ds {
+            return;
+        }
+        // Even a reading below the burst threshold may be superseded.
+        if last.previous.is_some_and(|(t, _)| ts > deciseconds(t)) {
+            last.post_anchor_debit_ubp = last.post_anchor_debit_ubp.saturating_add(amount);
+        }
+        let bursts = &mut self.cloud_bursts[idx];
+        bursts.retain_mut(|burst| burst.apply_delayed_debit(ts, amount));
+        // Keep the displaced burst current until the tick commits. If the
+        // debit freed a slot, it already fits in the visible history again.
+        if let Some(mut old) = last.evicted_burst.take() {
+            if !old.apply_delayed_debit(ts, amount) {
+                return;
+            }
+            if bursts.len() < MAX_CLOUD_BURSTS {
+                bursts.push_front(old);
+            } else {
+                last.evicted_burst = Some(old);
+            }
+        }
+    }
+
     /// Every accepted reading advances the lease and is durable, even after a debit at the same balance.
     /// Returns `true` if the anchor was accepted and applied.
-    pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) -> bool {
+    pub fn record_anchor(
+        &mut self,
+        mut anchor: AnchorRecord,
+        broadcast: bool,
+        persist: bool,
+    ) -> bool {
         if self.shutting_down || (persist && !self.store.writable()) {
             return false;
         }
@@ -989,8 +1145,14 @@ impl NodeState {
         {
             return false;
         }
+        let rank = anchor.rank();
+        let anchor_ds = rank.0;
+        let current = self.pools[idx].rank();
+        let wins_tie = current.is_some_and(|last| anchor_ds == last.0 && rank > last);
+        let loses = anchor.floor_only || current.is_some_and(|last| rank <= last);
         if !persist {
             self.persisted_anchors.push(anchor.clone());
+            self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
         }
         // Rebuild and enforce the per-pool version floor before timestamp checks so
         // timestamp-stale anchors cannot bypass dedup or trigger repeated relaying.
@@ -1002,101 +1164,49 @@ impl NodeState {
                 .dedup_table
                 .entry(anchor.origin_node.clone())
                 .or_default();
-            if origin.stale_anchor(anchor.pool, version) {
+            if origin.stale_anchor(anchor.pool, version, wins_tie) {
                 return false;
             }
-            origin.anchor_versions[idx] = Some(version);
-        }
-        if anchor.ts_sec < self.pools[idx].last_anchor_ts {
-            return false;
-        }
-        // The display/lease watermark advances on every accepted reading. Keep a
-        // separate causal boundary so unchanged polls cannot consume observations.
-        let (prev_t, prev_rem) = match self.calibration[idx] {
-            Some((t, r)) => (t, Some(r)),
-            None => (anchor.ts_sec, None),
-        };
-        if prev_rem.is_none_or(|r| {
-            anchor.rem_pct > r || (anchor.ts_sec - prev_t >= 45.0 && r - anchor.rem_pct > 0.08)
-        }) {
-            self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct));
-        }
-        if let Some(pr) = prev_rem {
-            let dt = anchor.ts_sec - prev_t;
-            let drop_pct = pr - anchor.rem_pct;
-            if dt >= 45.0 && dt < 7200.0 && drop_pct > 0.08 {
-                let mut model_ktok: HashMap<String, f64> = HashMap::new();
-                for d in self.debits.iter().rev() {
-                    if d.t <= prev_t {
-                        continue;
-                    }
-                    if d.pool == anchor.pool && d.t <= anchor.ts_sec {
-                        *model_ktok.entry(d.model.clone()).or_insert(0.0) +=
-                            d.equiv_out_tokens as f64 / 1000.0;
-                    }
-                }
-                let delta_server_ubp = (drop_pct * UBP_PER_PCT as f64).round() as i64;
-                let anchor_ts_ds = deciseconds(anchor.ts_sec);
-                let (cloud_ubp, calibrated) = self.fitter.reconcile_causal_window(
-                    anchor.pool,
-                    &model_ktok,
-                    delta_server_ubp,
-                    anchor_ts_ds,
-                    &self.config.node_id,
-                    anchor.origin_node != self.config.node_id,
-                );
-                for model in calibrated {
-                    if persist {
-                        self.broadcast_curve(&model);
-                    }
-                }
-                if cloud_ubp > MIN_CLOUD_UBP {
-                    self.cloud_bursts.push_back(CloudBurst {
-                        window_start_ts: prev_t,
-                        t: anchor.ts_sec,
-                        pool: anchor.pool,
-                        delta_pct: cloud_ubp as f64 / UBP_PER_PCT as f64,
-                        duration_sec: dt.clamp(120.0, 1200.0),
-                    });
-                    while self.cloud_bursts.len() > 64 {
-                        self.cloud_bursts.pop_front();
-                    }
-                }
+            origin.anchor_versions[idx] = origin.anchor_versions[idx].max(Some(version));
+            if persist && loses {
+                anchor.floor_only = true;
+                self.persist_anchor(&mut anchor);
             }
         }
+        if loses {
+            return false;
+        }
+        let advances_calibration = self.calibrate_anchor(&anchor, anchor_ds, persist);
 
-        let g = &mut self.pools[idx];
-        g.rem_pct = Some(self.pending_balance[idx].anchor(g, &anchor));
-        if anchor.server_rem_int.is_some() {
-            g.server_rem_int = anchor.server_rem_int;
-        }
-        if anchor.window_5h_pct.is_some() {
-            g.window_5h_pct = anchor.window_5h_pct;
-        }
-        if anchor.reset_time.is_some() {
-            g.reset_time = anchor.reset_time.clone();
-        }
-        if anchor.reset_ts_sec > 0 {
-            g.reset_ts_sec = anchor.reset_ts_sec;
-        }
-        if anchor.credits.is_some() {
-            g.credits = anchor.credits;
-        }
-        g.last_anchor_ts = anchor.ts_sec;
-        g.last_anchor_origin = anchor.origin_node.clone();
-        g.last_anchor_rem_pct = Some(anchor.rem_pct);
+        let pending = &mut self.pending_balance[idx];
+        let covers_debits = pending
+            .by_time
+            .first_key_value()
+            .is_some_and(|(&ts, _)| ts <= anchor_ds);
+        // Apply the entire winning sample, including absent fields. A loser
+        // arriving first must not supply metadata to the winner.
+        self.pools[idx] = PoolGauge {
+            rem_pct: Some(pending.anchor(&anchor)),
+            server_rem_int: anchor.server_rem_int,
+            window_5h_pct: anchor.window_5h_pct,
+            reset_time: anchor.reset_time.clone(),
+            reset_ts_sec: anchor.reset_ts_sec,
+            credits: anchor.credits,
+            last_anchor_ts: anchor.ts_sec,
+            last_anchor_origin: anchor.origin_node.clone(),
+            last_anchor_rem_pct: Some(anchor.rem_pct),
+        };
 
-        if broadcast {
+        let local = anchor.origin_node == self.config.node_id;
+        if broadcast && local {
             anchor.source_version = Some((self.incarnation, self.next_seq()));
         }
         if persist {
-            if anchor.event_ordinal == 0 {
-                anchor.event_ordinal = self.store.alloc_ordinal();
-            }
-            self.store.stage_anchor(&anchor);
-            self.persisted_anchors.push(anchor.clone());
+            self.persist_anchor(&mut anchor);
         }
-        self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
+        if advances_calibration || covers_debits {
+            self.anchor_boundaries.insert(anchor.event_ordinal);
+        }
         self.push_series_point(
             anchor.ts_sec,
             if anchor.pool == PoolCode::Codex {
@@ -1108,16 +1218,20 @@ impl NodeState {
 
         // Never manufacture a local version for a remote or legacy reading.
         self.ws_anchors[idx] = None;
-        if let Some((inc, seq)) = anchor
-            .source_version
-            .filter(|_| anchor.origin_node == self.config.node_id)
-        {
+        // A legacy remote reading without a recorded hop budget is display-only.
+        let ttl = if local {
+            4
+        } else {
+            anchor.relay_ttl.unwrap_or(0)
+        };
+        if let Some((inc, seq)) = anchor.source_version.filter(|_| ttl > 0) {
             let env = MeshEnvelope {
-                origin_id: self.local_id,
+                // Numeric IDs are link-local. encode_link resolves the original name.
+                origin_id: if local { self.local_id } else { 0 },
                 origin_name: anchor.origin_node,
                 incarnation: inc,
                 seq,
-                ttl: 4,
+                ttl,
                 ts_ds: deciseconds(anchor.ts_sec),
                 payload: WirePayload::AnchorResidual {
                     pool: anchor.pool,
@@ -1134,11 +1248,121 @@ impl NodeState {
                 },
             };
             self.ws_anchors[idx] = Some(env.clone());
-            if broadcast {
+            if broadcast && local {
                 self.push_outbound(env);
             }
         }
         true
+    }
+
+    // A newer tick commits the previous window. Only a strictly winning
+    // replacement at the same tick reuses its original prediction inputs.
+    fn begin_calibration(&mut self, pool: PoolCode, tick: i64) -> SameTickCalRollback {
+        let idx = pool as usize;
+        if let Some(mut last) = self.last_same_tick_cal[idx]
+            .take()
+            .filter(|last| last.anchor_ts_ds == tick)
+        {
+            std::mem::take(&mut last.fit).restore(
+                &mut self.fitter,
+                pool,
+                &self.config.node_id,
+                tick,
+            );
+            let bursts = &mut self.cloud_bursts[idx];
+            if bursts.back().is_some_and(|b| deciseconds(b.t) == tick) {
+                bursts.pop_back();
+            }
+            if let Some(old) = last.evicted_burst.take() {
+                bursts.push_front(old);
+            }
+            // A flat poll left the interval open. Collect its exact totals
+            // again without changing this tick's frozen prediction.
+            if let Some((t, _)) = self.calibration[idx].filter(|(t, _)| deciseconds(*t) < tick) {
+                last.reopen_tokens = self.calibration_tokens[idx].close(deciseconds(t), tick);
+            }
+            return last;
+        }
+
+        let previous = self.calibration[idx];
+        let start = previous.map_or(tick, |(t, _)| deciseconds(t));
+        let tokens = self.calibration_tokens[idx].close(start, tick);
+        let window_model_ktok = tokens
+            .iter()
+            .filter_map(|(&id, &amount)| {
+                let name = self.interner.model_name(id)?;
+                Some((name.to_owned(), amount as f64 / 1000.0))
+            })
+            .collect();
+        SameTickCalRollback {
+            anchor_ts_ds: tick,
+            previous,
+            reopen_tokens: tokens,
+            window_model_ktok,
+            post_anchor_debit_ubp: 0,
+            fit: WindowRollback::default(),
+            evicted_burst: None,
+        }
+    }
+
+    fn calibrate_anchor(&mut self, anchor: &AnchorRecord, tick: i64, persist: bool) -> bool {
+        let idx = anchor.pool as usize;
+        let mut last = self.begin_calibration(anchor.pool, tick);
+        let (prev_t, prev_rem) = last.previous.unwrap_or((anchor.ts_sec, anchor.rem_pct));
+        let dt = anchor.ts_sec - prev_t;
+        let drop_pct = prev_rem - anchor.rem_pct;
+        if last.previous.is_some() && drop_pct >= 0.0 && (dt < 45.0 || drop_pct <= 0.08) {
+            // A flat poll leaves the interval open for a later tick. Preserve
+            // this tick's snapshot in case a competing reading closes it.
+            self.calibration[idx] = last.previous;
+            for (model, amount) in last.reopen_tokens.drain() {
+                self.calibration_tokens[idx].add(deciseconds(prev_t), model, amount);
+            }
+            self.last_same_tick_cal[idx] = Some(last);
+            return false;
+        }
+        self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct));
+        if (45.0..CALIBRATION_LIMIT_SEC).contains(&dt) && drop_pct > 0.08 {
+            let (cloud_ubp, fit) = self.fitter.reconcile_causal_window(
+                anchor.pool,
+                &last.window_model_ktok,
+                (drop_pct * UBP_PER_PCT as f64).round() as i64,
+                tick,
+                &self.config.node_id,
+                anchor.origin_node != self.config.node_id,
+            );
+            if persist {
+                for model in fit.calibrated_models() {
+                    self.broadcast_curve(model);
+                }
+            }
+            last.fit = fit;
+            let remaining = cloud_ubp.saturating_sub(last.post_anchor_debit_ubp);
+            if cloud_ubp >= MIN_CLOUD_UBP && remaining >= MIN_CLOUD_UBP {
+                let bursts = &mut self.cloud_bursts[idx];
+                if bursts.len() == MAX_CLOUD_BURSTS {
+                    last.evicted_burst = bursts.pop_front();
+                }
+                bursts.push_back(CloudBurst {
+                    window_start_ts: prev_t,
+                    t: anchor.ts_sec,
+                    pool: anchor.pool,
+                    delta_pct: remaining as f64 / UBP_PER_PCT as f64,
+                    duration_sec: dt.clamp(120.0, 1200.0),
+                });
+            }
+        }
+        self.last_same_tick_cal[idx] = Some(last);
+        true
+    }
+
+    fn persist_anchor(&mut self, anchor: &mut AnchorRecord) {
+        if anchor.event_ordinal == 0 {
+            anchor.event_ordinal = self.store.alloc_ordinal();
+        }
+        self.store.stage_anchor(anchor);
+        self.persisted_anchors.push(anchor.clone());
+        self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
     }
 
     fn broadcast_curve(&mut self, model: &str) {
@@ -1279,6 +1503,15 @@ impl NodeState {
     /// Ingest an incoming mesh envelope (loop-free, restart-safe via incarnation+128-seq sliding window,
     /// using per-peer resolved origin_name & model_name so fresh nodes NEVER collide on id=1 or dynamic model IDs!).
     pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
+        self.ingest_remote_with_relay(env, now_u, true)
+    }
+
+    pub fn ingest_remote_with_relay(
+        &mut self,
+        env: &MeshEnvelope,
+        now_u: f64,
+        relay_enabled: bool,
+    ) -> bool {
         if self.shutting_down
             || !self.store.writable()
             || (env.seq == 0 && !matches!(env.payload, WirePayload::DictDefine { .. }))
@@ -1306,11 +1539,23 @@ impl NodeState {
         }
         let origin = self.dedup_table.entry(env.origin_name.clone()).or_default();
         let accepted = match env.payload {
-            WirePayload::AnchorResidual { pool, .. } => {
-                // Anchors are tracked monotonically per (origin, pool) and persisted across
-                // restarts; a busy pool advancing the shared 128-sequence window must never
-                // drop an unseen quiet pool's anchor.
-                if env.seq != 0 && origin.stale_anchor(pool, version) {
+            WirePayload::AnchorResidual {
+                pool,
+                server_rem_ubp,
+                reset_ts_sec,
+                ..
+            } => {
+                // Keep per-pool floors independent of the shared 128-sequence window.
+                let rank = (
+                    env.ts_ds,
+                    reset_ts_sec,
+                    Reverse(server_rem_ubp),
+                    env.origin_name.as_str(),
+                );
+                let wins_tie = self.pools[pool as usize]
+                    .rank()
+                    .is_some_and(|last| env.ts_ds == last.0 && rank > last);
+                if env.seq != 0 && origin.stale_anchor(pool, version, wins_tie) {
                     false
                 } else {
                     let _ = origin.check_and_mark(env.incarnation, env.seq);
@@ -1427,6 +1672,12 @@ impl NodeState {
                 };
                 if !self.record_anchor(
                     AnchorRecord {
+                        relay_ttl: Some(if relay_enabled {
+                            env.ttl.saturating_sub(1)
+                        } else {
+                            0
+                        }),
+                        floor_only: false,
                         source_version: Some(version),
                         event_ordinal: 0,
                         ts_sec: env.ts_ds as f64 / 10.0,
@@ -1637,10 +1888,7 @@ impl NodeState {
         }
         // Cloud bursts (unlinked remote/web burn)
         let mut cloud_rate = 0.0f64;
-        for cb in self.cloud_bursts.iter().rev() {
-            if cb.pool != pool {
-                continue;
-            }
+        for cb in self.cloud_bursts[pool as usize].iter().rev() {
             let age = now_u - cb.t;
             if age >= 0.0 && age <= 120.0 {
                 cloud_rate +=
@@ -1723,6 +1971,12 @@ impl NodeState {
                 None
             };
             let rem = g.rem_pct;
+            let uncertainty = g.last_anchor_rem_pct.and_then(|_| {
+                let relative = self.fitter.anchor_validation[pool as usize].relative_error()?;
+                let pending =
+                    (self.pending_balance[pool as usize].total as f64 / UBP_PER_PCT as f64).abs();
+                Some((pending * relative.clamp(0.05, 1.0) * 1000.0).round() / 1000.0)
+            });
             // Use sustained burn rate (1h / 6h) for ETA & pace ratio so a 3-second Prefill burst never screams "约1h尽"!
             let sustained_r = r1.max(r6);
             let eta = match rem {
@@ -1735,6 +1989,9 @@ impl NodeState {
             };
             json!({
                 "rem_pct": rem,
+                "last_anchor_ts": g.last_anchor_ts,
+                "last_anchor_rem_pct": g.last_anchor_rem_pct,
+                "est_uncertainty_pct": uncertainty,
                 "server_rem_int": g.server_rem_int,
                 "window_5h_pct": g.window_5h_pct,
                 "in_flight": loc_inf,
@@ -1795,28 +2052,243 @@ impl NodeState {
         })
     }
 
-    pub fn build_history_json(&self, hours: f64, now_u: f64) -> Value {
+    pub fn compacted_anchors(&self) -> Vec<AnchorRecord> {
+        let anchors = &self.persisted_anchors;
+        let latest = anchors.iter().map(|a| a.ts_sec).fold(0.0, f64::max);
+        let cutoff = latest - 14.0 * 86400.0;
+        // A same-tick winner and its sender's maximum sequence can be distinct.
+        let mut floors = HashMap::new();
+        let mut readings = HashMap::new();
+        let mut hours = HashMap::new();
+        let mut keep = HashSet::new();
+        let mut previous: [Option<usize>; 3] = [None; 3];
+        for (i, a) in anchors.iter().enumerate() {
+            let source = (a.origin_node.as_str(), a.pool);
+            if let Some(version) = a.source_version {
+                let floor = floors.entry(source).or_insert((version, i));
+                *floor = (*floor).max((version, i));
+            }
+            if a.floor_only {
+                // These are version evidence, never a baseline for a real reading.
+                keep.insert(i);
+                continue;
+            }
+            let rank = (a.rank(), i);
+            let winner = readings.entry(source).or_insert(rank);
+            *winner = (*winner).max(rank);
+            if a.ts_sec < cutoff {
+                let hour = (a.ts_sec / 3600.0).floor() as i64;
+                let sample = hours.entry((a.pool, hour)).or_insert(rank);
+                *sample = (*sample).max(rank);
+            }
+            // Only thin runs of identical polls. Keep both sides of each change,
+            // including the last poll before a drop, and every causal boundary.
+            if let Some(j) = previous[a.pool as usize].replace(i) {
+                let p = &anchors[j];
+                if deciseconds(a.ts_sec) <= deciseconds(p.ts_sec)
+                    || a.rem_pct != p.rem_pct
+                    || a.server_rem_int != p.server_rem_int
+                    || a.reset_ts_sec != p.reset_ts_sec
+                    || a.reset_time != p.reset_time
+                    || a.window_5h_pct != p.window_5h_pct
+                    || a.credits != p.credits
+                {
+                    keep.extend([j, i]);
+                }
+            } else {
+                keep.insert(i);
+            }
+            if self.anchor_boundaries.contains(&a.event_ordinal) {
+                keep.insert(i);
+            }
+        }
+        keep.extend(previous.into_iter().flatten());
+        keep.extend(floors.values().map(|v| v.1));
+        keep.extend(readings.values().chain(hours.values()).map(|v| v.1));
+        anchors
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.ts_sec >= cutoff || keep.contains(i))
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
+    pub fn history_snapshot(&self, hours: f64, now_u: f64) -> HistorySnapshot {
         let cutoff = if hours > 0.0 {
             now_u - hours * 3600.0
         } else {
             0.0
         };
-        let mut series: Vec<&Value> = self
-            .series
-            .iter()
-            .filter(|pt| pt.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0) >= cutoff)
-            .collect();
-        // Always guarantee strictly monotonic ascending `t` (prevents backwards Z-loops after WAL replay or out-of-order peer sync!)
-        series.sort_by(|a, b| {
-            let ta = a.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let tb = b.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let recent_debits: Vec<Value> = self
-            .debits
-            .iter()
+        let range = cutoff..=now_u;
+        let ticks = (cutoff * 10.0).ceil() as i64..=(now_u * 10.0).floor() as i64;
+        HistorySnapshot {
+            hours,
+            now_u,
+            node_id: self.config.node_id.clone(),
+            archive_dir: self.store.archive_dir.clone(),
+            blocks: self
+                .store
+                .metrics
+                .archive_blocks
+                .iter()
+                .filter(|b| b.max_ts_ds >= *ticks.start() && b.min_ts_ds <= *ticks.end())
+                .cloned()
+                .collect(),
+            interner: self.interner.clone(),
+            debits: self
+                .debits
+                .iter()
+                .filter(|d| range.contains(&d.t))
+                .cloned()
+                .collect(),
+            uncompacted_debits: snapshot_wal_debits(&self.uncompacted_debits, &ticks),
+            series: self
+                .series
+                .iter()
+                .filter(|p| p["t"].as_f64().is_some_and(|t| range.contains(&t)))
+                .cloned()
+                .collect(),
+            persisted_anchors: self
+                .persisted_anchors
+                .iter()
+                .filter(|a| !a.floor_only && range.contains(&a.ts_sec))
+                .cloned()
+                .collect(),
+            ticks,
+        }
+    }
+}
+
+const HISTORY_EVENT_LIMIT: usize = 120_000;
+
+// An all-time query can also hit a large uncompacted WAL. Select in linear
+// batches of references so only the newest matching records need to be cloned.
+// This does not require ordered arrival. Sorting and merging run in the worker.
+fn snapshot_wal_debits(
+    wal: &[ColumnarDebitRecord],
+    ticks: &std::ops::RangeInclusive<i64>,
+) -> Vec<ColumnarDebitRecord> {
+    let mut candidates = Vec::with_capacity(wal.len().min(HISTORY_EVENT_LIMIT * 2));
+    let retain_newest = |rows: &mut Vec<&ColumnarDebitRecord>| {
+        if rows.len() > HISTORY_EVENT_LIMIT {
+            rows.select_nth_unstable_by_key(HISTORY_EVENT_LIMIT, |d| {
+                Reverse((d.ts_ds, d.event_ordinal))
+            });
+            rows.truncate(HISTORY_EVENT_LIMIT);
+        }
+    };
+    for d in wal.iter().filter(|d| ticks.contains(&d.ts_ds)) {
+        candidates.push(d);
+        if candidates.len() == HISTORY_EVENT_LIMIT * 2 {
+            retain_newest(&mut candidates);
+        }
+    }
+    retain_newest(&mut candidates);
+    candidates.into_iter().cloned().collect()
+}
+
+pub struct HistorySnapshot {
+    hours: f64,
+    now_u: f64,
+    node_id: String,
+    archive_dir: std::path::PathBuf,
+    blocks: Vec<ArchiveBlockInfo>,
+    interner: StringInterner,
+    debits: Vec<DebitRow>,
+    uncompacted_debits: Vec<ColumnarDebitRecord>,
+    series: Vec<Value>,
+    persisted_anchors: Vec<AnchorRecord>,
+    ticks: std::ops::RangeInclusive<i64>,
+}
+
+impl HistorySnapshot {
+    pub fn build_history_json(self) -> Result<Value, String> {
+        let mut series = BTreeMap::new();
+        for point in self.series {
+            if let Some(t) = point["t"].as_f64() {
+                series.insert(deciseconds(t), point);
+            }
+        }
+        // Restore official points evicted by debit traffic. Combine simultaneous
+        // pools into one chart sample, keeping the winning reading for each.
+        let mut anchors = BTreeMap::new();
+        for a in &self.persisted_anchors {
+            let key = (deciseconds(a.ts_sec), a.pool as usize);
+            let winner = anchors.entry(key).or_insert(a);
+            if a.rank() > winner.rank() {
+                *winner = a;
+            }
+        }
+        for ((ts, _), a) in anchors {
+            let point = series.entry(ts).or_insert_with(|| {
+                json!({
+                    "t": ts as f64 / 10.0, "kind": "agy_poll",
+                    "codex_smooth_pct": null, "codex_server_pct": null,
+                    "gemini_weekly_pct": null, "gemini_5h_pct": null, "claude_weekly_pct": null,
+                })
+            });
+            let rem = json!((a.rem_pct * 10000.0).round() / 10000.0);
+            match a.pool {
+                PoolCode::Codex => {
+                    point["kind"] = json!("server_step");
+                    // A surviving same-tick point already includes pending debits.
+                    if point["codex_smooth_pct"].is_null() {
+                        point["codex_smooth_pct"] = rem;
+                    }
+                    if point["codex_server_pct"].is_null() {
+                        point["codex_server_pct"] = json!(a.server_rem_int);
+                    }
+                }
+                PoolCode::Gemini => {
+                    point["gemini_weekly_pct"] = rem;
+                    point["gemini_5h_pct"] = json!(a.window_5h_pct);
+                }
+                PoolCode::Claude => point["claude_weekly_pct"] = rem,
+            }
+        }
+
+        drop(self.persisted_anchors);
+
+        // WAL/archive overlap is identical by ordinal (checked during replay).
+        // Keep only the newest keys while streaming blocks in arbitrary order.
+        let mut rows = BTreeMap::new();
+        for row in self.debits {
+            rows.insert((deciseconds(row.t), row.event_ordinal), row);
+        }
+        let mut merge = |d: &ColumnarDebitRecord| -> Result<(), String> {
+            let origin = self
+                .interner
+                .node_name(d.origin_id)
+                .ok_or_else(|| format!("unresolved history node ID {}", d.origin_id))?;
+            let model = self
+                .interner
+                .model_name(d.model_id)
+                .ok_or_else(|| format!("unresolved history model ID {}", d.model_id))?;
+            let key = (d.ts_ds, d.event_ordinal);
+            if rows.len() == HISTORY_EVENT_LIMIT
+                && rows.first_key_value().is_some_and(|(k, _)| key <= *k)
+            {
+                return Ok(());
+            }
+            rows.entry(key)
+                .or_insert_with(|| DebitRow::from_record(d, origin, model, origin == self.node_id));
+            if rows.len() > HISTORY_EVENT_LIMIT {
+                rows.pop_first();
+            }
+            Ok(())
+        };
+        for d in self.uncompacted_debits {
+            merge(&d)?;
+        }
+        AppendOnlyStore::read_archived_debits_in_range(
+            &self.archive_dir,
+            &self.blocks,
+            self.ticks,
+            merge,
+        )?;
+        let recent_debits: Vec<Value> = rows
+            .values()
             .rev()
-            .filter(|d| d.t >= cutoff)
             .take(80)
             .map(|d| {
                 json!({
@@ -1831,34 +2303,27 @@ impl NodeState {
                 })
             })
             .collect();
-        let bucket_events: Vec<Value> = self
-            .debits
-            .iter()
-            .filter(|d| d.t >= cutoff)
+        let bucket_events: Vec<Value> = rows
+            .into_values()
             .map(|d| {
-                let pool_str = match d.pool {
-                    PoolCode::Codex => "codex",
-                    PoolCode::Gemini => "gemini",
-                    PoolCode::Claude => "claude",
-                };
                 json!({
-                    "t": (d.t * 10.0).round() / 10.0,
-                    "pool": pool_str,
+                    "t": d.t,
+                    "pool": d.pool.as_str(),
                     "model": d.model,
                     "bp": (d.delta_bp * 100.0).round() / 100.0,
                     "dur": (d.elapsed_sec * 10.0).round() / 10.0,
                 })
             })
             .collect();
-        json!({
-            "t": now_u,
-            "hours": hours,
-            "series": series,
-            "recent_debits": recent_debits,
-            "bucket_events": bucket_events,
-        })
+        let mut history = json!({ "t": self.now_u, "hours": self.hours });
+        history["series"] = Value::Array(series.into_values().collect());
+        history["recent_debits"] = Value::Array(recent_debits);
+        history["bucket_events"] = Value::Array(bucket_events);
+        Ok(history)
     }
+}
 
+impl NodeState {
     /// Rich telemetry payload for the Geometric Geek Multi-Tab Dashboard UI!
     pub fn build_node_telemetry_json(&self, now_u: f64) -> Value {
         let uptime_sec = (now_u - self.boot_unix).max(1.0);
@@ -1912,6 +2377,24 @@ impl NodeState {
             None
         };
 
+        let mean_pct =
+            |sum: f64, count: u64| (count > 0).then(|| sum / count as f64 / UBP_PER_PCT as f64);
+        let relative_pct =
+            |error: u64, server: u64| (server > 0).then(|| 100.0 * error as f64 / server as f64);
+        let mut validation = serde_json::Map::new();
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let v = &self.fitter.anchor_validation[pool as usize];
+            validation.insert(
+                pool.as_str().to_owned(),
+                json!({
+                    "windows": v.windows,
+                    "mae_pct": mean_pct(v.abs_err_sum_ubp as f64, v.windows),
+                    "bias_pct": mean_pct(v.signed_err_sum_ubp as f64, v.windows),
+                    "rel_err_pct": relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp),
+                }),
+            );
+        }
+
         let mut models_vec: Vec<Value> = self
             .fitter
             .profiles
@@ -1935,6 +2418,11 @@ impl NodeState {
                     "kappa_weight": p.kappa_weight,
                     "mae_bp": (mae_bp * 1000.0).round() / 1000.0,
                     "residual_samples": p.residual_samples,
+                    "clean_solo_windows": p.clean_solo_windows,
+                    "mixed_windows": p.mixed_windows,
+                    "oos_windows": p.oos_windows,
+                    "oos_mae_pct": mean_pct(p.oos_abs_err_sum_ubp as f64, p.oos_windows),
+                    "oos_rel_err_pct": relative_pct(p.oos_abs_err_sum_ubp, p.oos_server_sum_ubp),
                 })
             })
             .collect();
@@ -2126,6 +2614,8 @@ impl NodeState {
             }));
         }
 
+        let mut cloud_bursts: Vec<_> = self.cloud_bursts.iter().flatten().collect();
+        cloud_bursts.sort_by(|a, b| a.t.total_cmp(&b.t));
         json!({
             "t": now_u,
             "uptime_sec": uptime_sec.round(),
@@ -2171,10 +2661,11 @@ impl NodeState {
             },
             "fitting": {
                 "models": models_vec,
+                "anchor_validation": validation,
                 "consensus_updates": self.fitter.consensus_updates,
                 "dirty_windows_rejected": self.fitter.dirty_windows_rejected,
                 "watermarks": self.node_watermarks,
-                "cloud_bursts": self.cloud_bursts,
+                "cloud_bursts": cloud_bursts,
             },
             "storage": {
                 "wal_path": self.store.metrics.wal_path,

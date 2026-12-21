@@ -891,6 +891,29 @@ export const MeshTransferPage: React.FC<{
 
 /* =========================== TAB 3: ENGINE & STORAGE =========================== */
 
+const fmtPct = (n?: number | null, digits = 3) =>
+  n == null ? "—" : `${n.toFixed(digits)}%`;
+
+function FitBadge({ status, t }: { status: FittedModelItem["status"]; t: I18nDict }) {
+  const states: Record<FittedModelItem["status"], [string, string]> = {
+    prior: [t.statePrior, "#9AA3B2"],
+    calibrating: [t.stateCalibrating, "#E6B84C"],
+    mixed: [t.stateMixed, "#75BDEB"],
+    verified: [t.stateVerified, "#3DD598"],
+    drifted: [t.stateDrifted, "#FF897E"],
+    locked: [t.stateLocked, "#9AA3B2"],
+  };
+  const [label, color] = states[status] ?? ["—", "#9AA3B2"];
+  return (
+    <span
+      className="inline-block whitespace-nowrap rounded-[3px] px-2 py-0.5 text-[11px] font-medium"
+      style={{ color, backgroundColor: color + "18" }}
+    >
+      {label}
+    </span>
+  );
+}
+
 export const EngineStoragePage: React.FC<{
   telemetry: NodeTelemetryPayload;
   t: I18nDict;
@@ -1001,7 +1024,36 @@ export const EngineStoragePage: React.FC<{
         </ArchPanel>
       </div>
 
-      {/* Row 2: Online Model Curves Table (8 cols) + Predictive Residual Histogram (4 cols) */}
+      {fitting.anchor_validation && (
+        <ArchPanel title={t.anchorValidation} bodyClassName="overflow-x-auto">
+          <table className="w-full text-right text-[12px] tabular-nums whitespace-nowrap">
+            <thead className="bg-[#12151B] text-[11px] text-[#7D8799]">
+              <tr>
+                <th className="text-left font-medium px-4 py-2">{t.colPool}</th>
+                {[t.calibrationWindows, t.oosMae, t.anchorBias, t.relativeError].map((label) => (
+                  <th key={label} className="font-medium px-4 py-2">{label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="font-mono text-[#C6CEDD] divide-y divide-white/[0.05]">
+              {(["codex", "gemini", "claude"] as const).map((pool) => {
+                const v = fitting.anchor_validation?.[pool];
+                return (
+                  <tr key={pool} className="hover:bg-white/[0.025]">
+                    <th scope="row" className="text-left px-4 py-2 font-medium uppercase tracking-wide" style={{ color: poolColor(pool) }}>
+                      {pool}
+                    </th>
+                    <td className="px-4 py-2">{v?.windows ?? "—"}</td>
+                    <td className="px-4 py-2 text-[#EDF0F5]">{fmtPct(v?.mae_pct)}</td>
+                    <td className="px-4 py-2">{(v?.bias_pct ?? 0) > 0 && "+"}{fmtPct(v?.bias_pct)}</td>
+                    <td className="px-4 py-2">{fmtPct(v?.rel_err_pct, 1)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </ArchPanel>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
         <ArchPanel
           title={t.stepBurnCurve}
@@ -1019,10 +1071,14 @@ export const EngineStoragePage: React.FC<{
                 <tr>
                   <th className="text-left font-medium px-4 py-2.5">{t.colModel}</th>
                   <th className="text-left font-medium px-3 py-2.5">{t.colState}</th>
+                  <th className="text-right font-medium px-3 py-2.5 whitespace-nowrap">
+                    {t.oosMae}<br />{t.relativeError}
+                  </th>
+                  <th className="text-right font-medium px-3 py-2.5 whitespace-nowrap">{t.soloMixed}</th>
                   <th className="text-right font-medium px-3 py-2.5">{t.colPrefill}</th>
                   <th className="text-right font-medium px-3 py-2.5">{t.colDecode}</th>
                   <th className="text-right font-medium px-3 py-2.5">{t.colKappa}</th>
-                  <th className="text-right font-medium px-3 py-2.5">MAE</th>
+                  <th className="text-right font-medium px-3 py-2.5 whitespace-nowrap">MAE (bp)</th>
                   <th className="text-right font-medium px-4 py-2.5">{t.colSamples}</th>
                 </tr>
               </thead>
@@ -1039,15 +1095,14 @@ export const EngineStoragePage: React.FC<{
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      <span
-                        className={`text-[11px] px-2 py-0.5 rounded-[4px] ${
-                          m.status === "locked"
-                            ? "bg-[#3DD598]/12 text-[#3DD598]"
-                            : "bg-[#E6B84C]/12 text-[#E6B84C]"
-                        }`}
-                      >
-                        {m.status === "locked" ? t.stateLocked : t.stateCalibrating}
-                      </span>
+                      <FitBadge status={m.status} t={t} />
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono text-[#EDF0F5]">
+                      {fmtPct(m.oos_mae_pct)}
+                      <div className="text-[11px] text-[#9AA3B2]">{fmtPct(m.oos_rel_err_pct, 1)}</div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap text-[#C6CEDD]">
+                      {m.clean_solo_windows ?? "—"} <span className="text-[#687182]">/</span> {m.mixed_windows ?? "—"}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-[#C6CEDD]">
                       {m.prefill_bp.toFixed(3)}

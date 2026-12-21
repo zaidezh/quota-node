@@ -1344,7 +1344,7 @@ mod tests {
         // and discover completely different 9th models!
         let mut tx_a = WireDeltaState::default();
         let mut rx_b = WireDeltaState::default();
-        let cipher = E2eeCipher::from_psk("independent-peer-psk");
+        let cipher = E2eeCipher::from_psk(&crate::config::NodeConfig::default().cluster_psk);
 
         // 1. Node A announces identity (id=1 -> "NODE-A") and dynamic model (id=9 -> "custom-model-alpha")
         let hs_node = MeshEnvelope {

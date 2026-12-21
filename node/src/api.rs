@@ -14,6 +14,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
+    http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
@@ -28,6 +29,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 
 #[derive(Clone)]
 pub struct ApiCtx {
+    pub history_workers: Arc<tokio::sync::Semaphore>,
     pub state: Arc<RwLock<NodeState>>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub config_path: PathBuf,
@@ -80,9 +82,35 @@ struct HistoryQuery {
     hours: Option<f64>,
 }
 
-async fn get_history(State(ctx): State<ApiCtx>, Query(q): Query<HistoryQuery>) -> Json<Value> {
-    let g = ctx.state.read().await;
-    Json(g.build_history_json(q.hours.unwrap_or(24.0), now_unix()))
+async fn get_history(
+    State(ctx): State<ApiCtx>,
+    Query(q): Query<HistoryQuery>,
+) -> (StatusCode, Json<Value>) {
+    match history(&ctx, q.hours.unwrap_or(24.0)).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false, "error":error})),
+        ),
+    }
+}
+
+async fn history(ctx: &ApiCtx, hours: f64) -> Result<Value, String> {
+    // Bound snapshot work under the read lock as well as archive reads. The
+    // worker owns the permit even if its caller is cancelled.
+    let permit = ctx
+        .history_workers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| format!("history worker unavailable: {e}"))?;
+    let snapshot = ctx.state.read().await.history_snapshot(hours, now_unix());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        snapshot.build_history_json()
+    })
+    .await
+    .map_err(|e| format!("history worker failed: {e}"))?
 }
 
 async fn get_peers(State(ctx): State<ApiCtx>) -> Json<Value> {
@@ -286,6 +314,17 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
             return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
         }
         if g.uncompacted_debits.is_empty() {
+            let anchors = g.compacted_anchors();
+            if anchors.len() < g.persisted_anchors.len() {
+                let interner = g.interner.clone();
+                if let Err(e) = g.store.compact_anchors_only(&interner, &anchors) {
+                    return Json(
+                        json!({"ok": false, "error": format!("anchor compaction failed: {e}")}),
+                    );
+                }
+                g.store.metrics.total_anchors_in_ram = anchors.len();
+                g.persisted_anchors = anchors;
+            }
             return Json(json!({
                 "ok": true,
                 "block": null,
@@ -340,7 +379,7 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
         .cloned()
         .collect();
     let interner_snap = g.interner.clone();
-    let anchors_snap = g.persisted_anchors.clone();
+    let anchors_snap = g.compacted_anchors();
     match g.store.commit_prepared_block(
         prepared.0,
         &interner_snap,
@@ -349,6 +388,8 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
     ) {
         Ok(info) => {
             g.uncompacted_debits = remaining_debits;
+            g.store.metrics.total_anchors_in_ram = anchors_snap.len();
+            g.persisted_anchors = anchors_snap;
             Json(json!({
                 "ok": true,
                 "block": info.last(), "blocks":info,
@@ -406,7 +447,9 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
         .cloned()
         .collect();
     // Sending a high sequence first can age another pool out of the dedup window.
-    init_anchors.sort_unstable_by_key(|env| (env.origin_id, env.incarnation, env.seq));
+    init_anchors.sort_unstable_by(|a, b| {
+        (&a.origin_name, a.incarnation, a.seq).cmp(&(&b.origin_name, b.incarnation, b.seq))
+    });
     if !init_anchors.is_empty()
         && write_inbound_ws_batch(
             &ctx.state,
@@ -527,7 +570,9 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                 .and_then(|v| v.split('&').next())
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(24.0);
-            ctx.state.read().await.build_history_json(hours, now_unix())
+            history(ctx, hours)
+                .await
+                .unwrap_or_else(|error| json!({"ok":false, "error":error}))
         }
         ("GET", "/peers") => {
             let g = ctx.state.read().await;
@@ -618,7 +663,10 @@ where
                         "error": data.get("error").and_then(|v| v.as_str()).unwrap_or("request failed"),
                     })
                 } else {
-                    json!({ "ok": true, "data": data })
+                    // Move large history arrays into the response without cloning them.
+                    let mut response = json!({ "ok": true });
+                    response["data"] = data;
+                    response
                 }
             }
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -738,4 +786,96 @@ async fn unix_ipc_requires_private_mode_before_accept() {
     );
     std::fs::remove_file(&path).unwrap();
     assert!(private_socket(listener, &path).is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_reserves_capacity_before_waiting_for_state() {
+    let dir = crate::regression::TestDir::new();
+    let ctx = crate::regression::test_api(dir.boot());
+    let writer = ctx.state.write().await;
+    let request = history(&ctx, 1.0);
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        _ = &mut request => panic!("snapshot bypassed writer"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(ctx.history_workers.available_permits(), 1);
+    drop(writer);
+    request.await.unwrap();
+    assert_eq!(ctx.history_workers.available_permits(), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_archive_and_worker_failures_reach_http_and_ipc() {
+    use crate::regression::{compact, test_api, TestDir};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn check_error(ctx: &ApiCtx, expected: &str) {
+        let (status, Json(body)) =
+            get_history(State(ctx.clone()), Query(HistoryQuery { hours: Some(0.0) })).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains(expected), "{body}");
+        let (mut client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(handle_ipc_stream(server, ctx.clone()));
+        client
+            .write_all(b"{\"method\":\"GET\",\"path\":\"/history?hours=0\"}\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), body);
+        task.await.unwrap();
+    }
+
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    st.record_local_debit(
+        1000.,
+        crate::codec::PoolCode::Codex,
+        "dynamic",
+        1000,
+        10.,
+        700,
+    );
+    compact(st).await;
+    let st = dir.boot();
+    let name = st.store.metrics.archive_blocks[0].file_name.clone();
+    let path = st.store.archive_dir.join(&name);
+    let ctx = test_api(st);
+    let mut unavailable = ctx.clone();
+    unavailable.history_workers = Arc::new(tokio::sync::Semaphore::new(0));
+    unavailable.history_workers.close();
+    check_error(&unavailable, "history worker").await;
+    assert_eq!(
+        history(&ctx, 0.0).await.unwrap()["bucket_events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let saved = ctx.state.read().await.history_snapshot(0.0, now_unix());
+    {
+        // The detached worker can finish against its own dictionary while a writer holds state.
+        let mut state = ctx.state.write().await;
+        state.interner = crate::codec::StringInterner::new();
+        assert!(
+            tokio::task::spawn_blocking(move || saved.build_history_json())
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    check_error(&ctx, "unresolved history").await;
+    let size = std::fs::metadata(&path).unwrap().len() as usize;
+    std::fs::write(&path, vec![0; size]).unwrap();
+    check_error(&ctx, &name).await;
+    // An unrelated time range must not read the broken block.
+    assert!(history(&ctx, 1.0).await.is_ok());
+    std::fs::remove_file(&path).unwrap();
+    check_error(&ctx, &name).await;
 }

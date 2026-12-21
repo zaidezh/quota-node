@@ -25,6 +25,13 @@ export interface ModelFlightCount {
   count: number;
 }
 
+export interface LivePool {
+  rem_pct: number | null;
+  last_anchor_ts?: number;
+  last_anchor_rem_pct?: number | null;
+  est_uncertainty_pct?: number | null;
+}
+
 export interface QuotaPoolData {
   id: string;
   label: string;
@@ -34,6 +41,9 @@ export interface QuotaPoolData {
   edgeColor: string;
   accent: string;
   remPct: number | null;
+  lastAnchorTs?: number | null;
+  lastAnchorRemPct?: number | null;
+  estUncertaintyPct?: number | null;
   subIntPct?: number | null;
   window5hPct?: number | null;
   inFlight?: boolean;
@@ -188,7 +198,7 @@ export interface FittedModelItem {
   model: string;
   short_name: string;
   pool: string;
-  status: string;
+  status: "prior" | "calibrating" | "mixed" | "verified" | "drifted" | "locked";
   step_count: number;
   prefill_bp: number;
   decode_bps: number;
@@ -197,11 +207,25 @@ export interface FittedModelItem {
   kappa_weight: number;
   mae_bp: number;
   residual_samples: number;
+  clean_solo_windows?: number;
+  mixed_windows?: number;
+  oos_windows?: number;
+  oos_mae_pct?: number | null;
+  oos_rel_err_pct?: number | null;
+}
+
+export interface AnchorValidation {
+  windows: number;
+  mae_pct: number | null;
+  bias_pct: number | null;
+  rel_err_pct: number | null;
 }
 
 export interface ArchiveBlockItem {
   file_name: string;
   day_tag: string;
+  min_ts_ds?: number;
+  max_ts_ds?: number;
   records: number;
   compressed_bytes: number;
   raw_json_est_bytes: number;
@@ -277,6 +301,7 @@ export interface NodeTelemetryPayload {
   };
   fitting: {
     models: FittedModelItem[];
+    anchor_validation?: Partial<Record<"codex" | "gemini" | "claude", AnchorValidation>>;
     consensus_updates: number;
     dirty_windows_rejected: number;
     watermarks: Record<string, number>;

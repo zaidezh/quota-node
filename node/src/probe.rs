@@ -822,6 +822,49 @@ fn session_files(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
     files
 }
 
+struct CodexBucket {
+    remaining: f64,
+    minutes: Option<u64>,
+    reset: Option<i64>,
+}
+
+fn codex_buckets(rl: &Value) -> Option<(CodexBucket, Option<f64>)> {
+    let bucket = |key: &str| {
+        let obj = rl.get(key)?.as_object()?;
+        let used = obj.get("used_percent")?.as_f64()?;
+        if !(0.0..=100.0).contains(&used) {
+            return None;
+        }
+        let minutes = match obj.get("window_minutes") {
+            None => None,
+            Some(value) => Some(value.as_u64().filter(|&m| m > 0)?),
+        };
+        Some(CodexBucket {
+            remaining: 100.0 - used,
+            minutes,
+            reset: obj.get("resets_at").and_then(Value::as_i64),
+        })
+    };
+    // Known long windows outrank legacy buckets, which outrank short ones.
+    // A tie retains the legacy secondary role.
+    let priority = |b: &CodexBucket| match b.minutes {
+        Some(m) if m > 720 => (2, m),
+        None => (1, 0),
+        Some(m) => (0, m),
+    };
+    let (main, other, secondary_main) = match (bucket("primary"), bucket("secondary")) {
+        (Some(p), Some(s)) if priority(&p) > priority(&s) => (p, Some(s), false),
+        (p, Some(s)) => (s, p, true),
+        (Some(p), None) => (p, None, false),
+        (None, None) => return None,
+    };
+    if main.minutes.is_some_and(|m| m <= 720) {
+        return None;
+    }
+    let short = other.filter(|b| b.minutes.map_or(secondary_main, |m| m <= 720));
+    Some((main, short.map(|b| b.remaining)))
+}
+
 fn parse_codex_lines(
     lines: &[String],
     cur: &mut TailCursor,
@@ -866,42 +909,43 @@ fn parse_codex_lines(
             // P0-04: Skip historical pre-boot records when reopening an older conversation file!
             // Check embedded official Codex rate_limits (0-network passive anchor!)
             if let Some(rl) = pl.and_then(|p| p.get("rate_limits")) {
-                if let Some(sec) = rl.get("secondary") {
-                    if let Some(used_pct) = sec.get("used_percent").and_then(|v| v.as_f64()) {
-                        let rem_pct = (100.0 - used_pct).clamp(0.0, 100.0);
-                        let resets_at = sec.get("resets_at").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let reset_time = if resets_at > 0 {
-                            chrono::DateTime::from_timestamp(resets_at, 0).map(|d| d.to_rfc3339())
-                        } else {
-                            None
-                        };
-                        let credits =
-                            rl.get("credits")
-                                .and_then(|c| c.get("balance"))
-                                .and_then(|v| {
-                                    v.as_str()
-                                        .and_then(|x| x.parse::<f64>().ok())
-                                        .or_else(|| v.as_f64())
-                                });
-                        let self_node = st.config.node_id.clone();
-                        st.record_anchor(
-                            AnchorRecord {
-                                source_version: None,
-                                event_ordinal: 0,
-                                ts_sec: ev_t,
-                                pool: PoolCode::Codex,
-                                rem_pct,
-                                server_rem_int: Some(rem_pct.round()),
-                                window_5h_pct: None,
-                                reset_time,
-                                reset_ts_sec: resets_at,
-                                credits,
-                                origin_node: self_node,
-                            },
-                            true,
-                            true,
-                        );
-                    }
+                if let Some((main, window_5h_pct)) = codex_buckets(rl) {
+                    let rem_pct = main.remaining;
+                    let resets_at = main.reset.unwrap_or(0);
+                    let reset_time = if resets_at > 0 {
+                        chrono::DateTime::from_timestamp(resets_at, 0).map(|d| d.to_rfc3339())
+                    } else {
+                        None
+                    };
+                    let credits = rl
+                        .get("credits")
+                        .and_then(|c| c.get("balance"))
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(|x| x.parse::<f64>().ok())
+                                .or_else(|| v.as_f64())
+                        })
+                        .filter(|v| v.is_finite());
+                    let self_node = st.config.node_id.clone();
+                    st.record_anchor(
+                        AnchorRecord {
+                            relay_ttl: None,
+                            floor_only: false,
+                            source_version: None,
+                            event_ordinal: 0,
+                            ts_sec: ev_t,
+                            pool: PoolCode::Codex,
+                            rem_pct,
+                            server_rem_int: Some(rem_pct.round()),
+                            window_5h_pct,
+                            reset_time,
+                            reset_ts_sec: resets_at,
+                            credits,
+                            origin_node: self_node,
+                        },
+                        true,
+                        true,
+                    );
                 }
             }
             if let Some(lu) = pl
@@ -992,6 +1036,8 @@ fn parse_agy_lines(
                 let eout = ou as f64 + 0.16 * in_u as f64 + 0.02 * ca as f64;
                 let pre_eout = 0.16 * in_u as f64 + 0.02 * ca as f64;
                 let share_pm = ((pre_eout / eout.max(1.0)) * 1000.0).round() as i64;
+                // Antigravity stamps created_at at step start and flushes PLANNER_RESPONSE
+                // on completion. Live tail lag approximates generation time. Cap stale replays.
                 let dt = (now_u - ev_t).clamp(1.5, 120.0);
                 cur.prev_step_ts = ev_t;
                 let pool = PoolCode::from_channel_and_model("agy", &cur.model);
@@ -1109,6 +1155,8 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
     if let Some((pct, rt_str, rt_sec)) = gem_w {
         st.record_anchor(
             AnchorRecord {
+                relay_ttl: None,
+                floor_only: false,
                 source_version: None,
                 event_ordinal: 0,
                 ts_sec: now_u2,
@@ -1128,6 +1176,8 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
     if let Some((pct, rt_str, rt_sec)) = cld_w {
         st.record_anchor(
             AnchorRecord {
+                relay_ttl: None,
+                floor_only: false,
                 source_version: None,
                 event_ordinal: 0,
                 ts_sec: now_u2,
@@ -1577,6 +1627,73 @@ mod tests {
             assert_eq!(balance(&local.boot()), 79.905);
             assert_eq!(balance(&remote.boot_as("peer")), 79.905);
         }
+    }
+
+    #[test]
+    fn codex_weekly_and_short_windows_follow_duration_and_legacy_roles() {
+        use serde_json::json;
+        let weekly = json!({"used_percent":32.0, "window_minutes":10080, "resets_at":1798322341});
+        let short = json!({"used_percent":17.5, "window_minutes":300});
+        let legacy = json!({"used_percent":32.0, "resets_at":1798322341});
+        for (primary, secondary, expected_short) in [
+            (weekly.clone(), Value::Null, None),
+            (short.clone(), weekly.clone(), Some(82.5)),
+            (Value::Null, legacy.clone(), None),
+            (weekly.clone(), short.clone(), Some(82.5)),
+            (short, legacy.clone(), Some(82.5)),
+            (json!({"used_percent":120}), legacy, None),
+            (
+                json!({"used_percent":1, "window_minutes":10080}),
+                weekly,
+                None,
+            ),
+        ] {
+            let dir = crate::regression::TestDir::new();
+            let mut st = dir.boot();
+            let line = json!({"timestamp":"1970-01-01T00:16:40Z", "type":"event_msg",
+            "payload":{"type":"token_count", "rate_limits":{
+                "primary":primary, "secondary":secondary, "credits":{"balance":"2.5"}
+            }}})
+            .to_string();
+            parse_codex_lines(&[line], &mut TailCursor::default(), 1001.0, 1000.0, &mut st);
+            let g = &st.pools[0];
+            assert_eq!(g.rem_pct, Some(68.0));
+            assert_eq!(g.server_rem_int, Some(68.0));
+            assert_eq!(g.reset_ts_sec, 1798322341);
+            assert!(g.reset_time.is_some());
+            assert_eq!(g.credits, Some(2.5));
+            assert_eq!(g.window_5h_pct, expected_short);
+        }
+    }
+
+    #[test]
+    fn malformed_or_short_codex_buckets_cannot_supply_weekly_quota() {
+        use serde_json::json;
+        for used in [json!(-50), json!(200), json!("NaN"), Value::Null] {
+            assert!(codex_buckets(&json!({"secondary":{"used_percent":used}})).is_none());
+        }
+        for minutes in [json!(0), json!(-1), json!(1.5), json!("10080"), Value::Null] {
+            let invalid = json!({"used_percent":10, "window_minutes":minutes});
+            assert!(codex_buckets(&json!({"primary":invalid})).is_none());
+            let (main, short) = codex_buckets(&json!({
+                "primary":invalid, "secondary":{"used_percent":100}
+            }))
+            .unwrap();
+            assert_eq!((main.remaining, short), (0.0, None));
+        }
+        let short = json!({"used_percent":10, "window_minutes":720});
+        for limits in [
+            json!({"primary":short}),
+            json!({"secondary":short}),
+            json!({"primary":short, "secondary":short}),
+        ] {
+            assert!(codex_buckets(&limits).is_none());
+        }
+        let (main, other) = codex_buckets(&json!({
+            "primary":{"used_percent":0}, "secondary":short
+        }))
+        .unwrap();
+        assert_eq!((main.remaining, other), (100.0, Some(90.0)));
     }
 
     #[test]
