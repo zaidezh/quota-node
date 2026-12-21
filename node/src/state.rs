@@ -976,9 +976,10 @@ impl NodeState {
     }
 
     /// Every accepted reading advances the lease and is durable, even after a debit at the same balance.
-    pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) {
+    /// Returns `true` if the anchor was accepted and applied.
+    pub fn record_anchor(&mut self, mut anchor: AnchorRecord, broadcast: bool, persist: bool) -> bool {
         if self.shutting_down || (persist && !self.store.writable()) {
-            return;
+            return false;
         }
         let idx = anchor.pool as usize;
         if !anchor.ts_sec.is_finite()
@@ -986,15 +987,13 @@ impl NodeState {
             || anchor.credits.is_some_and(|c| !c.is_finite())
             || anchor.window_5h_pct.is_some_and(|p| !p.is_finite())
         {
-            return;
+            return false;
         }
         if !persist {
             self.persisted_anchors.push(anchor.clone());
         }
-        if anchor.ts_sec < self.pools[idx].last_anchor_ts {
-            return;
-        }
-        // Rebuild the same per-pool floor in WAL ordinal order on recovery.
+        // Rebuild and enforce the per-pool version floor before timestamp checks so
+        // timestamp-stale anchors cannot bypass dedup or trigger repeated relaying.
         if let Some(version) = anchor
             .source_version
             .filter(|_| anchor.origin_node != self.config.node_id)
@@ -1004,9 +1003,12 @@ impl NodeState {
                 .entry(anchor.origin_node.clone())
                 .or_default();
             if origin.stale_anchor(anchor.pool, version) {
-                return;
+                return false;
             }
             origin.anchor_versions[idx] = Some(version);
+        }
+        if anchor.ts_sec < self.pools[idx].last_anchor_ts {
+            return false;
         }
         // The display/lease watermark advances on every accepted reading. Keep a
         // separate causal boundary so unchanged polls cannot consume observations.
@@ -1136,6 +1138,7 @@ impl NodeState {
                 self.push_outbound(env);
             }
         }
+        true
     }
 
     fn broadcast_curve(&mut self, model: &str) {
@@ -1422,7 +1425,7 @@ impl NodeState {
                 } else {
                     None
                 };
-                self.record_anchor(
+                if !self.record_anchor(
                     AnchorRecord {
                         source_version: Some(version),
                         event_ordinal: 0,
@@ -1446,7 +1449,9 @@ impl NodeState {
                     },
                     false,
                     true,
-                );
+                ) {
+                    return false;
+                }
             }
             WirePayload::CurveCrdt {
                 model_name,

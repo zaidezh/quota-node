@@ -648,6 +648,17 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
                 Some(70.0)
             );
             assert_eq!(restored.pools[PoolCode::Codex as usize].rem_pct, Some(80.0));
+            // A timestamp-stale anchor from another origin or newer seq must return false
+            // (never re-relayed) and record its version so duplicates are also dropped.
+            let mut ts_stale = originals[0].clone();
+            ts_stale.seq = 101;
+            ts_stale.ts_ds = 9000; // older than Gemini last_anchor_ts (999.0)
+            assert!(!restored.ingest_remote_envelope(&ts_stale, 1003.0));
+            assert!(!restored.ingest_remote_envelope(&ts_stale, 1004.0));
+            assert_eq!(
+                restored.pools[PoolCode::Gemini as usize].rem_pct,
+                Some(70.0)
+            );
 
             let mut hb = envelope(
                 1,
