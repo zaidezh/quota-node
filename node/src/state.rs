@@ -1701,6 +1701,48 @@ impl NodeState {
                 "relay_forward": lk.relay_forward,
             }));
         }
+        // Also surface active inbound peer sessions (e.g. LAN direct WS clients connected to mesh_ws_bind)
+        for (lid, st) in &self.link_stats {
+            if self.config.links.iter().any(|lk| lk.id == *lid) {
+                continue;
+            }
+            if st.peer_name.is_empty() || st.peer_name == self.config.node_id {
+                continue;
+            }
+            let age = if st.last_seen_unix > 0.0 {
+                (now_u - st.last_seen_unix).max(0.0)
+            } else {
+                9999.0
+            };
+            if age >= 120.0 {
+                continue;
+            }
+            let hdr_est = (u128::from(st.tx_packets) + u128::from(st.rx_packets)) * 52;
+            let total_b = u128::from(st.tx_wire_bytes) + u128::from(st.rx_wire_bytes) + hdr_est;
+            let hdr_pct = if total_b > 0 {
+                (hdr_est as f64 / total_b as f64) * 100.0
+            } else {
+                0.0
+            };
+            cluster_edges.push(json!({
+                "src_node": st.peer_name,
+                "dst_node": self.config.display_name,
+                "link_id": lid,
+                "is_local": true,
+                "transport": if st.transport.is_empty() { "tcp_e2ee" } else { st.transport.as_str() },
+                "profile": if st.profile.is_empty() { "turbo" } else { st.profile.as_str() },
+                "online": st.online && age < 120.0,
+                "rtt_ms": st.rtt_ms,
+                "tx_bytes": st.tx_wire_bytes,
+                "rx_bytes": st.rx_wire_bytes,
+                "tx_packets": st.tx_packets,
+                "rx_packets": st.rx_packets,
+                "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                "monthly_est_mb": (st.monthly_est_mb * 100.0).round() / 100.0,
+                "monthly_cap_mb": st.monthly_cap_mb,
+                "relay_forward": false,
+            }));
+        }
         for edge in self.remote_edges.values() {
             if (now_u - edge.updated_unix) > 180.0 {
                 continue;
