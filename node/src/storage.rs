@@ -57,6 +57,9 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnchorRecord {
+    /// Original local broadcast version. Older records have no safe replay identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<(u32, u64)>,
     pub event_ordinal: u64,
     pub ts_sec: f64,
     pub pool: PoolCode,
@@ -843,6 +846,7 @@ fn parse_body(
             let credits = read_svarint(b, &mut p)?;
             let origin_node = read_text(b, &mut p)?;
             WalEvent::Anchor(AnchorRecord {
+                source_version: None,
                 event_ordinal,
                 ts_sec: ts_ds as f64 / 10.0,
                 pool,
@@ -1234,6 +1238,7 @@ mod tests {
             // Same decisecond timestamp: Anchor(80%) -> Debit(-0.02%) -> Anchor(79%) -> Debit(-0.03%)
             let o1 = store.alloc_ordinal();
             let a1 = AnchorRecord {
+                source_version: None,
                 event_ordinal: o1,
                 ts_sec: 1797791000.0,
                 pool: PoolCode::Codex,
@@ -1267,6 +1272,7 @@ mod tests {
 
             let o3 = store.alloc_ordinal();
             let a2 = AnchorRecord {
+                source_version: None,
                 event_ordinal: o3,
                 ts_sec: 1797791000.0,
                 pool: PoolCode::Codex,

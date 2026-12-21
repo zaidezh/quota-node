@@ -78,6 +78,8 @@ pub struct ActiveFlightBrief {
     pub flight_id: String,
     pub project_name: String,
     pub model: String,
+    #[serde(rename = "shortName")]
+    pub short_name: String,
     pub role: String,
     pub elapsed_sec: f64,
     pub channel: String,
@@ -142,6 +144,7 @@ pub struct BucketDebitEvent {
     pub t: f64,
     pub pool: String,
     pub model: String,
+    pub short_name: String,
     pub bp: f64,
     pub dur: f64,
 }
@@ -268,7 +271,7 @@ fn ultra_short_model_name(m: &str) -> String {
     match (ver, stem) {
         (Some(v), Some(s)) => {
             let lead = s.chars().next().unwrap_or('X').to_ascii_uppercase();
-            format!("{}{}", &v[..v.len().min(3)], lead)
+            v.chars().take(3).chain(std::iter::once(lead)).collect()
         }
         (Some(v), None) => v.chars().take(5).collect(),
         (None, Some(s)) => s.chars().take(5).collect(),
@@ -324,10 +327,12 @@ fn parse_flights(arr: Option<&Vec<Value>>) -> Vec<ActiveFlightBrief> {
     let mut out = Vec::new();
     if let Some(list) = arr {
         for fl in list.iter().take(64) {
+            let model = as_str(fl.get("model")).unwrap_or_else(|| "unknown".to_string());
             out.push(ActiveFlightBrief {
                 flight_id: as_str(fl.get("flight_id")).unwrap_or_default(),
                 project_name: as_str(fl.get("project_name")).unwrap_or_else(|| "host".to_string()),
-                model: as_str(fl.get("model")).unwrap_or_else(|| "unknown".to_string()),
+                short_name: ultra_short_model_name(&model),
+                model,
                 role: as_str(fl.get("role")).unwrap_or_else(|| "worker".to_string()),
                 elapsed_sec: as_f64(fl.get("elapsed_sec"))
                     .or_else(|| as_f64(fl.get("age_sec")))
@@ -397,21 +402,22 @@ fn pool_flight_summary(
         .collect();
     let local_cnt = matching.iter().filter(|f| f.peer_id.is_empty()).count();
     let peer_cnt = matching.iter().filter(|f| !f.peer_id.is_empty()).count();
-    let mut grouped: HashMap<String, (String, usize)> = HashMap::new();
-    for f in &matching {
-        let label = compact_model_name(&f.model);
-        let short = ultra_short_model_name(&f.model);
-        let entry = grouped.entry(label).or_insert((short, 0));
-        entry.1 += 1;
+    let (summary_label, models) = summarize_models(&matching);
+    (local_cnt, peer_cnt, summary_label, models)
+}
+
+fn summarize_models(flights: &[&ActiveFlightBrief]) -> (Option<String>, Vec<ModelFlightCount>) {
+    // Only the UI can merge models by label after applying user aliases.
+    let mut grouped: HashMap<&str, ModelFlightCount> = HashMap::new();
+    for f in flights {
+        let entry = grouped.entry(&f.model).or_insert_with(|| ModelFlightCount {
+            model: f.model.clone(),
+            short_name: f.short_name.clone(),
+            count: 0,
+        });
+        entry.count += 1;
     }
-    let mut models: Vec<ModelFlightCount> = grouped
-        .into_iter()
-        .map(|(model, (short_name, cnt))| ModelFlightCount {
-            model,
-            short_name,
-            count: cnt,
-        })
-        .collect();
+    let mut models: Vec<ModelFlightCount> = grouped.into_values().collect();
     models.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.model.cmp(&b.model)));
     let summary_label = if models.is_empty() {
         None
@@ -420,7 +426,7 @@ fn pool_flight_summary(
     } else {
         Some(format!("{}+{}", models[0].short_name, models.len() - 1))
     };
-    (local_cnt, peer_cnt, summary_label, models)
+    (summary_label, models)
 }
 
 fn account_flight_summary(
@@ -441,34 +447,8 @@ fn account_flight_summary(
             }
         })
         .collect();
-    let count = matching.len();
-    let mut grouped: HashMap<String, (String, usize)> = HashMap::new();
-    for f in &matching {
-        let label = compact_model_name(&f.model);
-        let short = ultra_short_model_name(&f.model);
-        let entry = grouped.entry(label).or_insert((short, 0));
-        entry.1 += 1;
-    }
-    let mut models: Vec<ModelFlightCount> = grouped
-        .into_iter()
-        .map(|(model, (short_name, cnt))| ModelFlightCount {
-            model,
-            short_name,
-            count: cnt,
-        })
-        .collect();
-    models.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.model.cmp(&b.model)));
-
-    let summary_label = if models.is_empty() {
-        None
-    } else if models.len() == 1 {
-        Some(models[0].short_name.clone())
-    } else {
-        // Multi-model concurrent indicator: primary short model + "+N" other distinct models
-        Some(format!("{}+{}", models[0].short_name, models.len() - 1))
-    };
-
-    (count, summary_label, models)
+    let (summary_label, models) = summarize_models(&matching);
+    (matching.len(), summary_label, models)
 }
 
 fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> TelemetrySnapshot {
@@ -743,10 +723,12 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
             let Some(t) = as_f64(ev.get("t")) else {
                 continue;
             };
+            let model = as_str(ev.get("model")).unwrap_or_default();
             bucket_events.push(BucketDebitEvent {
                 t,
                 pool: as_str(ev.get("pool")).unwrap_or_default(),
-                model: as_str(ev.get("model")).unwrap_or_default(),
+                short_name: ultra_short_model_name(&model),
+                model,
                 bp: as_f64(ev.get("bp")).unwrap_or(0.0),
                 dur: as_f64(ev.get("dur")).unwrap_or(0.0),
             });
@@ -827,4 +809,40 @@ pub async fn trigger_force_refresh(
     let ex_ref = new_ex.as_ref().unwrap_or(extras);
     let (snap, ex2) = fetch_fast_telemetry(client, cfg, ex_ref).await;
     (snap, new_ex.or(ex2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn flight_summaries_preserve_full_model_ids_for_aliases() {
+        let rows = json!([
+            {"model": "gemini-4-carbon-medium"},
+            {"model": "gemini-4-neon-medium"},
+            {"model": "gemini-4-carbon-high"},
+            {"model": "gemini-4-carbon-medium"}
+        ]);
+        let flights = parse_flights(rows.as_array());
+        assert_eq!(flights[0].model, "gemini-4-carbon-medium");
+        assert_eq!(flights[1].model, "gemini-4-neon-medium");
+
+        let (_, _, _, pool) = pool_flight_summary(&flights, "gemini");
+        let (_, _, account) = account_flight_summary(&flights, "agy");
+        for models in [pool, account] {
+            let counts: Vec<_> = models
+                .iter()
+                .map(|m| (m.model.as_str(), m.short_name.as_str(), m.count))
+                .collect();
+            assert_eq!(
+                counts,
+                [
+                    ("gemini-4-carbon-medium", "4C", 2),
+                    ("gemini-4-carbon-high", "4C", 1),
+                    ("gemini-4-neon-medium", "4N", 1),
+                ]
+            );
+        }
+    }
 }

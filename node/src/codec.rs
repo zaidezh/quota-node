@@ -935,6 +935,7 @@ impl E2eeCipher {
         out
     }
 
+    #[cfg(test)]
     pub fn seal_link_batches(
         &self,
         tx: &mut WireDeltaState,

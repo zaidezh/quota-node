@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 const L3_L4_OVERHEAD_UDP: u64 = 64;
-const L3_L4_OVERHEAD_TCP: u64 = 52;
+pub(crate) const L3_L4_OVERHEAD_TCP: u64 = 52;
 
 fn now_unix() -> f64 {
     SystemTime::now()
@@ -142,10 +142,9 @@ pub async fn run_mesh_supervisor(
         workers.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(30));
             let mut previous = Vec::new();
-            let mut last_digest = Instant::now();
-            iv.tick().await;
+            let mut last_digest = iv.tick().await;
             loop {
-                iv.tick().await;
+                let tick = iv.tick().await;
                 let digest_env = {
                     let mut g = st.write().await;
                     let now_u = now_unix();
@@ -183,11 +182,11 @@ pub async fn run_mesh_supervisor(
                             monthly_cap_x10_mb: (lk.monthly_cap_mb * 10.0).round().max(0.0) as u64,
                         });
                     }
-                    if edges.is_empty() || !digest_due(&previous, &edges, last_digest.elapsed()) {
+                    if edges.is_empty() || !digest_due(&previous, &edges, tick - last_digest) {
                         None
                     } else {
                         previous.clone_from(&edges);
-                        last_digest = Instant::now();
+                        last_digest = tick;
                         let seq = g.next_seq();
                         let inc = g.incarnation;
                         Some(MeshEnvelope {
@@ -491,7 +490,7 @@ pub async fn handle_inbound_envelope(
     count_packet: bool,
     now_u: f64,
 ) {
-    let mut should_relay = false;
+    let mut relay = None;
     {
         let mut g = state.write().await;
         g.codec_stats.frames_rx = g.codec_stats.frames_rx.saturating_add(1);
@@ -535,7 +534,17 @@ pub async fn handle_inbound_envelope(
                 )
             {
                 g.codec_stats.relayed_frames = g.codec_stats.relayed_frames.saturating_add(1);
-                should_relay = true;
+                let mut forwarded = env.clone();
+                forwarded.ttl -= 1;
+                if let WirePayload::AnchorResidual { pool, .. } = env.payload {
+                    let gauge = &g.pools[pool as usize];
+                    if gauge.last_anchor_ts == env.ts_ds as f64 / 10.0
+                        && gauge.last_anchor_origin == env.origin_name
+                    {
+                        g.ws_anchors[pool as usize] = Some(forwarded.clone());
+                    }
+                }
+                relay = Some(forwarded);
             }
         }
 
@@ -572,9 +581,7 @@ pub async fn handle_inbound_envelope(
         );
     }
 
-    if should_relay {
-        let mut fwd = env.clone();
-        fwd.ttl = fwd.ttl.saturating_sub(1);
+    if let Some(fwd) = relay {
         let _ = relay_tx.send((source_link_id.to_string(), fwd));
     }
 }
@@ -830,14 +837,27 @@ fn critical(payload: &WirePayload) -> bool {
 // order. Debit events and dictionary definitions are never interchangeable.
 fn coalesce_push(batch: &mut Vec<MeshEnvelope>, env: MeshEnvelope) {
     use WirePayload::*;
-    batch.retain(|old| !match (&old.payload, &env.payload) {
-        (FlightDelta { .. }, FlightDelta { .. }) | (LinkDigest { .. }, LinkDigest { .. }) => {
-            old.origin_name == env.origin_name
+    let previous = batch
+        .iter()
+        .position(|old| match (&old.payload, &env.payload) {
+            (FlightDelta { .. }, FlightDelta { .. }) | (LinkDigest { .. }, LinkDigest { .. }) => {
+                old.origin_name == env.origin_name
+            }
+            (AnchorResidual { pool: a, .. }, AnchorResidual { pool: b, .. }) => a == b,
+            (CurveCrdt { model_name: a, .. }, CurveCrdt { model_name: b, .. }) => {
+                old.origin_name == env.origin_name && a == b
+            }
+            _ => false,
+        });
+    if let Some(i) = previous {
+        let old = &batch[i];
+        if matches!(env.payload, CurveCrdt { .. })
+            && (old.incarnation, old.seq) >= (env.incarnation, env.seq)
+        {
+            return;
         }
-        (AnchorResidual { pool: a, .. }, AnchorResidual { pool: b, .. }) => a == b,
-        (CurveCrdt { model_name: a, .. }, CurveCrdt { model_name: b, .. }) => a == b,
-        _ => false,
-    });
+        batch.remove(i);
+    }
     batch.push(env);
 }
 
@@ -847,7 +867,7 @@ struct Outbox {
     started: Option<Instant>,
     last_hb: Option<Instant>,
     last_hb_seq: u64,
-    digests: HashMap<String, Vec<LinkDigestEntry>>,
+    digests: HashMap<String, (Vec<LinkDigestEntry>, Instant)>,
 }
 
 impl Outbox {
@@ -857,11 +877,18 @@ impl Outbox {
                 return critical(&env.payload);
             }
             if let WirePayload::LinkDigest { edges } = &env.payload {
-                let previous = self.digests.entry(env.origin_name.clone()).or_default();
-                if tier == BudgetTier::Throttled && !topology_changed(previous, edges) {
-                    return false;
+                if let Some((previous, sent)) = self.digests.get(&env.origin_name) {
+                    // A suppressed update may be followed by 120s of silence.
+                    // Leave 15s for coalescing and delivery before the 180s expiry.
+                    if tier == BudgetTier::Throttled
+                        && sent.elapsed() < Duration::from_secs(45)
+                        && !topology_changed(previous, edges)
+                    {
+                        return false;
+                    }
                 }
-                previous.clone_from(edges);
+                self.digests
+                    .insert(env.origin_name.clone(), (edges.clone(), Instant::now()));
             }
             true
         });
@@ -1363,9 +1390,23 @@ type WebSocketSink<'a> = dyn futures_util::Sink<Message, Error = tokio_tungsteni
     + Unpin
     + Send
     + 'a;
+type InboundWsSink =
+    futures_util::stream::SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>;
+
 enum StreamSink<'a> {
     Ssh(&'a mut (dyn tokio::io::AsyncWrite + Unpin + Send)),
     Ws(&'a mut WebSocketSink<'a>),
+    InboundWs(&'a mut InboundWsSink),
+}
+
+pub(crate) async fn write_inbound_ws_batch(
+    state: &RwLock<NodeState>,
+    sink: &mut InboundWsSink,
+    link_id: &str,
+    tx_delta: &mut WireDeltaState,
+    envs: &[MeshEnvelope],
+) -> std::io::Result<()> {
+    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::InboundWs(sink)).await
 }
 
 async fn write_ssh_qwire_batch(
@@ -1458,14 +1499,19 @@ async fn write_stream_batch(
                 .send(Message::Binary(packet.into()))
                 .await
                 .map_err(std::io::Error::other)?,
+            StreamSink::InboundWs(writer) => writer
+                .send(axum::extract::ws::Message::Binary(packet.into()))
+                .await
+                .map_err(std::io::Error::other)?,
         }
         let mut g = state.write().await;
-        if ssh && !g.link_stats.contains_key(link_id) {
+        if (ssh || matches!(sink, StreamSink::InboundWs(_))) && !g.link_stats.contains_key(link_id)
+        {
             g.link_stats.insert(
                 link_id.to_owned(),
                 LinkLiveStats {
                     link_id: link_id.to_owned(),
-                    transport: "ssh_stdio".into(),
+                    transport: if ssh { "ssh_stdio" } else { "tcp_e2ee" }.into(),
                     enabled: true,
                     ..Default::default()
                 },
@@ -1989,6 +2035,23 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_keeps_newest_curve_per_origin_and_model() {
+        let mut batch = Vec::new();
+        for (origin, seq) in [("a", 1), ("b", 2), ("a", 3), ("a", 2)] {
+            let mut env = envelope(seq, curve("shared"));
+            env.origin_name = origin.into();
+            coalesce_push(&mut batch, env);
+        }
+        assert_eq!(
+            batch
+                .iter()
+                .map(|e| (e.origin_name.as_str(), e.seq))
+                .collect::<Vec<_>>(),
+            [("b", 2), ("a", 3)]
+        );
+    }
+
+    #[test]
     fn coalesce_push_replaces_snapshots_in_order_and_preserves_debits() {
         let mut batch = Vec::new();
         for seq in [1, 2] {
@@ -2079,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_digests_wait_and_throttled_links_only_report_topology() {
+    fn throttled_links_refresh_steady_digests_and_report_topology_immediately() {
         let old = [digest_entry()];
         let mut new = old.clone();
         new[0].tx_bytes += 100;
@@ -2104,6 +2167,13 @@ mod tests {
             out.filter(BudgetTier::Throttled);
             assert_eq!(out.batch.len(), count);
         }
+        let steady = out.batch[0].clone();
+        out.filter(BudgetTier::Throttled);
+        assert!(out.batch.is_empty());
+        out.digests.get_mut(&steady.origin_name).unwrap().1 -= Duration::from_secs(120);
+        out.batch.push(steady);
+        out.filter(BudgetTier::Throttled);
+        assert_eq!(out.batch.len(), 1);
         out.filter(BudgetTier::HardCap);
         assert!(out.batch.is_empty());
     }
@@ -2347,6 +2417,27 @@ mod tests {
         .unwrap();
         worker.abort();
         let _ = worker.await;
+    }
+
+    #[tokio::test]
+    async fn ws_initial_anchors_preserve_relay_origin_and_hop_limit() {
+        let dir = TestDir::new();
+        let state = Arc::new(RwLock::new(dir.boot()));
+        let (tx, _) = broadcast::channel(8);
+        let mut env = envelope(42, anchor(PoolCode::Codex));
+        handle_inbound_envelope(&state, &tx, "in", &env, 1, 1, 1, true, 1000.0).await;
+        {
+            let st = state.read().await;
+            let cached = st.ws_anchors[0].as_ref().unwrap();
+            assert_eq!(cached.origin_name, env.origin_name);
+            assert_eq!((cached.incarnation, cached.seq), (env.incarnation, env.seq));
+            assert_eq!(cached.ttl, env.ttl - 1);
+        }
+        env.seq += 1;
+        env.ts_ds += 1;
+        env.ttl = 1;
+        handle_inbound_envelope(&state, &tx, "in", &env, 1, 1, 1, true, 1000.1).await;
+        assert!(state.read().await.ws_anchors[0].is_none());
     }
 
     #[tokio::test]

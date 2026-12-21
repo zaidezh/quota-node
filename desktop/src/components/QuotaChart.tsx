@@ -193,9 +193,10 @@ function aggregatePoolBuckets(
 
   for (const ev of events) {
     if (ev.pool !== pool) continue;
-    if (ev.t < fromUnix - bucketSec || ev.t > toUnix + bucketSec) continue;
-    const b0 = Math.floor(ev.t / bucketSec) * bucketSec;
-    if (b0 + bucketSec <= fromUnix || b0 >= toUnix) continue;
+    if (ev.t < fromUnix || ev.t > toUnix) continue;
+    const start = Math.floor(ev.t / bucketSec) * bucketSec;
+    // An event exactly on the right boundary belongs to the last visible bucket.
+    const b0 = start === toUnix ? start - bucketSec : start;
 
     let b = map.get(b0);
     if (!b) {
@@ -210,7 +211,7 @@ function aggregatePoolBuckets(
       };
       map.set(b0, b);
     }
-    const fam = resolveModelAlias(ev.model, modelToFamily(ev.model), modelAliases);
+    const fam = resolveModelAlias(ev.model, ev.shortName ?? ev.model, modelAliases, modelToFamily(ev.model));
     b.totalBp += Math.max(0, ev.bp || 0);
     b.calls += 1;
     b.concurrency += Math.max(1.0, ev.dur || 6.0) / bucketSec;
@@ -262,7 +263,7 @@ function smoothHighPrecisionSeries(
   const rawPts = Array.from(sourceMap.entries())
     .map(([t, v]) => ({ t, v }))
     .sort((a, b) => a.t - b.t);
-  if (rawPts.length < 3) return rawPts;
+  if (rawPts.length < 2) return rawPts;
 
   // Split into contiguous reset cycles
   const cycles: Array<Array<{ t: number; v: number }>> = [];
@@ -282,8 +283,12 @@ function smoothHighPrecisionSeries(
   const out: Array<{ t: number; v: number }> = [];
   for (const cyc of cycles) {
     const n = cyc.length;
-    if (n < 3) {
-      out.push(...cyc);
+    if (n === 1) {
+      out.push(cyc[0]);
+      continue;
+    }
+    if (n === 2) {
+      out.push({ t: cyc[0].t, v: Math.max(cyc[0].v, cyc[1].v) }, cyc[1]);
       continue;
     }
     // 1. Suppress isolated 1-poll upward glitches so they never lift the suffix-max hull
@@ -522,6 +527,11 @@ function nearestVal(pts: Array<{ t: number; v: number }>, targetT: number): numb
 
 const SEVEN_DAYS = 7 * 86400;
 
+export function cycleDomain(resetUnix: number | null, nowUnix: number) {
+  const to = resetUnix && resetUnix > nowUnix - 86400 ? resetUnix : nowUnix;
+  return { from: to - SEVEN_DAYS, to };
+}
+
 export const QuotaChart: React.FC<QuotaChartProps> = ({
   series,
   bucketEvents = [],
@@ -605,17 +615,11 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   const domains = useMemo(() => {
     const uFrom = Math.min(rangeFrom, rangeTo - 300);
     const uTo = Math.max(rangeTo, uFrom + 300);
-    const makeCycle = (resetU: number | null) => {
-      if (resetU && resetU > nowUnix - 86400) {
-        return { from: resetU - SEVEN_DAYS, to: resetU };
-      }
-      return { from: nowUnix - SEVEN_DAYS, to: nowUnix };
-    };
     if (axisMode === "reset_split" || axisMode === "reset_align") {
       return {
-        codex: makeCycle(pools.codex.resetUnix),
-        gemini: makeCycle(pools.gemini.resetUnix),
-        claude: makeCycle(pools.claude.resetUnix),
+        codex: cycleDomain(pools.codex.resetUnix, nowUnix),
+        gemini: cycleDomain(pools.gemini.resetUnix, nowUnix),
+        claude: cycleDomain(pools.claude.resetUnix, nowUnix),
       };
     }
     return {

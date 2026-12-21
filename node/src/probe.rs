@@ -154,7 +154,7 @@ impl TailCursor {
     fn position(
         &mut self,
         file: &mut File,
-        initial_scan_done: bool,
+        baseline_since: Option<f64>,
         codex: bool,
     ) -> std::io::Result<u64> {
         let meta = file.metadata()?;
@@ -196,22 +196,13 @@ impl TailCursor {
                     || old.fingerprint != blake3::hash(&header[..old.prefix_len])
             });
         if self.identity.is_none() || changed {
-            let skip = !initial_scan_done;
-            let sniffed = if skip && len > 0 {
-                sniff_model_from_file(file, len)
-            } else {
-                None
-            };
+            let skip = baseline_since.is_some();
+            let sniffed = baseline_since
+                .filter(|_| len > 0)
+                .and_then(|since| sniff_model_from_file(file, len, codex, since, now_unix()));
             *self = TailCursor {
                 offset: if skip { len } else { 0 },
-                model: sniffed.unwrap_or_else(|| {
-                    if codex {
-                        "codex"
-                    } else {
-                        "gemini"
-                    }
-                    .to_owned()
-                }),
+                model: sniffed.unwrap_or_else(|| if codex { "codex" } else { "gemini" }.to_owned()),
                 ..Default::default()
             };
             if skip && len > 0 {
@@ -234,49 +225,75 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Best-effort read of the most recent `"model":"..."` in an existing JSONL log when attaching mid-session.
-fn sniff_model_from_file(file: &mut File, len: u64) -> Option<String> {
-    let extract = |buf: &[u8]| -> Option<String> {
-        let text = String::from_utf8_lossy(buf);
-        let mut found: Option<String> = None;
-        for line in text.lines() {
-            let s = line.trim();
-            if !s.starts_with('{') || !s.contains("\"model\"") {
+fn eligible_timestamp(obj: &Value, codex: bool, since: f64, now: f64) -> Option<f64> {
+    let key = if codex { "timestamp" } else { "created_at" };
+    parse_iso_ts(obj.get(key)?.as_str()?)
+        .filter(|&ts| ts >= since && ts <= now + MAX_FUTURE_SKEW_SEC)
+}
+
+fn declared_model(obj: &Value, codex: bool) -> Option<&str> {
+    let kind = obj.get("type")?.as_str()?;
+    let valid = if codex {
+        matches!(kind, "turn_context" | "session_meta" | "model")
+    } else {
+        matches!(kind, "PLANNER_RESPONSE" | "USER_INPUT")
+    };
+    if !valid {
+        return None;
+    }
+    let payload = obj.get("payload").and_then(|p| p.get("model"));
+    let root = obj.get("model");
+    let fields = if codex {
+        [payload, root]
+    } else {
+        [root, payload]
+    };
+    fields
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|m| !m.is_empty())
+}
+
+/// Inspect only complete records in the bounded head and tail windows.
+fn sniff_model_from_file(
+    file: &mut File,
+    len: u64,
+    codex: bool,
+    since: f64,
+    now: f64,
+) -> Option<String> {
+    // Include the preceding byte so a record starting exactly at the
+    // window boundary survives when the preceding byte is a newline.
+    let start = len.saturating_sub(65536 + 1);
+    for (offset, size) in [(start, len - start), (0, len.min(32768))] {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0; size as usize];
+        file.read_exact(&mut buf).ok()?;
+        let mut lines = buf.split_inclusive(|&b| b == b'\n');
+        if offset > 0 {
+            lines.next(); // May start in the middle of a record.
+        }
+        let mut found = None;
+        for line in lines.filter(|line| line.ends_with(b"\n")) {
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if !text.contains("\"model\"") {
                 continue;
             }
-            if let Ok(obj) = serde_json::from_str::<Value>(s) {
-                if let Some(m) = obj
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        obj.get("payload")
-                            .and_then(|p| p.get("model"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .filter(|m| !m.trim().is_empty())
-                {
-                    found = Some(m.trim().to_owned());
+            let Ok(obj) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if eligible_timestamp(&obj, codex, since, now).is_some() {
+                if let Some(model) = declared_model(&obj, codex) {
+                    found = Some(model.to_owned());
                 }
             }
         }
-        found
-    };
-    let tail_window = len.min(65536);
-    if file.seek(SeekFrom::Start(len - tail_window)).is_ok() {
-        let mut buf = vec![0u8; tail_window as usize];
-        if let Ok(n) = file.read(&mut buf) {
-            if let Some(m) = extract(&buf[..n]) {
-                return Some(m);
-            }
-        }
-    }
-    if len > tail_window && file.seek(SeekFrom::Start(0)).is_ok() {
-        let head_window = len.min(32768) as usize;
-        let mut buf = vec![0u8; head_window];
-        if let Ok(n) = file.read(&mut buf) {
-            if let Some(m) = extract(&buf[..n]) {
-                return Some(m);
-            }
+        if found.is_some() || start == 0 {
+            return found;
         }
     }
     None
@@ -352,11 +369,8 @@ fn is_ignored_dir_name(name: &str) -> bool {
 }
 
 fn is_noisy_event_path(path: &std::path::Path) -> bool {
-    path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(is_ignored_dir_name)
-    })
+    path.components()
+        .any(|c| c.as_os_str().to_str().is_some_and(is_ignored_dir_name))
 }
 
 impl Rescan {
@@ -398,6 +412,58 @@ pub async fn run_probe_loop(
         now_unix,
     )
     .await;
+}
+
+const TAIL_CHUNK: usize = 64 * 1024;
+
+enum TailRead {
+    Opened(PathBuf, TailCursor, bool),
+    Chunk(Vec<u8>),
+}
+
+// One producer walks the files in order. The bounded channel applies
+// backpressure before reading beyond a handful of chunks.
+fn stream_tails(
+    paths: Vec<PathBuf>,
+    mut cursors: HashMap<PathBuf, TailCursor>,
+    tx: mpsc::Sender<TailRead>,
+) -> HashMap<PathBuf, TailCursor> {
+    for path in paths {
+        let Some(name) = path.file_name().map(|s| s.to_string_lossy()) else {
+            continue;
+        };
+        if is_forbidden(&name) {
+            continue;
+        }
+        let codex = name.starts_with("rollout-") && name.ends_with(".jsonl");
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        let mut cur = cursors.remove(&path).unwrap_or_default();
+        let Ok(mut remaining) = cur.position(&mut file, None, codex) else {
+            cursors.insert(path, cur);
+            continue;
+        };
+        if tx
+            .blocking_send(TailRead::Opened(path, cur, codex))
+            .is_err()
+        {
+            break;
+        }
+        while remaining > 0 {
+            let mut bytes = vec![0; remaining.min(TAIL_CHUNK as u64) as usize];
+            let Ok(n) = file.read(&mut bytes) else { break };
+            if n == 0 {
+                break;
+            }
+            remaining -= n as u64;
+            bytes.truncate(n);
+            if tx.blocking_send(TailRead::Chunk(bytes)).is_err() {
+                return cursors;
+            }
+        }
+    }
+    cursors
 }
 
 async fn probe_worker(
@@ -483,7 +549,9 @@ async fn probe_worker(
                             } else {
                                 let mut cur = TailCursor::default();
                                 if File::open(&path)
-                                    .and_then(|mut f| cur.position(&mut f, false, codex))
+                                    .and_then(|mut f| {
+                                        cur.position(&mut f, Some(enabled_since), codex)
+                                    })
                                     .is_ok()
                                 {
                                     moved_cursors.insert(path, cur);
@@ -576,78 +644,50 @@ async fn probe_worker(
             let mut new_flights = Vec::new();
             let mut next_active_files = Vec::new();
 
-            // Offload blocking File::open / GetFileInformationByHandle / chunk reads off Tokio worker threads!
-            let moved_cursors = std::mem::take(&mut cursors);
-            let read_res = tokio::task::spawn_blocking(move || {
-                let mut cursors = moved_cursors;
-                let mut buf = Vec::new();
-                let mut bytes_read_batch = 0u64;
-                let mut read_items: Vec<(PathBuf, String, bool, Vec<Vec<String>>, u64)> = Vec::new();
-                for path in candidate_files {
-                    let Some(fname) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
-                        continue;
-                    };
-                    if is_forbidden(&fname) {
-                        continue;
-                    }
-                    let is_codex = fname.starts_with("rollout-") && fname.ends_with(".jsonl");
-                    let Ok(mut file) = File::open(&path) else {
-                        continue;
-                    };
-                    let cur = cursors.entry(path.clone()).or_default();
-                    let Ok(mut remaining) = cur.position(&mut file, true, is_codex) else {
-                        continue;
-                    };
-                    let mut chunks = Vec::new();
-                    let mut dropped = 0u64;
-                    while remaining > 0 {
-                        buf.resize(64 * 1024, 0);
-                        let limit = remaining.min(buf.len() as u64) as usize;
-                        let Ok(n) = file.read(&mut buf[..limit]) else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        bytes_read_batch += n as u64;
-                        cur.offset += n as u64;
-                        remaining -= n as u64;
-                        let lines = extract_complete_lines(&buf[..n], &mut cur.lines);
-                        dropped += std::mem::take(&mut cur.lines.dropped);
-                        if !lines.is_empty() {
-                            chunks.push(lines);
-                        }
-                    }
-                    read_items.push((path, fname, is_codex, chunks, dropped));
+            let (tx, mut rx) = mpsc::channel(4);
+            let previous = std::mem::take(&mut cursors);
+            let reader =
+                tokio::task::spawn_blocking(move || stream_tails(candidate_files, previous, tx));
+            let mut opened = Vec::new();
+            let mut bytes_read_batch = 0u64;
+            while let Some(item) = rx.recv().await {
+                if *config_rx.borrow() != generation {
+                    break;
                 }
-                (cursors, read_items, bytes_read_batch)
-            })
-            .await;
-
-            let Ok((updated_cursors, read_items, bytes_read_batch)) = read_res else {
-                continue;
-            };
-            cursors = updated_cursors;
-
-            for (path, fname, is_codex, chunks, dropped) in read_items {
-                let Some(cur) = cursors.get_mut(&path) else {
-                    continue;
+                let bytes = match item {
+                    TailRead::Opened(path, cur, codex) => {
+                        opened.push((path, cur, codex));
+                        continue;
+                    }
+                    TailRead::Chunk(bytes) => bytes,
                 };
-                if !chunks.is_empty() || dropped > 0 {
+                let (_, cur, is_codex) = opened.last_mut().expect("file opened before chunks");
+                cur.offset += bytes.len() as u64;
+                bytes_read_batch += bytes.len() as u64;
+                let lines = extract_complete_lines(&bytes, &mut cur.lines);
+                let dropped = std::mem::take(&mut cur.lines.dropped);
+                if !lines.is_empty() || dropped > 0 {
                     let mut st = state.write().await;
                     if !st.config.has_role(NodeRole::Probe) || *config_rx.borrow() != generation {
                         break;
                     }
                     st.probe_metrics.oversized_lines_dropped += dropped;
-                    for lines in chunks {
-                        let now_u = parse_clock();
-                        if is_codex {
-                            parse_codex_lines(&lines, cur, now_u, enabled_since, &mut st);
-                        } else {
-                            parse_agy_lines(&lines, cur, now_u, enabled_since, &mut st);
-                        }
+                    let now_u = parse_clock();
+                    if *is_codex {
+                        parse_codex_lines(&lines, cur, now_u, enabled_since, &mut st);
+                    } else {
+                        parse_agy_lines(&lines, cur, now_u, enabled_since, &mut st);
                     }
                 }
+            }
+            drop(rx);
+            cursors = reader.await.unwrap_or_default();
+            if *config_rx.borrow() != generation {
+                break;
+            }
+            for (path, cursor, is_codex) in opened {
+                let cur = cursors.entry(path.clone()).or_insert(cursor);
+                let fname = path.file_name().unwrap().to_string_lossy();
                 let now_u = now_unix();
 
                 if is_codex {
@@ -797,13 +837,7 @@ fn parse_codex_lines(
         let Ok(obj) = serde_json::from_str::<Value>(s) else {
             continue;
         };
-        let ev_ts_opt = obj
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_ts);
-        let Some(ev_t) =
-            ev_ts_opt.filter(|&ts| ts >= boot_unix && ts <= now_u + MAX_FUTURE_SKEW_SEC)
-        else {
+        let Some(ev_t) = eligible_timestamp(&obj, true, boot_unix, now_u) else {
             continue;
         };
         let ot = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -826,10 +860,8 @@ fn parse_codex_lines(
             cur.flight_start(ev_t);
         }
         cur.last_ev_ts = cur.last_ev_ts.max(ev_t);
-        if ot == "turn_context" {
-            if let Some(m) = pl.and_then(|p| p.get("model")).and_then(|v| v.as_str()) {
-                cur.model = m.to_string();
-            }
+        if let Some(model) = declared_model(&obj, true) {
+            cur.model = model.to_owned();
         } else if ot == "event_msg" && pt == "token_count" {
             // P0-04: Skip historical pre-boot records when reopening an older conversation file!
             // Check embedded official Codex rate_limits (0-network passive anchor!)
@@ -854,6 +886,7 @@ fn parse_codex_lines(
                         let self_node = st.config.node_id.clone();
                         st.record_anchor(
                             AnchorRecord {
+                                source_version: None,
                                 event_ordinal: 0,
                                 ts_sec: ev_t,
                                 pool: PoolCode::Codex,
@@ -925,13 +958,7 @@ fn parse_agy_lines(
             continue;
         };
         let lt = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let ev_t_opt = obj
-            .get("created_at")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_ts);
-        let Some(ev_t) =
-            ev_t_opt.filter(|&ts| ts >= boot_unix && ts <= now_u + MAX_FUTURE_SKEW_SEC)
-        else {
+        let Some(ev_t) = eligible_timestamp(&obj, false, boot_unix, now_u) else {
             continue;
         };
         if ev_t - cur.last_ev_ts > cur.agy_limit() {
@@ -944,7 +971,7 @@ fn parse_agy_lines(
             .and_then(|v| v.as_array())
             .map(|a| !a.is_empty())
             .unwrap_or(false);
-        if let Some(m) = obj.get("model").and_then(|v| v.as_str()) {
+        if let Some(m) = declared_model(&obj, false) {
             cur.model = m.to_string();
         }
         cur.last_ev_ts = cur.last_ev_ts.max(ev_t);
@@ -1082,6 +1109,7 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
     if let Some((pct, rt_str, rt_sec)) = gem_w {
         st.record_anchor(
             AnchorRecord {
+                source_version: None,
                 event_ordinal: 0,
                 ts_sec: now_u2,
                 pool: PoolCode::Gemini,
@@ -1100,6 +1128,7 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
     if let Some((pct, rt_str, rt_sec)) = cld_w {
         st.record_anchor(
             AnchorRecord {
+                source_version: None,
                 event_ordinal: 0,
                 ts_sec: now_u2,
                 pool: PoolCode::Claude,
@@ -1238,6 +1267,93 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn large_tail_is_backpressured_and_parsed_in_bounded_chunks() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let path = dir.0.join("transcript.jsonl");
+        let row = serde_json::json!({
+            "created_at": "1970-01-01T00:16:40Z", "type": "PLANNER_RESPONSE",
+            "output_tokens": 10, "padding": "x".repeat(TAIL_CHUNK + 7)
+        });
+        let input = format!("{row}\n").repeat(24);
+        fs::write(&path, &input).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let reader =
+            tokio::task::spawn_blocking(move || stream_tails(vec![path], HashMap::new(), tx));
+        let Some(TailRead::Opened(_, mut cur, false)) = rx.recv().await else {
+            panic!()
+        };
+        let mut total = 0;
+        let mut chunks = 0;
+        while let Some(TailRead::Chunk(bytes)) = rx.recv().await {
+            assert!(bytes.len() <= TAIL_CHUNK);
+            if chunks == 0 {
+                assert!(!reader.is_finished());
+            }
+            total += bytes.len();
+            chunks += 1;
+            let lines = extract_complete_lines(&bytes, &mut cur.lines);
+            parse_agy_lines(&lines, &mut cur, 1000.0, 1000.0, &mut st);
+        }
+        reader.await.unwrap();
+        assert!(chunks > 24);
+        assert_eq!(total, input.len());
+        assert_eq!(st.debits.len(), 24);
+        assert!(cur.lines.pending.is_empty());
+    }
+
+    #[test]
+    fn sniff_only_uses_eligible_model_declarations() {
+        let dir = crate::regression::TestDir::new();
+        let path = dir.0.join("log.jsonl");
+        for (codex, kind, stamp) in [
+            (true, "turn_context", "timestamp"),
+            (true, "session_meta", "timestamp"),
+            (false, "PLANNER_RESPONSE", "created_at"),
+            (false, "USER_INPUT", "created_at"),
+        ] {
+            let valid = "1970-01-01T00:16:40Z";
+            let mut bad = String::new();
+            for ts in [
+                None,
+                Some("invalid"),
+                Some("1970-01-01T00:16:39Z"),
+                Some("1970-01-01T00:16:42.001Z"),
+            ] {
+                let mut row = serde_json::json!({"type":kind,"model":"claude"});
+                if let Some(ts) = ts {
+                    row[stamp] = ts.into();
+                }
+                bad.push_str(&format!("{row}\n"));
+            }
+            let wrong =
+                serde_json::json!({(stamp):valid,"type":"unrelated","payload":{"model":"claude"}});
+            bad.push_str(&format!("{wrong}\n"));
+            let sniff = |text: &str| {
+                fs::write(&path, text).unwrap();
+                sniff_model_from_file(
+                    &mut File::open(&path).unwrap(),
+                    text.len() as u64,
+                    codex,
+                    1000.0,
+                    1000.0,
+                )
+            };
+            assert_eq!(sniff(&bad), None);
+            let good = if codex {
+                serde_json::json!({(stamp):valid,"type":kind,"payload":{"model":"current"}})
+            } else {
+                serde_json::json!({(stamp):valid,"type":kind,"model":"current"})
+            };
+            assert_eq!(sniff(&format!("{good}\n{bad}")).as_deref(), Some("current"));
+            let mut tail = format!("{good}\n{bad}");
+            tail.push_str(&" ".repeat(65536 - tail.len()));
+            let log = format!("{}\n{tail}", " ".repeat(40000));
+            assert_eq!(sniff(&log).as_deref(), Some("current"));
+        }
+    }
+
     #[test]
     fn watcher_overflow_error_and_rescan_request_a_sweep() {
         let (tx, _rx) = mpsc::channel(1);
@@ -1371,7 +1487,8 @@ mod tests {
         let mut cur = TailCursor::default();
         let mut poll = |st: &mut NodeState| {
             let mut f = File::open(&path).unwrap();
-            let n = cur.position(&mut f, cur.identity.is_some(), false).unwrap();
+            let baseline = cur.identity.is_none().then_some(boot);
+            let n = cur.position(&mut f, baseline, false).unwrap();
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes).unwrap();
             assert_eq!(n, bytes.len() as u64);
@@ -1474,7 +1591,7 @@ mod tests {
         let prefix = vec![b'a'; 300];
         fs::write(&path, &prefix).unwrap();
         let mut old = File::open(&path).unwrap();
-        assert_eq!(cur.position(&mut old, true, true).unwrap(), 300);
+        assert_eq!(cur.position(&mut old, None, true).unwrap(), 300);
         cur.offset = 300;
         let new_path = dir.0.join("new");
         let mut new = File::create(&new_path).unwrap();
@@ -1491,7 +1608,7 @@ mod tests {
         drop(new);
         fs::rename(new_path, &path).unwrap();
         assert_eq!(
-            cur.position(&mut File::open(path).unwrap(), true, true)
+            cur.position(&mut File::open(path).unwrap(), None, true)
                 .unwrap(),
             304
         );

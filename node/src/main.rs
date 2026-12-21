@@ -15,6 +15,7 @@ use crate::mesh::{bridge_stdio, run_mesh_supervisor};
 use crate::probe::run_probe_loop;
 use crate::state::NodeState;
 use crate::storage::AppendOnlyStore;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,32 @@ fn now_unix() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn validate_binds(api: &str, mesh: &str) -> Result<(), &'static str> {
+    let (api, mesh) = (api.trim(), mesh.trim());
+    if !api.is_empty()
+        && !mesh.is_empty()
+        && (api == mesh
+            || matches!((api.parse::<SocketAddr>(), mesh.parse::<SocketAddr>()),
+                (Ok(a), Ok(b)) if a == b))
+    {
+        return Err(
+            "api_bind and mesh_ws_bind must use distinct addresses to isolate HTTP API routes",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reject_conflicting_listener_addresses() {
+    assert!(validate_binds(" [::1]:3174 ", "[::1]:3174").is_err());
+    assert!(validate_binds("[0:0:0:0:0:0:0:1]:3174", "[::1]:3174").is_err());
+    assert!(validate_binds("same", " same ").is_err());
+    assert!(validate_binds("[::1]:3174", "[::1]:3175").is_ok());
+    assert!(validate_binds("", "  ").is_ok());
+    assert!(validate_binds("[::1]:3174", " ").is_ok());
 }
 
 #[tokio::main]
@@ -85,6 +112,12 @@ async fn main() {
             std::process::exit(3);
         }
         return;
+    }
+    cfg.api_bind = cfg.api_bind.trim().to_owned();
+    cfg.mesh_ws_bind = cfg.mesh_ws_bind.trim().to_owned();
+    if let Err(e) = validate_binds(&cfg.api_bind, &cfg.mesh_ws_bind) {
+        eprintln!("[quota-node] FATAL: {e}");
+        std::process::exit(2);
     }
     let now_u = now_unix();
     let store = AppendOnlyStore::open(&cfg.data_path(), now_u, true).unwrap_or_else(|e| {
@@ -183,7 +216,7 @@ async fn main() {
         cfg.data_dir
     );
 
-    if !mesh_ws_bind.is_empty() && mesh_ws_bind != api_bind {
+    if !mesh_ws_bind.is_empty() {
         let ws_app = build_mesh_ws_router(ctx.clone());
         match tokio::net::TcpListener::bind(&mesh_ws_bind).await {
             Ok(listener) => {

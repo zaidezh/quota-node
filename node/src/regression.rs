@@ -41,6 +41,7 @@ impl Drop for TestDir {
 
 fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
     AnchorRecord {
+        source_version: None,
         event_ordinal: 0,
         ts_sec,
         pool,
@@ -99,6 +100,46 @@ async fn same_decisecond_balance_follows_ordinal_across_compaction() {
             check(&dir.boot());
         }
     }
+}
+
+#[tokio::test]
+async fn reconnect_anchor_with_new_sequence_preserves_same_decisecond_debit() {
+    let source = TestDir::new();
+    let receiver = TestDir::new();
+    let mut sender = source.boot();
+    let mut peer = receiver.boot_as("peer");
+    let pool = PoolCode::Codex;
+    sender.record_anchor(reading(pool, 1000.039, 80.0), true, true);
+    sender.record_local_debit(1000.039, pool, "gpt-5", 100_000, 10.0, 700);
+    let original = sender.outbound_queue.front().unwrap().clone();
+    for env in &sender.outbound_queue {
+        assert!(peer.ingest_remote_envelope(env, 1000.1));
+    }
+    assert_eq!(peer.pools[0].rem_pct, Some(79.905));
+    compact(sender).await;
+    let restored = source.boot();
+    let mut replay = restored.ws_anchors[0].clone().unwrap();
+    assert_eq!(
+        (
+            &replay.origin_name,
+            replay.incarnation,
+            replay.seq,
+            replay.ts_ds
+        ),
+        (
+            &original.origin_name,
+            original.incarnation,
+            original.seq,
+            original.ts_ds
+        )
+    );
+    assert!(!peer.ingest_remote_envelope(&replay, 1001.0));
+    // Older WS servers could reissue the same reading under a fresh sequence.
+    replay.seq += 100;
+    assert!(peer.ingest_remote_envelope(&replay, 1001.0));
+    assert_eq!(peer.pools[0].rem_pct, Some(79.905));
+    compact(peer).await;
+    assert_eq!(receiver.boot_as("peer").pools[0].rem_pct, Some(79.905));
 }
 
 #[tokio::test]
@@ -458,7 +499,9 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
     let dir = TestDir::new();
-    let node = dir.boot();
+    let mut node = dir.boot();
+    node.record_anchor(reading(PoolCode::Codex, 1000.0, 80.0), true, true);
+    let original = node.outbound_queue.pop_front().unwrap();
     let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
     let state = Arc::new(RwLock::new(node));
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
@@ -487,6 +530,7 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
         let mut rx_b = WireDeltaState::default();
         let mut tx_a = WireDeltaState::default();
         let mut tx_b = WireDeltaState::default();
+        let mut received = std::collections::HashMap::new();
         for (ws, rx, tx, name) in [
             (&mut a, &mut rx_a, &mut tx_a, "a"),
             (&mut b, &mut rx_b, &mut tx_b, "b"),
@@ -503,9 +547,49 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             let packet = cipher.seal_batch(&tx.encode_link(&[hello]));
             ws.send(Message::Binary(packet.into())).await.unwrap();
             let bytes = ws.next().await.unwrap().unwrap().into_data();
+            received.insert(name, bytes.len() as u64);
             for frame in cipher.open_any(&bytes).unwrap() {
                 rx.decode_envelope(&frame).unwrap();
             }
+            let bytes = ws.next().await.unwrap().unwrap().into_data();
+            *received.get_mut(name).unwrap() += bytes.len() as u64;
+            let frames = cipher.open_any(&bytes).unwrap();
+            let anchor = rx.decode_envelope(&frames[0]).unwrap();
+            assert!(matches!(anchor.payload, WirePayload::AnchorResidual { .. }));
+            assert_eq!(
+                (
+                    &anchor.origin_name,
+                    anchor.incarnation,
+                    anchor.seq,
+                    anchor.ts_ds
+                ),
+                (
+                    &original.origin_name,
+                    original.incarnation,
+                    original.seq,
+                    original.ts_ds
+                )
+            );
+
+            let mut hb = envelope(
+                1,
+                WirePayload::Heartbeat {
+                    active_flights: 0,
+                    mode_code: 0,
+                    echo_seq: 0,
+                },
+            );
+            hb.origin_name = name.into();
+            let packet = cipher.seal_batch(&tx.encode_link(&[hb]));
+            ws.send(Message::Binary(packet.into())).await.unwrap();
+            let bytes = ws.next().await.unwrap().unwrap().into_data();
+            *received.get_mut(name).unwrap() += bytes.len() as u64;
+            let frames = cipher.open_any(&bytes).unwrap();
+            let ack = rx.decode_envelope(&frames[0]).unwrap();
+            assert!(matches!(
+                ack.payload,
+                WirePayload::Heartbeat { echo_seq: 1, .. }
+            ));
         }
         for forward in [true, false] {
             let (src, dst, rx, name) = if forward {
@@ -513,12 +597,13 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             } else {
                 (&mut b, &mut a, &mut rx_a, "b")
             };
-            let mut env = remote_debit(1);
+            let mut env = remote_debit(2);
             env.origin_name = name.into();
             let tx = if forward { &mut tx_a } else { &mut tx_b };
             let bytes = cipher.seal_batch(&tx.encode_link(&[env]));
             src.send(Message::Binary(bytes.into())).await.unwrap();
             let bytes = dst.next().await.unwrap().unwrap().into_data();
+            *received.get_mut(if forward { "b" } else { "a" }).unwrap() += bytes.len() as u64;
             let relayed = cipher
                 .open_any(&bytes)
                 .unwrap()
@@ -529,16 +614,30 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             assert_eq!(relayed.origin_name, name);
             assert!(matches!(relayed.payload, WirePayload::DebitResidual { .. }));
         }
-        assert_eq!(
-            state
-                .read()
-                .await
-                .link_stats
-                .keys()
-                .filter(|k| k.starts_with("ws-in-"))
-                .count(),
-            2
-        );
+        // A client can receive the packet before the server acquires the stats lock.
+        while state.read().await.codec_stats.packets_tx < 8 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let g = state.read().await;
+            assert_eq!(g.link_stats.len(), 2);
+            assert_eq!(g.codec_stats.packets_tx, 8);
+            assert_eq!(g.codec_stats.wire_bytes_tx, received.values().sum::<u64>());
+            for (id, link) in &g.link_stats {
+                assert!(id.starts_with("ws-in-"));
+                assert_eq!(link.tx_packets, 4);
+                assert_eq!(link.tx_header_bytes, 4 * crate::mesh::L3_L4_OVERHEAD_TCP);
+                assert_eq!(link.tx_wire_bytes, received[link.peer_name.as_str()]);
+                assert_eq!(link.rx_packets, 3);
+                assert_eq!(
+                    link.monthly_actual_mb * crate::state::MB,
+                    (link.tx_wire_bytes
+                        + link.rx_wire_bytes
+                        + link.tx_header_bytes
+                        + link.rx_header_bytes) as f64
+                );
+            }
+        }
         a.close(None).await.unwrap();
         b.close(None).await.unwrap();
         while !state.read().await.link_stats.is_empty() {

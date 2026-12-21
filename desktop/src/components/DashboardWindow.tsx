@@ -27,6 +27,7 @@ import { updateTelemetry } from "../telemetryState";
 import {
   QuotaChart,
   chooseBucketSec,
+  cycleDomain,
   fmtBucketLabel,
   type AxisMode,
   type BucketDensity,
@@ -314,27 +315,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       }
     },
     [history]
-  );
-
-  const handleFaderFromChange = useCallback(
-    (nextFrom: number) => {
-      setAxisMode("unified");
-      setHours(-1);
-      setRangeFrom(Math.min(nextFrom, rangeTo - 300));
-    },
-    [rangeTo]
-  );
-
-  const handleFaderToChange = useCallback(
-    (nextTo: number) => {
-      const now = Math.floor(Date.now() / 1000);
-      setAxisMode("unified");
-      setHours(-1);
-      const clamped = Math.max(nextTo, rangeFrom + 300);
-      setPinEndToNow(Math.abs(clamped - now) < 90);
-      setRangeTo(clamped);
-    },
-    [rangeFrom]
   );
 
   const handleChartZoom = useCallback((nextFrom: number, nextTo: number) => {
@@ -641,19 +621,18 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           const pickRate = (p?: QuotaPoolData): number =>
             p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0;
 
-          const effFrom = previewFrom ?? rangeFrom;
-          const effTo = previewTo ?? (pinEndToNow ? nowUnix : rangeTo);
-          const refSpan = axisMode === "unified" ? Math.max(300, effTo - effFrom) : 7 * 86400;
-          const activeBucketLabel = fmtBucketLabel(chooseBucketSec(refSpan, density));
-          const cycleEndUnix =
-            parseResetU(geminiPool) ??
-            parseResetU(codexPool) ??
-            parseResetU(claudePool) ??
-            nowUnix + 7 * 86400;
-          const cycleStartUnix = cycleEndUnix - 7 * 86400;
+          const resetUnix = parseResetU(geminiPool) ?? parseResetU(codexPool) ?? parseResetU(claudePool);
+          const cycle = cycleDomain(resetUnix, nowUnix);
           const isCycleMode = axisMode !== "unified";
-          const faderFromVal = isCycleMode ? cycleStartUnix : rangeFrom;
-          const faderToVal = isCycleMode ? cycleEndUnix : pinEndToNow ? nowUnix : rangeTo;
+          const baseFrom = isCycleMode ? cycle.from : rangeFrom;
+          const baseTo = isCycleMode ? cycle.to : rangeTo;
+          const faderToVal = !isCycleMode && pinEndToNow ? nowUnix : baseTo;
+          // Preview a unified range without changing the cycle or its endpoints until commit.
+          const chartAxisMode = previewFrom !== null || previewTo !== null ? "unified" : axisMode;
+          const effFrom = previewFrom ?? baseFrom;
+          const effTo = previewTo ?? faderToVal;
+          const refSpan = Math.max(300, effTo - effFrom);
+          const activeBucketLabel = fmtBucketLabel(chooseBucketSec(refSpan, density));
 
           const unifiedToolbar = (
             <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.07] bg-[#14171E] flex-wrap font-sans text-[11.5px]">
@@ -823,24 +802,20 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               >
                 <VectorKnurledTimeFader
                   roleLabel="起"
-                  valueUnix={faderFromVal}
+                  valueUnix={baseFrom}
                   otherUnix={faderToVal}
                   maxUnix={faderToVal - 300}
                   onChangeUnix={(next) => {
+                    setAxisMode("unified");
+                    setHours(-1);
                     if (isCycleMode) {
-                      setRangeTo(cycleEndUnix);
+                      setRangeTo(baseTo);
                       setPinEndToNow(false);
                     }
-                    handleFaderFromChange(next);
+                    setRangeFrom(Math.min(next, baseTo - 300));
                   }}
                   onPreviewUnix={(p) => {
-                    if (p !== null && isCycleMode) {
-                      setRangeTo(cycleEndUnix);
-                      setPinEndToNow(false);
-                      setAxisMode("unified");
-                    }
-                    const boundTo = previewTo ?? (isCycleMode ? cycleEndUnix : rangeTo);
-                    setPreviewFrom(p !== null ? Math.min(p, boundTo - 300) : null);
+                    setPreviewFrom(p !== null ? Math.min(p, baseTo - 300) : null);
                   }}
                   anchorBadge={
                     isCycleMode
@@ -855,21 +830,21 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 <VectorKnurledTimeFader
                   roleLabel="止"
                   valueUnix={faderToVal}
-                  otherUnix={faderFromVal}
-                  minUnix={faderFromVal + 300}
+                  otherUnix={baseFrom}
+                  minUnix={baseFrom + 300}
                   onChangeUnix={(next) => {
+                    const clamped = Math.max(next, baseFrom + 300);
+                    const now = Math.floor(Date.now() / 1000);
+                    setAxisMode("unified");
+                    setHours(-1);
                     if (isCycleMode) {
-                      setRangeFrom(cycleStartUnix);
+                      setRangeFrom(baseFrom);
                     }
-                    handleFaderToChange(next);
+                    setPinEndToNow(Math.abs(clamped - now) < 90);
+                    setRangeTo(clamped);
                   }}
                   onPreviewUnix={(p) => {
-                    if (p !== null && isCycleMode) {
-                      setRangeFrom(cycleStartUnix);
-                      setAxisMode("unified");
-                    }
-                    const boundFrom = previewFrom ?? (isCycleMode ? cycleStartUnix : rangeFrom);
-                    setPreviewTo(p !== null ? Math.max(p, boundFrom + 300) : null);
+                    setPreviewTo(p !== null ? Math.max(p, baseFrom + 300) : null);
                   }}
                   anchorBadge={
                     isCycleMode
@@ -890,7 +865,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               <QuotaChart
                 series={history?.series ?? []}
                 bucketEvents={history?.bucketEvents ?? []}
-                axisMode={axisMode}
+                axisMode={chartAxisMode}
                 viewMode={viewMode}
                 density={density}
                 autoZoom={autoZoom}

@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import type { QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
 import { Sparkline } from "./Sparkline";
-import { resolveModelAlias } from "../modelAliases";
+import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
 import { useI18n, type I18nDict } from "../i18n";
 
 interface FlyoutPanelProps {
@@ -488,12 +488,12 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
                     <span className="inline-flex items-center gap-1 text-[9.5px] text-emerald-300 tabular-nums min-w-0 flex-wrap">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-live-dot shrink-0" />
                       {acc.activeModels && acc.activeModels.length > 0 ? (
-                        acc.activeModels.map((m) => (
+                        mergeModelCounts(acc.activeModels, config.modelAliases).map(({ label, count }) => (
                           <span
-                            key={m.model}
+                            key={label}
                             className="bg-emerald-500/15 border border-emerald-400/25 px-1 py-[1px] rounded-[3px] text-emerald-200"
                           >
-                            {m.model}×{m.count}
+                            {label}×{count}
                           </span>
                         ))
                       ) : (
@@ -536,8 +536,9 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
                     (f) =>
                       `${resolveModelAlias(
                         f.model,
-                        f.model.replace("gemini-4-", "g4-").replace("gpt-", ""),
-                        config.modelAliases
+                        f.shortName ?? f.model,
+                        config.modelAliases,
+                        f.model.replace("gemini-4-", "g4-").replace("gpt-", "")
                       )} (${Math.round(f.elapsed_sec)}s)`
                   )
                   .join(" · ")}

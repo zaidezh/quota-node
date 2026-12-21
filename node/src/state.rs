@@ -81,8 +81,17 @@ impl PendingBalance {
         }
     }
 
-    fn anchor(&mut self, anchor: &AnchorRecord) -> f64 {
+    fn anchor(&mut self, gauge: &PoolGauge, anchor: &AnchorRecord) -> f64 {
         let anchor_ds = deciseconds(anchor.ts_sec);
+        // A reconnect (including an older peer minting a new sequence) is
+        // not a new coverage boundary. Compare at the wire's precision.
+        if anchor_ds == deciseconds(gauge.last_anchor_ts)
+            && gauge.last_anchor_rem_pct.is_some_and(|last| {
+                (last * UBP_PER_PCT as f64).round() == (anchor.rem_pct * UBP_PER_PCT as f64).round()
+            })
+        {
+            return self.remaining(anchor.rem_pct);
+        }
         while self
             .by_time
             .first_key_value()
@@ -286,20 +295,33 @@ impl TrafficLedger {
         let date = DateTime::<Utc>::from_timestamp(now as i64, 0)
             .unwrap_or_default()
             .date_naive();
-        let first = date.with_day(1).unwrap();
+        let mut first = date.with_day(1).unwrap();
+        let month = first.format("%Y-%m").to_string();
+        if month < self.month {
+            if self.end != 0.0 {
+                return false;
+            }
+            // Recovery with a clock behind the persisted ledger.
+            let Ok(saved) =
+                chrono::NaiveDate::parse_from_str(&format!("{}-01", self.month), "%Y-%m-%d")
+            else {
+                return false;
+            };
+            first = saved;
+        }
         self.start = first.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as f64;
         self.end = (first + Months::new(1))
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc()
             .timestamp() as f64;
-        let month = first.format("%Y-%m").to_string();
-        if self.month != month {
+        if month > self.month {
             self.dirty |= !self.links.is_empty();
             self.links.clear();
             self.month = month;
+            return true;
         }
-        true
+        false
     }
 }
 
@@ -456,6 +478,7 @@ pub struct NodeState {
     rolling: [BTreeMap<i64, PoolBucket>; 3],
     // Keep unacknowledged amounts independent of history and rate retention.
     pending_balance: [PendingBalance; 3],
+    pub(crate) ws_anchors: [Option<MeshEnvelope>; 3],
     pub config: NodeConfig,
     pub interner: StringInterner,
     pub fitter: ConsensusFitter,
@@ -524,6 +547,7 @@ impl NodeState {
             last_flight_state_version: HashMap::new(),
             rolling: Default::default(),
             pending_balance: Default::default(),
+            ws_anchors: Default::default(),
             incarnation: 0,
             seq_counter: 0,
             dedup_table: HashMap::new(),
@@ -573,7 +597,11 @@ impl NodeState {
     }
 
     pub fn refresh_budgets(&mut self, now: f64) {
+        if now < self.traffic.start {
+            return;
+        }
         let rollover = self.traffic.roll(now);
+        let now = now.max(self.traffic.start);
         for (id, stats) in &mut self.link_stats {
             if rollover {
                 stats.session_traffic = MonthlyTraffic::default();
@@ -591,10 +619,10 @@ impl NodeState {
     }
 
     pub(crate) fn record_traffic(&mut self, id: &str, now: f64, tx: bool, wire: u64, headers: u64) {
-        if wire == 0 && headers == 0 {
+        if (wire == 0 && headers == 0) || now < self.traffic.start {
             return;
         }
-        if now < self.traffic.start || now >= self.traffic.end {
+        if now >= self.traffic.end {
             self.refresh_budgets(now);
         }
         let Some(stats) = self.link_stats.get_mut(id) else {
@@ -1011,7 +1039,7 @@ impl NodeState {
         }
 
         let g = &mut self.pools[idx];
-        g.rem_pct = Some(self.pending_balance[idx].anchor(&anchor));
+        g.rem_pct = Some(self.pending_balance[idx].anchor(g, &anchor));
         if anchor.server_rem_int.is_some() {
             g.server_rem_int = anchor.server_rem_int;
         }
@@ -1031,6 +1059,9 @@ impl NodeState {
         g.last_anchor_origin = anchor.origin_node.clone();
         g.last_anchor_rem_pct = Some(anchor.rem_pct);
 
+        if broadcast {
+            anchor.source_version = Some((self.incarnation, self.next_seq()));
+        }
         if persist {
             if anchor.event_ordinal == 0 {
                 anchor.event_ordinal = self.store.alloc_ordinal();
@@ -1048,14 +1079,15 @@ impl NodeState {
             },
         );
 
-        if broadcast {
-            let oid = self.local_id;
-            let seq = self.next_seq();
-            let inc = self.incarnation;
-            let self_name = self.config.node_id.clone();
-            self.push_outbound(MeshEnvelope {
-                origin_id: oid,
-                origin_name: self_name,
+        // Never manufacture a local version for a remote or legacy reading.
+        self.ws_anchors[idx] = None;
+        if let Some((inc, seq)) = anchor
+            .source_version
+            .filter(|_| anchor.origin_node == self.config.node_id)
+        {
+            let env = MeshEnvelope {
+                origin_id: self.local_id,
+                origin_name: anchor.origin_node,
                 incarnation: inc,
                 seq,
                 ttl: 4,
@@ -1073,7 +1105,11 @@ impl NodeState {
                         .map(|v| (v * 100.0).round() as i64)
                         .unwrap_or(-1),
                 },
-            });
+            };
+            self.ws_anchors[idx] = Some(env.clone());
+            if broadcast {
+                self.push_outbound(env);
+            }
         }
     }
 
@@ -1353,6 +1389,7 @@ impl NodeState {
                 };
                 self.record_anchor(
                     AnchorRecord {
+                        source_version: None,
                         event_ordinal: 0,
                         ts_sec: env.ts_ds as f64 / 10.0,
                         pool: *pool,
@@ -1945,6 +1982,7 @@ impl NodeState {
                 "dst_node": lk.peer_name,
                 "link_id": lk.id,
                 "is_local": true,
+                "deletable": true,
                 "transport": lk.transport,
                 "profile": lk.profile,
                 "online": st.map(|s| s.online && age < 150.0).unwrap_or(false),
@@ -1990,6 +2028,7 @@ impl NodeState {
                 "dst_node": self.config.display_name,
                 "link_id": lid,
                 "is_local": true,
+                "deletable": false,
                 "transport": if st.transport.is_empty() { "tcp_e2ee" } else { st.transport.as_str() },
                 "profile": if st.profile.is_empty() { "turbo" } else { st.profile.as_str() },
                 "online": st.online && age < 150.0,
@@ -2027,6 +2066,7 @@ impl NodeState {
                 "dst_node": edge.dst_node,
                 "link_id": format!("remote:{}:{}", edge.src_node, edge.dst_node),
                 "is_local": false,
+                "deletable": false,
                 "transport": edge.transport,
                 "profile": "remote",
                 "online": edge.online,
@@ -2145,6 +2185,59 @@ mod budget_tests {
         let mut st = NodeState::new(cfg, store, now);
         st.recover().unwrap();
         st
+    }
+
+    #[test]
+    fn only_configured_cluster_edges_are_deletable() {
+        let dir = TestDir::new();
+        let mut st = boot(&dir, 1000.0, 50.0);
+        for id in ["ws-in-1", "stdio-in-1"] {
+            st.link_stats.insert(
+                id.into(),
+                LinkLiveStats {
+                    peer_name: "peer".into(),
+                    last_seen_unix: 1000.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let data = st.build_node_telemetry_json(1000.0);
+        let edges = data["cluster_edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 4);
+        for edge in edges {
+            assert_eq!(edge["is_local"], true);
+            assert_eq!(
+                edge["deletable"],
+                matches!(edge["link_id"].as_str(), Some("a" | "b"))
+            );
+        }
+    }
+
+    #[test]
+    fn late_previous_month_packet_cannot_reset_or_inflate_new_month() {
+        let dir = TestDir::new();
+        let midnight = Utc
+            .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp() as f64;
+        let mut st = boot(&dir, midnight - 1.0, 50.0);
+        st.record_traffic("a", midnight - 1.0, true, 100, 52);
+        st.record_traffic("a", midnight, true, 200, 52);
+        st.record_traffic("b", midnight + 1.0, false, 300, 64);
+        let estimate = st.link_stats["b"].monthly_est_mb;
+        st.record_traffic("a", midnight - 0.1, false, 999, 64);
+        st.refresh_budgets(midnight - 1.0);
+        assert_eq!(st.traffic.month, "2025-01");
+        assert_eq!(st.traffic.start, midnight);
+        assert_eq!(st.link_stats["a"].monthly_actual_mb * MB, 252.0);
+        assert_eq!(st.link_stats["b"].monthly_actual_mb * MB, 364.0);
+        assert_eq!(st.link_stats["b"].monthly_est_mb, estimate);
+        st.flush_traffic().unwrap();
+        drop(st);
+        let mut restored = boot(&dir, midnight - 1.0, 50.0);
+        restored.record_traffic("a", midnight - 1.0, false, 999, 64);
+        restored.record_traffic("a", midnight + 2.0, false, 10, 52);
+        assert_eq!(restored.link_stats["a"].monthly_actual_mb * MB, 314.0);
     }
 
     #[test]

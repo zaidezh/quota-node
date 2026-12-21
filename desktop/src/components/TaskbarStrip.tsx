@@ -2,7 +2,7 @@ import React from "react";
 import { ChevronUp } from "lucide-react";
 import type { AccountCardData, QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
-import { resolveModelAlias } from "../modelAliases";
+import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
 
 interface TaskbarStripProps {
   snapshot: TelemetrySnapshot;
@@ -216,16 +216,7 @@ const PoolThreeRowCell: React.FC<{
   // Row 3: Active model(s) rendered as per-model green-dot badges (e.g. `●2 C  ●2 N`)
   let row3Left: React.ReactNode;
   if (totalCnt > 0) {
-    const models = pool.activeModels ?? [];
-    // Merge models that resolve to the same alias (e.g. carbon-medium + carbon-high -> C)
-    const merged: Array<{ label: string; count: number }> = [];
-    for (const m of models) {
-      const label = resolveModelAlias(m.model, m.shortName, modelAliases);
-      const existing = merged.find((x) => x.label === label);
-      if (existing) existing.count += m.count;
-      else merged.push({ label, count: m.count });
-    }
-    merged.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    const merged = mergeModelCounts(pool.activeModels ?? [], modelAliases);
 
     if (merged.length === 0) {
       const fallback = resolveModelAlias(pool.activeModel ?? "", pool.activeModel ?? "", modelAliases);

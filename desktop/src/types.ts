@@ -77,6 +77,7 @@ export interface ActiveFlightBrief {
   flight_id: string;
   project_name: string;
   model: string;
+  shortName?: string;
   role: string;
   elapsed_sec: number;
   channel: string;
@@ -131,6 +132,7 @@ export interface BucketDebitEvent {
   t: number;
   pool: "codex" | "gemini" | "claude" | string;
   model: string;
+  shortName?: string;
   bp: number;
   dur: number;
 }
@@ -211,6 +213,7 @@ export interface ClusterEdgeItem {
   dst_node: string;
   link_id: string;
   is_local: boolean;
+  deletable?: boolean;
   transport: string;
   profile: string;
   online: boolean;

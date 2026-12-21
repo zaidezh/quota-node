@@ -794,6 +794,11 @@ export const MeshTransferPage: React.FC<{
                 </tr>
               ) : (
                 clusterEdges.map((edge) => {
+                  const canDelete =
+                    edge.is_local &&
+                    edge.deletable !== false &&
+                    !edge.link_id.startsWith("ws-in-") &&
+                    !edge.link_id.startsWith("stdio-in-");
                   const cap = edge.monthly_cap_mb;
                   const pct = cap > 0 ? Math.min(100, (edge.monthly_est_mb / cap) * 100) : 0;
                   const tier = budgetTier(edge);
@@ -859,7 +864,7 @@ export const MeshTransferPage: React.FC<{
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        {edge.is_local ? (
+                        {canDelete ? (
                           <button
                             type="button"
                             onClick={() => void onDeleteLink(edge.link_id)}
