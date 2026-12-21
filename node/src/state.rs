@@ -1302,9 +1302,21 @@ impl NodeState {
             return false;
         }
         let origin = self.dedup_table.entry(env.origin_name.clone()).or_default();
-        let stale_anchor = matches!(env.payload, WirePayload::AnchorResidual { pool, .. }
-            if origin.stale_anchor(pool, version));
-        if stale_anchor || !origin.check_and_mark(env.incarnation, env.seq) {
+        let accepted = match env.payload {
+            WirePayload::AnchorResidual { pool, .. } => {
+                // Anchors are tracked monotonically per (origin, pool) and persisted across
+                // restarts; a busy pool advancing the shared 128-sequence window must never
+                // drop an unseen quiet pool's anchor.
+                if env.seq != 0 && origin.stale_anchor(pool, version) {
+                    false
+                } else {
+                    let _ = origin.check_and_mark(env.incarnation, env.seq);
+                    true
+                }
+            }
+            _ => origin.check_and_mark(env.incarnation, env.seq),
+        };
+        if !accepted {
             self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }

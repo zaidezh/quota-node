@@ -631,6 +631,24 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             );
             assert_eq!(receiver.pools[PoolCode::Codex as usize].rem_pct, Some(80.0));
 
+            // Even if a receiver only persisted Codex seq=500 and restarted (restoring
+            // the shared 128-sequence window at 500), an unseen Gemini seq=100 must still
+            // be accepted while duplicate Codex seq=500 and stale Gemini <=100 are dropped.
+            let partial_dir = TestDir::new();
+            let mut partial = partial_dir.boot_as(name);
+            assert!(partial.ingest_remote_envelope(&originals[1], 1000.0));
+            partial.store.flush_wal().unwrap();
+            drop(partial);
+            let mut restored = partial_dir.boot_as(name);
+            assert!(!restored.ingest_remote_envelope(&originals[1], 1001.0));
+            assert!(restored.ingest_remote_envelope(&originals[0], 1001.0));
+            assert!(!restored.ingest_remote_envelope(&originals[0], 1002.0));
+            assert_eq!(
+                restored.pools[PoolCode::Gemini as usize].rem_pct,
+                Some(70.0)
+            );
+            assert_eq!(restored.pools[PoolCode::Codex as usize].rem_pct, Some(80.0));
+
             let mut hb = envelope(
                 1,
                 WirePayload::Heartbeat {
