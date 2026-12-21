@@ -197,9 +197,21 @@ impl TailCursor {
             });
         if self.identity.is_none() || changed {
             let skip = !initial_scan_done;
+            let sniffed = if skip && len > 0 {
+                sniff_model_from_file(file, len)
+            } else {
+                None
+            };
             *self = TailCursor {
                 offset: if skip { len } else { 0 },
-                model: if codex { "gpt-5" } else { "gemini-2.5-pro" }.to_owned(),
+                model: sniffed.unwrap_or_else(|| {
+                    if codex {
+                        "codex"
+                    } else {
+                        "gemini"
+                    }
+                    .to_owned()
+                }),
                 ..Default::default()
             };
             if skip && len > 0 {
@@ -220,6 +232,54 @@ fn now_unix() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Best-effort read of the most recent `"model":"..."` in an existing JSONL log when attaching mid-session.
+fn sniff_model_from_file(file: &mut File, len: u64) -> Option<String> {
+    let extract = |buf: &[u8]| -> Option<String> {
+        let text = String::from_utf8_lossy(buf);
+        let mut found: Option<String> = None;
+        for line in text.lines() {
+            let s = line.trim();
+            if !s.starts_with('{') || !s.contains("\"model\"") {
+                continue;
+            }
+            if let Ok(obj) = serde_json::from_str::<Value>(s) {
+                if let Some(m) = obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        obj.get("payload")
+                            .and_then(|p| p.get("model"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .filter(|m| !m.trim().is_empty())
+                {
+                    found = Some(m.trim().to_owned());
+                }
+            }
+        }
+        found
+    };
+    let tail_window = len.min(65536);
+    if file.seek(SeekFrom::Start(len - tail_window)).is_ok() {
+        let mut buf = vec![0u8; tail_window as usize];
+        if let Ok(n) = file.read(&mut buf) {
+            if let Some(m) = extract(&buf[..n]) {
+                return Some(m);
+            }
+        }
+    }
+    if len > tail_window && file.seek(SeekFrom::Start(0)).is_ok() {
+        let head_window = len.min(32768) as usize;
+        let mut buf = vec![0u8; head_window];
+        if let Ok(n) = file.read(&mut buf) {
+            if let Some(m) = extract(&buf[..n]) {
+                return Some(m);
+            }
+        }
+    }
+    None
 }
 
 fn is_forbidden(name: &str) -> bool {

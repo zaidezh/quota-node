@@ -5,6 +5,8 @@ import {
   Cpu,
   Languages,
   Layers,
+  Maximize2,
+  Minimize2,
   Network,
   RefreshCw,
   SlidersHorizontal,
@@ -21,7 +23,7 @@ import type {
 } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
 import { updateTelemetry } from "../telemetryState";
-import { QuotaChart } from "./QuotaChart";
+import { QuotaChart, type AxisMode } from "./QuotaChart";
 import { VectorKnurledTimeFader } from "./VectorKnurledTimeFader";
 import {
   ArchPanel,
@@ -200,9 +202,11 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 }) => {
   const { lang, t } = useI18n(config.lang);
   const [activeTab, setActiveTab] = useState<DashTab>("quota");
-  const [hours, setHours] = useState<number>(6);
+  const [axisMode, setAxisMode] = useState<AxisMode>("reset_split");
+  const [hours, setHours] = useState<number>(24);
+  const [chartExpanded, setChartExpanded] = useState<boolean>(false);
   const [nowUnix, setNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
-  const [rangeFrom, setRangeFrom] = useState<number>(() => Math.floor(Date.now() / 1000) - 6 * 3600);
+  const [rangeFrom, setRangeFrom] = useState<number>(() => Math.floor(Date.now() / 1000) - 24 * 3600);
   const [rangeTo, setRangeTo] = useState<number>(() => Math.floor(Date.now() / 1000));
   const [pinEndToNow, setPinEndToNow] = useState<boolean>(true);
   const [previewFrom, setPreviewFrom] = useState<number | null>(null);
@@ -280,6 +284,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const applyPresetHours = useCallback(
     (h: number) => {
       const now = Math.floor(Date.now() / 1000);
+      setAxisMode("unified");
       setHours(h);
       setPreviewFrom(null);
       setPreviewTo(null);
@@ -297,6 +302,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 
   const handleFaderFromChange = useCallback(
     (nextFrom: number) => {
+      setAxisMode("unified");
       setHours(-1);
       setRangeFrom(Math.min(nextFrom, rangeTo - 300));
     },
@@ -306,6 +312,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const handleFaderToChange = useCallback(
     (nextTo: number) => {
       const now = Math.floor(Date.now() / 1000);
+      setAxisMode("unified");
       setHours(-1);
       const clamped = Math.max(nextTo, rangeFrom + 300);
       setPinEndToNow(Math.abs(clamped - now) < 90);
@@ -315,6 +322,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   );
 
   const handleChartZoom = useCallback((nextFrom: number, nextTo: number) => {
+    setAxisMode("unified");
     setHours(-1);
     setPinEndToNow(false);
     setPreviewFrom(null);
@@ -473,10 +481,33 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         <div className="flex items-center gap-2 shrink-0">
           {activeTab === "quota" && (
             <div className="flex items-center bg-[#0E1014] border border-white/[0.07] rounded-[4px] p-0.5 text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() => setAxisMode("reset_split")}
+                className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
+                  axisMode === "reset_split"
+                    ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                    : "text-[#7D8799] hover:text-[#EDF0F5]"
+                }`}
+              >
+                {lang === "en" ? "To Reset" : "到重置"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAxisMode("reset_align")}
+                className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
+                  axisMode === "reset_align"
+                    ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
+                    : "text-[#7D8799] hover:text-[#EDF0F5]"
+                }`}
+              >
+                {lang === "en" ? "Align Reset" : "对齐重置"}
+              </button>
+              <span className="w-[1px] h-3 bg-white/[0.10] mx-0.5" />
               {[
-                { h: 3, label: "3H" },
+                { h: 24, label: lang === "en" ? "24H" : "近24h" },
                 { h: 6, label: "6H" },
-                { h: 24, label: "24H" },
+                { h: 3, label: "3H" },
                 { h: 72, label: "3D" },
                 { h: 168, label: "7D" },
                 { h: 0, label: t.all },
@@ -486,7 +517,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   type="button"
                   onClick={() => applyPresetHours(opt.h)}
                   className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
-                    hours === opt.h
+                    axisMode === "unified" && hours === opt.h
                       ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
                       : "text-[#7D8799] hover:text-[#EDF0F5]"
                   }`}
@@ -611,16 +642,41 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 
       {/* Main Scrollable Viewport */}
       <main className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
-        {activeTab === "quota" && (
+        {activeTab === "quota" && (() => {
+          const codexPool = snapshot.accounts[0]?.pools[0];
+          const geminiPool = snapshot.accounts[1]?.pools[0];
+          const claudePool = snapshot.accounts[1]?.pools[1];
+          const parseResetU = (p?: QuotaPoolData): number | null => {
+            if (!p) return null;
+            if (p.resetTime) {
+              const ms = Date.parse(p.resetTime);
+              if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+            }
+            if (p.hoursUntilReset && p.hoursUntilReset > 0) {
+              return Math.floor(nowUnix + p.hoursUntilReset * 3600);
+            }
+            return null;
+          };
+          const pickRate = (p?: QuotaPoolData): number =>
+            p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0;
+
+          return (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {allPools.map(({ account, pool }) => (
-                <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
-              ))}
-            </div>
+            {!chartExpanded && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {allPools.map(({ account, pool }) => (
+                  <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
+                ))}
+              </div>
+            )}
 
             <ArchPanel
               title={t.trajectory}
+              className={
+                chartExpanded
+                  ? "h-[calc(100vh-114px)] min-h-[480px] flex flex-col"
+                  : "h-[calc(100vh-286px)] min-h-[440px] flex flex-col"
+              }
               right={
                 <div className="flex items-center gap-2">
                   <button
@@ -628,6 +684,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     onClick={() => {
                       const now = Math.floor(Date.now() / 1000);
                       const span = Math.max(1800, rangeTo - rangeFrom);
+                      setAxisMode("unified");
                       setPinEndToNow(true);
                       setPreviewFrom(null);
                       setPreviewTo(null);
@@ -635,30 +692,58 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                       setRangeFrom(now - span);
                     }}
                     className={`px-2 py-0.5 text-[10.5px] font-mono rounded-[3px] border cursor-pointer ${
-                      pinEndToNow
+                      axisMode === "unified" && pinEndToNow
                         ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/35"
                         : "bg-[#12151B] text-[#7D8799] border-white/[0.08] hover:text-[#EDF0F5]"
                     }`}
                   >
                     {lang === "en" ? "LIVE NOW" : "追随现在"}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartExpanded((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-mono rounded-[3px] border cursor-pointer ${
+                      chartExpanded
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/35"
+                        : "bg-[#12151B] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                    title={lang === "en" ? "Expand trajectory to full window" : "全窗口展开轨迹"}
+                  >
+                    {chartExpanded ? (
+                      <Minimize2 className="w-3 h-3" />
+                    ) : (
+                      <Maximize2 className="w-3 h-3" />
+                    )}
+                    {chartExpanded
+                      ? lang === "en"
+                        ? "Restore"
+                        : "还原"
+                      : lang === "en"
+                        ? "Full View"
+                        : "全窗"}
+                  </button>
                   <span className="text-[11px] font-mono text-[#7D8799] tabular-nums">
                     {history?.series.length ?? 0} pts · {history?.bucketEvents?.length ?? 0} ev
                   </span>
                 </div>
               }
-              bodyClassName="p-4 space-y-3"
+              bodyClassName="p-4 flex-1 min-h-0 flex flex-col gap-3"
             >
-              {/* Beloved Dual Parallel Diamond-Knurled Linear Time Faders */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pb-1 border-b border-white/[0.06]">
+              {/* Dual Parallel Diamond-Knurled Linear Time Faders */}
+              <div
+                className={`grid grid-cols-1 lg:grid-cols-2 gap-3 pb-1 border-b border-white/[0.06] shrink-0 transition-opacity ${
+                  axisMode !== "unified" ? "opacity-80 hover:opacity-100" : ""
+                }`}
+              >
                 <VectorKnurledTimeFader
                   roleLabel="起"
                   valueUnix={rangeFrom}
                   otherUnix={rangeTo}
                   onChangeUnix={handleFaderFromChange}
-                  onPreviewUnix={(p) =>
-                    setPreviewFrom(p !== null ? Math.min(p, (previewTo ?? rangeTo) - 300) : null)
-                  }
+                  onPreviewUnix={(p) => {
+                    if (p !== null && axisMode !== "unified") setAxisMode("unified");
+                    setPreviewFrom(p !== null ? Math.min(p, (previewTo ?? rangeTo) - 300) : null);
+                  }}
                   minuteStep={10}
                   lang={lang}
                 />
@@ -667,10 +752,25 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   valueUnix={pinEndToNow ? nowUnix : rangeTo}
                   otherUnix={rangeFrom}
                   onChangeUnix={handleFaderToChange}
-                  onPreviewUnix={(p) =>
-                    setPreviewTo(p !== null ? Math.max(p, (previewFrom ?? rangeFrom) + 300) : null)
+                  onPreviewUnix={(p) => {
+                    if (p !== null && axisMode !== "unified") setAxisMode("unified");
+                    setPreviewTo(p !== null ? Math.max(p, (previewFrom ?? rangeFrom) + 300) : null);
+                  }}
+                  anchorBadge={
+                    axisMode === "reset_split"
+                      ? lang === "en"
+                        ? "CYCLE"
+                        : "周期"
+                      : axisMode === "reset_align"
+                        ? lang === "en"
+                          ? "ALIGN"
+                          : "对齐"
+                        : pinEndToNow
+                          ? lang === "en"
+                            ? "NOW"
+                            : "现在"
+                          : undefined
                   }
-                  anchorBadge={pinEndToNow ? (lang === "en" ? "NOW" : "现在") : undefined}
                   minuteStep={10}
                   lang={lang}
                 />
@@ -679,110 +779,130 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               <QuotaChart
                 series={history?.series ?? []}
                 bucketEvents={history?.bucketEvents ?? []}
+                axisMode={axisMode}
                 rangeFrom={previewFrom ?? rangeFrom}
                 rangeTo={previewTo ?? (pinEndToNow ? nowUnix : rangeTo)}
+                nowUnix={nowUnix}
                 onZoomRange={handleChartZoom}
-                poolNames={{
-                  codex: snapshot.accounts[0]?.name || config.openaiName,
-                  gemini: snapshot.accounts[1]?.name || config.googleName,
-                  claude:
-                    snapshot.accounts[1]?.pools[1]?.label ||
-                    config.claudeName ||
-                    config.googleName,
+                pools={{
+                  codex: {
+                    name: snapshot.accounts[0]?.name || config.openaiName,
+                    remPct: codexPool?.remPct ?? null,
+                    ratePctPerH: pickRate(codexPool),
+                    resetUnix: parseResetU(codexPool),
+                  },
+                  gemini: {
+                    name: snapshot.accounts[1]?.name || config.googleName,
+                    remPct: geminiPool?.remPct ?? null,
+                    ratePctPerH: pickRate(geminiPool),
+                    resetUnix: parseResetU(geminiPool),
+                  },
+                  claude: {
+                    name:
+                      claudePool?.label ||
+                      config.claudeName ||
+                      config.googleName,
+                    remPct: claudePool?.remPct ?? null,
+                    ratePctPerH: pickRate(claudePool),
+                    resetUnix: parseResetU(claudePool),
+                  },
                 }}
                 lang={lang}
               />
             </ArchPanel>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-              <ArchPanel
-                title={t.flights}
-                className="lg:col-span-4"
-                right={
-                  <span
-                    className={`text-[11px] font-mono tabular-nums ${
-                      snapshot.activeFlights.length > 0 ? "text-[#E6B84C]" : "text-[#687182]"
-                    }`}
-                  >
-                    {snapshot.activeFlights.length}
-                  </span>
-                }
-                bodyClassName="p-3"
-              >
-                {snapshot.activeFlights.length === 0 ? (
-                  <div className="py-8 text-center text-[12px] text-[#687182]">
-                    {t.noActiveThreads}
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {snapshot.activeFlights.map((fl) => (
-                      <div
-                        key={fl.flight_id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-[4px] bg-[#101318] border border-white/[0.06] text-[12px]"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#E6B84C] animate-live-dot shrink-0" />
-                          <span className="font-mono text-[#EDF0F5] truncate">
-                            {shortModel(fl.model)}
-                          </span>
-                          {fl.peer_id && (
-                            <span className="text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#1D2129] text-[#A896F5]">
-                              {fl.peer_id}
+            {!chartExpanded && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+                <ArchPanel
+                  title={t.flights}
+                  className="lg:col-span-4"
+                  right={
+                    <span
+                      className={`text-[11px] font-mono tabular-nums ${
+                        snapshot.activeFlights.length > 0 ? "text-[#E6B84C]" : "text-[#687182]"
+                      }`}
+                    >
+                      {snapshot.activeFlights.length}
+                    </span>
+                  }
+                  bodyClassName="p-3"
+                >
+                  {snapshot.activeFlights.length === 0 ? (
+                    <div className="py-8 text-center text-[12px] text-[#687182]">
+                      {t.noActiveThreads}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {snapshot.activeFlights.map((fl) => (
+                        <div
+                          key={fl.flight_id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-[4px] bg-[#101318] border border-white/[0.06] text-[12px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#E6B84C] animate-live-dot shrink-0" />
+                            <span className="font-mono text-[#EDF0F5] truncate">
+                              {shortModel(fl.model)}
                             </span>
-                          )}
+                            {fl.peer_id && (
+                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#1D2129] text-[#A896F5]">
+                                {fl.peer_id}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[#9AA3B2] tabular-nums shrink-0">
+                            {Math.round(fl.elapsed_sec)}s
+                          </span>
                         </div>
-                        <span className="font-mono text-[#9AA3B2] tabular-nums shrink-0">
-                          {Math.round(fl.elapsed_sec)}s
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </ArchPanel>
-
-              <ArchPanel
-                title={t.debitLedger}
-                className="lg:col-span-8"
-                bodyClassName="p-0"
-              >
-                <div className="max-h-[220px] overflow-y-auto">
-                  <table className="w-full text-[12px] tabular-nums">
-                    <thead className="sticky top-0 text-[11px] text-[#7D8799] border-b border-white/[0.06] bg-[#12151B]">
-                      <tr>
-                        <th className="text-left font-medium px-4 py-2">{t.colTime}</th>
-                        <th className="text-left font-medium px-3 py-2">{t.colPool}</th>
-                        <th className="text-left font-medium px-3 py-2">{t.colModel}</th>
-                        <th className="text-right font-medium px-3 py-2">{t.colDeltaPct}</th>
-                        <th className="text-right font-medium px-3 py-2">{t.colEout}</th>
-                        <th className="text-right font-medium px-4 py-2">{t.colDuration}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-white/[0.05] font-mono">
-                      {(history?.recentDebits ?? []).slice(0, 24).map((d, i) => (
-                        <tr key={`${d.t}-${i}`} className="hover:bg-white/[0.025]">
-                          <td className="px-4 py-2 text-[#7D8799]">{fmtClockTime(d.ts, d.t)}</td>
-                          <td className="px-3 py-2 text-[#9AA3B2]">{d.channel}</td>
-                          <td className="px-3 py-2 text-[#EDF0F5]">{shortModel(d.model)}</td>
-                          <td className="px-3 py-2 text-right text-[#E6B84C]">
-                            -{(d.deltaBp / 100).toFixed(3)}%
-                          </td>
-                          <td className="px-3 py-2 text-right text-[#C6CEDD]">
-                            {d.equivOutTokens > 0
-                              ? `${(d.equivOutTokens / 1000).toFixed(1)}k`
-                              : "—"}
-                          </td>
-                          <td className="px-4 py-2 text-right text-[#7D8799]">
-                            {d.elapsedSec.toFixed(1)}s
-                          </td>
-                        </tr>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
-              </ArchPanel>
-            </div>
+                    </div>
+                  )}
+                </ArchPanel>
+
+                <ArchPanel
+                  title={t.debitLedger}
+                  className="lg:col-span-8"
+                  bodyClassName="p-0"
+                >
+                  <div className="max-h-[220px] overflow-y-auto">
+                    <table className="w-full text-[12px] tabular-nums">
+                      <thead className="sticky top-0 text-[11px] text-[#7D8799] border-b border-white/[0.06] bg-[#12151B]">
+                        <tr>
+                          <th className="text-left font-medium px-4 py-2">{t.colTime}</th>
+                          <th className="text-left font-medium px-3 py-2">{t.colPool}</th>
+                          <th className="text-left font-medium px-3 py-2">{t.colModel}</th>
+                          <th className="text-right font-medium px-3 py-2">{t.colDeltaPct}</th>
+                          <th className="text-right font-medium px-3 py-2">{t.colEout}</th>
+                          <th className="text-right font-medium px-4 py-2">{t.colDuration}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05] font-mono">
+                        {(history?.recentDebits ?? []).slice(0, 24).map((d, i) => (
+                          <tr key={`${d.t}-${i}`} className="hover:bg-white/[0.025]">
+                            <td className="px-4 py-2 text-[#7D8799]">{fmtClockTime(d.ts, d.t)}</td>
+                            <td className="px-3 py-2 text-[#9AA3B2]">{d.channel}</td>
+                            <td className="px-3 py-2 text-[#EDF0F5]">{shortModel(d.model)}</td>
+                            <td className="px-3 py-2 text-right text-[#E6B84C]">
+                              -{(d.deltaBp / 100).toFixed(3)}%
+                            </td>
+                            <td className="px-3 py-2 text-right text-[#C6CEDD]">
+                              {d.equivOutTokens > 0
+                                ? `${(d.equivOutTokens / 1000).toFixed(1)}k`
+                                : "—"}
+                            </td>
+                            <td className="px-4 py-2 text-right text-[#7D8799]">
+                              {d.elapsedSec.toFixed(1)}s
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </ArchPanel>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {activeTab !== "quota" && !nodeTelemetry && (
           <ArchPanel bodyClassName="py-12 text-center text-[12.5px] text-[#7D8799]">

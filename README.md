@@ -20,8 +20,8 @@ quota-node/
   - The probe registers filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only records timestamped at or after activation and at most two seconds ahead of the local clock can change the live model, flight or usage. Windows uses volume and file indices from an open handle. Unix uses device and inode.
   - Watch roots and mesh links are reconciled every two seconds. Every 12 seconds the probe also scans existing roots recursively for missed files and size changes. A full notification queue, watcher error or rescan request triggers an immediate sweep. Active files get additional checks. The optional AGY usage probe targets 120 seconds idle and 25 seconds active, subject to the anchor lease. Mesh dispatch uses `tokio::sync::Notify`.
   - Minute counters track calls and burn for 1, 6 and 24 hours. Boundary minutes use the stored decisecond timestamps. The display history retains the latest 6,000 arrivals separately.
-- **Local IPC**
-  - The daemon uses a Windows named pipe or a Unix domain socket (required mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
+- **Local IPC & Optional Direct LAN Mesh**
+  - The daemon uses a Windows named pipe or a Unix domain socket (required mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. Dedicated E2EE-only WebSocket mesh listening (without exposing any HTTP API routes) requires `mesh_ws_bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
 - **Binary mesh protocol (`qwire v2`)**
   - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes. Stream peers must send their own identity and finish the local dictionary write within one 10-second deadline. Invalid stream batches close the connection. A bad UDP frame discards the rest of that datagram.
   - Each origin has a 128-sequence deduplication window for each of four recent incarnations. Flight snapshots and heartbeat liveness share a separate version check. Each upgraded sender persists its increasing boot number in `incarnation`. Upgrade senders together because older senders generated random boot numbers that cannot be ordered reliably across restarts.
@@ -118,7 +118,11 @@ cd desktop
 npm ci
 npm run build
 npx tauri build --no-bundle
+# Or build directly with Cargo (must include custom-protocol to embed dist/):
+# cd src-tauri && cargo build --release --features custom-protocol
 ```
+
+> **Packaging note (Windows 11):** Keep `deskband11lib.dll` (generated alongside `quota-bar.exe` in `desktop/src-tauri/target/release/`) in the **same directory** as `quota-bar.exe` when copying to another Windows machine; otherwise the taskbar Deskband host cannot initialize.
 
 ---
 

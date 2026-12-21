@@ -576,8 +576,8 @@ fn do_open_dashboard(app: &AppHandle) {
         WebviewUrl::App("index.html?view=dashboard".into()),
     )
     .title("Quota Monitor · 全平台额度与速率仪表盘")
-    .inner_size(1080.0, 700.0)
-    .min_inner_size(860.0, 560.0)
+    .inner_size(1380.0, 880.0)
+    .min_inner_size(940.0, 620.0)
     .center()
     .decorations(true)
     .resizable(true)
