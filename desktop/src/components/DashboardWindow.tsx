@@ -22,6 +22,7 @@ import type {
 import { useI18n, type I18nDict } from "../i18n";
 import { updateTelemetry } from "../telemetryState";
 import { QuotaChart } from "./QuotaChart";
+import { VectorKnurledTimeFader } from "./VectorKnurledTimeFader";
 import {
   ArchPanel,
   EngineStoragePage,
@@ -199,7 +200,13 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 }) => {
   const { lang, t } = useI18n(config.lang);
   const [activeTab, setActiveTab] = useState<DashTab>("quota");
-  const [hours, setHours] = useState<number>(24);
+  const [hours, setHours] = useState<number>(6);
+  const [nowUnix, setNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [rangeFrom, setRangeFrom] = useState<number>(() => Math.floor(Date.now() / 1000) - 6 * 3600);
+  const [rangeTo, setRangeTo] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [pinEndToNow, setPinEndToNow] = useState<boolean>(true);
+  const [previewFrom, setPreviewFrom] = useState<number | null>(null);
+  const [previewTo, setPreviewTo] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryBundle | null>(null);
   const [{ data: nodeTelemetry, pollError }, updateNode] = useReducer(updateTelemetry, {
     data: null,
@@ -249,10 +256,72 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   }, []);
 
   useEffect(() => {
-    void loadHistory(hours);
-    const id = window.setInterval(() => void loadHistory(hours), 8000);
+    // Always fetch full 7d in-RAM window (or all when hours === 0) so the knurled time faders scrub at 60fps with zero network lag!
+    const fetchHours = hours === 0 ? 0 : Math.max(168, hours);
+    void loadHistory(fetchHours);
+    const id = window.setInterval(() => void loadHistory(fetchHours), 8000);
     return () => window.clearInterval(id);
   }, [hours, loadHistory]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Math.floor(Date.now() / 1000);
+      setNowUnix(now);
+      if (pinEndToNow) {
+        setRangeTo(now);
+        if (hours > 0) {
+          setRangeFrom(now - hours * 3600);
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [pinEndToNow, hours]);
+
+  const applyPresetHours = useCallback(
+    (h: number) => {
+      const now = Math.floor(Date.now() / 1000);
+      setHours(h);
+      setPreviewFrom(null);
+      setPreviewTo(null);
+      setPinEndToNow(true);
+      setRangeTo(now);
+      if (h > 0) {
+        setRangeFrom(now - h * 3600);
+      } else {
+        const earliest = history?.series[0]?.t ?? now - 24 * 3600;
+        setRangeFrom(Math.floor(earliest));
+      }
+    },
+    [history]
+  );
+
+  const handleFaderFromChange = useCallback(
+    (nextFrom: number) => {
+      setHours(-1);
+      setRangeFrom(Math.min(nextFrom, rangeTo - 300));
+    },
+    [rangeTo]
+  );
+
+  const handleFaderToChange = useCallback(
+    (nextTo: number) => {
+      const now = Math.floor(Date.now() / 1000);
+      setHours(-1);
+      const clamped = Math.max(nextTo, rangeFrom + 300);
+      setPinEndToNow(Math.abs(clamped - now) < 90);
+      setRangeTo(clamped);
+    },
+    [rangeFrom]
+  );
+
+  const handleChartZoom = useCallback((nextFrom: number, nextTo: number) => {
+    setHours(-1);
+    setPinEndToNow(false);
+    setPreviewFrom(null);
+    setPreviewTo(null);
+    setRangeFrom(nextFrom);
+    setRangeTo(nextTo);
+  }, []);
 
   useEffect(() => {
     void loadNodeTelemetry();
@@ -264,7 +333,10 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     setRefreshing(true);
     try {
       await onRefresh();
-      await Promise.all([loadHistory(hours), loadNodeTelemetry()]);
+      await Promise.all([
+        loadHistory(hours === 0 ? 0 : Math.max(168, hours)),
+        loadNodeTelemetry(),
+      ]);
     } finally {
       window.setTimeout(() => setRefreshing(false), 320);
     }
@@ -402,6 +474,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           {activeTab === "quota" && (
             <div className="flex items-center bg-[#0E1014] border border-white/[0.07] rounded-[4px] p-0.5 text-[11px] font-mono">
               {[
+                { h: 3, label: "3H" },
                 { h: 6, label: "6H" },
                 { h: 24, label: "24H" },
                 { h: 72, label: "3D" },
@@ -411,7 +484,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 <button
                   key={opt.h}
                   type="button"
-                  onClick={() => setHours(opt.h)}
+                  onClick={() => applyPresetHours(opt.h)}
                   className={`px-2 py-0.5 rounded-[3px] transition-colors cursor-pointer ${
                     hours === opt.h
                       ? "bg-[#1D2129] text-[#E6B84C] font-semibold"
@@ -549,13 +622,76 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
             <ArchPanel
               title={t.trajectory}
               right={
-                <span className="text-[11px] font-mono text-[#7D8799] tabular-nums">
-                  {history?.series.length ?? 0} pts
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const now = Math.floor(Date.now() / 1000);
+                      const span = Math.max(1800, rangeTo - rangeFrom);
+                      setPinEndToNow(true);
+                      setPreviewFrom(null);
+                      setPreviewTo(null);
+                      setRangeTo(now);
+                      setRangeFrom(now - span);
+                    }}
+                    className={`px-2 py-0.5 text-[10.5px] font-mono rounded-[3px] border cursor-pointer ${
+                      pinEndToNow
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/35"
+                        : "bg-[#12151B] text-[#7D8799] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                  >
+                    {lang === "en" ? "LIVE NOW" : "追随现在"}
+                  </button>
+                  <span className="text-[11px] font-mono text-[#7D8799] tabular-nums">
+                    {history?.series.length ?? 0} pts · {history?.bucketEvents?.length ?? 0} ev
+                  </span>
+                </div>
               }
-              bodyClassName="p-4 h-[296px]"
+              bodyClassName="p-4 space-y-3"
             >
-              <QuotaChart series={history?.series ?? []} height={240} lang={lang} />
+              {/* Beloved Dual Parallel Diamond-Knurled Linear Time Faders */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pb-1 border-b border-white/[0.06]">
+                <VectorKnurledTimeFader
+                  roleLabel="起"
+                  valueUnix={rangeFrom}
+                  otherUnix={rangeTo}
+                  onChangeUnix={handleFaderFromChange}
+                  onPreviewUnix={(p) =>
+                    setPreviewFrom(p !== null ? Math.min(p, (previewTo ?? rangeTo) - 300) : null)
+                  }
+                  minuteStep={10}
+                  lang={lang}
+                />
+                <VectorKnurledTimeFader
+                  roleLabel="止"
+                  valueUnix={pinEndToNow ? nowUnix : rangeTo}
+                  otherUnix={rangeFrom}
+                  onChangeUnix={handleFaderToChange}
+                  onPreviewUnix={(p) =>
+                    setPreviewTo(p !== null ? Math.max(p, (previewFrom ?? rangeFrom) + 300) : null)
+                  }
+                  anchorBadge={pinEndToNow ? (lang === "en" ? "NOW" : "现在") : undefined}
+                  minuteStep={10}
+                  lang={lang}
+                />
+              </div>
+
+              <QuotaChart
+                series={history?.series ?? []}
+                bucketEvents={history?.bucketEvents ?? []}
+                rangeFrom={previewFrom ?? rangeFrom}
+                rangeTo={previewTo ?? (pinEndToNow ? nowUnix : rangeTo)}
+                onZoomRange={handleChartZoom}
+                poolNames={{
+                  codex: snapshot.accounts[0]?.name || config.openaiName,
+                  gemini: snapshot.accounts[1]?.name || config.googleName,
+                  claude:
+                    snapshot.accounts[1]?.pools[1]?.label ||
+                    config.claudeName ||
+                    config.googleName,
+                }}
+                lang={lang}
+              />
             </ArchPanel>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">

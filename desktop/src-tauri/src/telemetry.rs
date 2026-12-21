@@ -138,11 +138,22 @@ pub struct DebitEventItem {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BucketDebitEvent {
+    pub t: f64,
+    pub pool: String,
+    pub model: String,
+    pub bp: f64,
+    pub dur: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HistoryBundle {
     pub t: f64,
     pub hours: f64,
     pub series: Vec<HistorySeriesPoint>,
     pub recent_debits: Vec<DebitEventItem>,
+    pub bucket_events: Vec<BucketDebitEvent>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -725,11 +736,29 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
         }
     }
 
+    let mut bucket_events = Vec::new();
+    if let Some(arr) = root.get("bucket_events").and_then(|v| v.as_array()) {
+        bucket_events.reserve(arr.len());
+        for ev in arr {
+            let Some(t) = as_f64(ev.get("t")) else {
+                continue;
+            };
+            bucket_events.push(BucketDebitEvent {
+                t,
+                pool: as_str(ev.get("pool")).unwrap_or_default(),
+                model: as_str(ev.get("model")).unwrap_or_default(),
+                bp: as_f64(ev.get("bp")).unwrap_or(0.0),
+                dur: as_f64(ev.get("dur")).unwrap_or(0.0),
+            });
+        }
+    }
+
     HistoryBundle {
         t: as_f64(root.get("t")).unwrap_or_else(|| (now_ms() as f64) / 1000.0),
         hours,
         series,
         recent_debits: debits,
+        bucket_events,
     }
 }
 

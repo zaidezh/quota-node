@@ -1210,14 +1210,19 @@ impl NodeState {
         // Suppress stale AGY points >15m past real agy_poll to prevent 90-degree square-wave artifacts!
         let gem_fresh = g.last_anchor_ts > 0.0 && (t - g.last_anchor_ts) <= 900.0;
         let cl_fresh = cl.last_anchor_ts > 0.0 && (t - cl.last_anchor_ts) <= 900.0;
+        // Use authoritative official anchor readings for high-precision 2-decimal pools
+        // (Gemini / Claude) in historical trajectory series so speculative local debit dips
+        // never create upward sawtooth spikes when the real server poll reconciles.
+        let gem_series_val = g.last_anchor_rem_pct.or(g.rem_pct);
+        let cl_series_val = cl.last_anchor_rem_pct.or(cl.rem_pct);
         self.series.push_back(json!({
             "t": (t * 10.0).round() / 10.0,
             "kind": kind,
             "codex_smooth_pct": c.rem_pct.map(|v| (v * 10000.0).round() / 10000.0),
             "codex_server_pct": c.server_rem_int,
-            "gemini_weekly_pct": if gem_fresh || kind == "agy_poll" { g.rem_pct.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
+            "gemini_weekly_pct": if gem_fresh || kind == "agy_poll" { gem_series_val.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
             "gemini_5h_pct": if gem_fresh || kind == "agy_poll" { g.window_5h_pct } else { None },
-            "claude_weekly_pct": if cl_fresh || kind == "agy_poll" { cl.rem_pct.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
+            "claude_weekly_pct": if cl_fresh || kind == "agy_poll" { cl_series_val.map(|v| (v * 10000.0).round() / 10000.0) } else { None },
         }));
         while self.series.len() > 6000 {
             self.series.pop_front();
@@ -1494,11 +1499,31 @@ impl NodeState {
                 })
             })
             .collect();
+        let bucket_events: Vec<Value> = self
+            .debits
+            .iter()
+            .filter(|d| d.t >= cutoff)
+            .map(|d| {
+                let pool_str = match d.pool {
+                    PoolCode::Codex => "codex",
+                    PoolCode::Gemini => "gemini",
+                    PoolCode::Claude => "claude",
+                };
+                json!({
+                    "t": (d.t * 10.0).round() / 10.0,
+                    "pool": pool_str,
+                    "model": d.model,
+                    "bp": (d.delta_bp * 100.0).round() / 100.0,
+                    "dur": (d.elapsed_sec * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
         json!({
             "t": now_u,
             "hours": hours,
             "series": series,
             "recent_debits": recent_debits,
+            "bucket_events": bucket_events,
         })
     }
 

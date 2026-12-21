@@ -126,11 +126,20 @@ export interface DebitEventItem {
   elapsedSec: number;
 }
 
+export interface BucketDebitEvent {
+  t: number;
+  pool: "codex" | "gemini" | "claude" | string;
+  model: string;
+  bp: number;
+  dur: number;
+}
+
 export interface HistoryBundle {
   t: number;
   hours: number;
   series: HistorySeriesPoint[];
   recentDebits: DebitEventItem[];
+  bucketEvents?: BucketDebitEvent[];
 }
 
 export type NodeRole = "probe" | "ui" | "backup" | "relay";
