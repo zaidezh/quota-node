@@ -1450,6 +1450,60 @@ mod tests {
         assert!(decompress_columnar_debits(truncated).is_err());
     }
 
+    fn versioned_records() -> Vec<ColumnarDebitRecord> {
+        [None, Some((0, 1)), Some((u32::MAX, u64::MAX)), None]
+            .into_iter()
+            .enumerate()
+            .map(|(i, source_version)| ColumnarDebitRecord {
+                event_ordinal: 1 + i as u64,
+                source_version,
+                ts_ds: 10,
+                origin_id: 1,
+                model_id: 1,
+                pool: PoolCode::Codex,
+                elapsed_ds: 20,
+                actual_ubp: 10,
+                pred_ubp: 12,
+                prefill_share_permille: 500,
+                equiv_out_tokens: 10,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn columnar_v4_mixed_local_remote_and_max_versions() {
+        let rows = versioned_records();
+        let data = compress_columnar_debits(&rows, 1).unwrap();
+        assert_eq!(zstd::decode_all(&data[..]).unwrap()[0], COLUMNAR_V4_MAGIC);
+        assert_eq!(decompress_columnar_debits(&data).unwrap(), rows);
+    }
+
+    #[test]
+    fn columnar_v4_rejects_malformed_version_column() {
+        let data = compress_columnar_debits(&versioned_records()[1..2], 1).unwrap();
+        let mut raw = zstd::decode_all(&data[..]).unwrap();
+        assert_eq!(raw.split_off(raw.len() - 2), [1, 1]);
+        for fields in [vec![u64::from(u32::MAX) + 2, 1], vec![1], vec![0, 1]] {
+            let mut bad = raw.clone();
+            for n in fields {
+                write_uvarint(&mut bad, n);
+            }
+            assert!(decompress_columnar_debits(&zstd::encode_all(&bad[..], 1).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn columnar_v4_rejects_truncated_blocks() {
+        let data = compress_columnar_debits(&versioned_records(), 1).unwrap();
+        let raw = zstd::decode_all(&data[..]).unwrap();
+        for end in 0..raw.len() {
+            assert!(
+                decompress_columnar_debits(&zstd::encode_all(&raw[..end], 1).unwrap()).is_err()
+            );
+        }
+        assert!(decompress_columnar_debits(&data[..data.len() - 1]).is_err());
+    }
+
     #[test]
     fn malformed_columns_never_narrow_clamp_or_default() {
         let check = |fields: &[u64]| {

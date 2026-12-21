@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Clock,
@@ -20,6 +20,7 @@ import type {
   UserConfig,
 } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
+import { updateTelemetry } from "../telemetryState";
 import { QuotaChart } from "./QuotaChart";
 import {
   ArchPanel,
@@ -200,7 +201,10 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [activeTab, setActiveTab] = useState<DashTab>("quota");
   const [hours, setHours] = useState<number>(24);
   const [history, setHistory] = useState<HistoryBundle | null>(null);
-  const [nodeTelemetry, setNodeTelemetry] = useState<NodeTelemetryPayload | null>(null);
+  const [{ data: nodeTelemetry, pollError }, updateNode] = useReducer(updateTelemetry, {
+    data: null,
+    pollError: null,
+  });
   const [nodeError, setNodeError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -234,12 +238,11 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         body: null,
       });
       if (data && data.node) {
-        setNodeTelemetry(data);
+        updateNode({ data });
         setNodeError(null);
       }
     } catch (e) {
-      setNodeTelemetry(null);
-      setNodeError(String(e));
+      updateNode({ pollError: String(e) });
     }
   }, []);
 
@@ -277,7 +280,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         body: patch,
       });
       if (data && data.node) {
-        setNodeTelemetry(data);
+        updateNode({ data });
         setNodeError(null);
       }
     } catch (e) {
@@ -293,7 +296,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         body: link,
       });
       if (data && data.node) {
-        setNodeTelemetry(data);
+        updateNode({ data });
         setNodeError(null);
         return true;
       }
@@ -311,7 +314,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         body: null,
       });
       if (data && data.node) {
-        setNodeTelemetry(data);
+        updateNode({ data });
         setNodeError(null);
       }
     } catch (e) {
@@ -662,7 +665,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       {/* Honest Dark-Cockpit Footer Bar (P1-26: never shows fake green dot or fake version when offline!) */}
       <footer className="shrink-0 h-[30px] px-5 border-t border-white/[0.06] bg-[#101318] flex items-center justify-between text-[11px] font-mono text-[#7D8799] tabular-nums">
         <div className="flex items-center gap-4 min-w-0">
-          {snapshot.source !== "none" && nodeTelemetry ? (
+          {snapshot.source !== "none" && nodeTelemetry && pollError === null ? (
             <>
               <span className="inline-flex items-center gap-1.5 text-[#9AA3B2]">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#3DD598]" />
@@ -675,10 +678,10 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               </span>
             </>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-[#E58E52] truncate">
+            <span role="alert" className="inline-flex items-center gap-1.5 text-[#E58E52] truncate">
               <span className="w-1.5 h-1.5 rounded-full bg-[#E58E52] shrink-0" />
               {t.offline}
-              {(snapshot.error || nodeError) && ` · ${snapshot.error || nodeError}`}
+              {(pollError || snapshot.error || nodeError) && ` · ${pollError || snapshot.error || nodeError}`}
             </span>
           )}
         </div>

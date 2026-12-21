@@ -52,7 +52,9 @@ fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
 }
 
 async fn compact(state: NodeState) -> serde_json::Value {
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        shutdown,
         state: Arc::new(RwLock::new(state)),
         config_path: PathBuf::new(),
         config_generation: tokio::sync::watch::channel(1).0,
@@ -423,7 +425,9 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     let node = dir.boot();
     let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
     let state = Arc::new(RwLock::new(node));
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        shutdown,
         state: state.clone(),
         config_path: PathBuf::new(),
         force_tx: mpsc::channel(1).0,
@@ -445,7 +449,23 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             tokio::try_join!(connect_async(url.as_str()), connect_async(url.as_str())).unwrap();
         let mut rx_a = WireDeltaState::default();
         let mut rx_b = WireDeltaState::default();
-        for (ws, rx) in [(&mut a, &mut rx_a), (&mut b, &mut rx_b)] {
+        let mut tx_a = WireDeltaState::default();
+        let mut tx_b = WireDeltaState::default();
+        for (ws, rx, tx, name) in [
+            (&mut a, &mut rx_a, &mut tx_a, "a"),
+            (&mut b, &mut rx_b, &mut tx_b, "b"),
+        ] {
+            let mut hello = envelope(
+                0,
+                WirePayload::DictDefine {
+                    is_node: true,
+                    id: 1,
+                    name: name.into(),
+                },
+            );
+            hello.origin_name = name.into();
+            let packet = cipher.seal_batch(&tx.encode_link(&[hello]));
+            ws.send(Message::Binary(packet.into())).await.unwrap();
             let bytes = ws.next().await.unwrap().unwrap().into_data();
             for frame in cipher.open_any(&bytes).unwrap() {
                 rx.decode_envelope(&frame).unwrap();
@@ -459,7 +479,8 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             };
             let mut env = remote_debit(1);
             env.origin_name = name.into();
-            let bytes = cipher.seal_batch(&WireDeltaState::default().encode_link(&[env]));
+            let tx = if forward { &mut tx_a } else { &mut tx_b };
+            let bytes = cipher.seal_batch(&tx.encode_link(&[env]));
             src.send(Message::Binary(bytes.into())).await.unwrap();
             let bytes = dst.next().await.unwrap().unwrap().into_data();
             let relayed = cipher
@@ -553,4 +574,248 @@ fn extreme_debits_remain_replayable_and_do_not_overflow_fitting() {
     assert_eq!(fitter.profiles["gpt-5"].abs_residual_sum_ubp, u64::MAX);
     drop(st);
     assert_eq!(dir.boot().fitter, fitter);
+}
+
+#[tokio::test]
+async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
+    let pool = PoolCode::Codex;
+    let mut debit = remote_debit(1);
+    if let WirePayload::DebitResidual {
+        equiv_out_tokens, ..
+    } = &mut debit.payload
+    {
+        *equiv_out_tokens = 100_000;
+    }
+    debit.ts_ds = 10_100;
+    let mut curve = remote_curve(2, 1, 132, 2);
+    curve.ts_ds = 10_600;
+    let mut anchor = envelope(
+        3,
+        WirePayload::AnchorResidual {
+            pool,
+            server_rem_ubp: 7_980_000,
+            window_5h_ubp: -1,
+            reset_ts_sec: 0,
+            credits_x100: -1,
+        },
+    );
+    anchor.ts_ds = 10_600;
+    let messages = [debit, curve, anchor];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let profile = |s: &NodeState| {
+            let p = &s.fitter.profiles["gpt-5"];
+            (
+                p.kappa_ubp_per_ktok,
+                p.kappa_weight,
+                p.calibrated_until_ts_ds,
+            )
+        };
+        assert_eq!(profile(&st), (95, 1, 0));
+        st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+        for i in order {
+            assert!(st.ingest_remote_envelope(&messages[i], 1060.0));
+        }
+        assert_eq!(profile(&st), (132, 2, 10600), "{order:?}");
+        assert_eq!(st.debits.len(), 1);
+        compact(st).await;
+        let mut st = dir.boot();
+        assert_eq!(profile(&st), (132, 2, 10600));
+        let mut old = remote_curve(4, 2, 200, 9);
+        old.ts_ds = 10500;
+        assert!(st.ingest_remote_envelope(&old, 1070.0));
+        assert_eq!(profile(&st), (132, 2, 10600));
+        let mut next = remote_curve(5, 3, 120, 1);
+        next.ts_ds = 11000;
+        assert!(st.ingest_remote_envelope(&next, 1100.0));
+        assert_eq!(profile(&st), (120, 1, 11000));
+    }
+}
+
+fn active_snapshot() -> MeshEnvelope {
+    let mut e = envelope(
+        2,
+        WirePayload::FlightDelta {
+            flights: vec![(PoolCode::Codex, 1, "gpt-5".into(), 9990, true)],
+        },
+    );
+    e.incarnation = 10;
+    e
+}
+
+#[tokio::test]
+async fn positive_heartbeat_after_restart_cannot_refresh_old_flights_or_models() {
+    let dir = TestDir::new();
+    let state = Arc::new(RwLock::new(dir.boot()));
+    let tx = broadcast::channel(8).0;
+    let mut hb = envelope(
+        1,
+        WirePayload::Heartbeat {
+            active_flights: 1,
+            mode_code: 0,
+            echo_seq: 0,
+        },
+    );
+    hb.incarnation = 11;
+    for env in [active_snapshot(), hb] {
+        crate::mesh::handle_inbound_envelope(&state, &tx, "in", &env, 1, 1, 1, true, 1000.0).await;
+        let st = state.read().await;
+        let ls = &st.link_stats["in"];
+        assert_eq!(ls.flight_source.as_ref().unwrap().1, env.incarnation);
+        if env.incarnation == 10 {
+            assert_eq!(st.remote_flights["remote"][0].incarnation, 10);
+            assert_eq!(ls.models, "gpt-5");
+        } else {
+            assert!(!st.remote_flights.contains_key("remote"));
+            assert!(ls.models.is_empty());
+        }
+    }
+}
+
+#[test]
+fn stale_snapshots_cannot_evict_current_debit_window() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    st.record_anchor(reading(PoolCode::Codex, 999.0, 80.0), false, true);
+    let mut debit = remote_debit(1);
+    debit.incarnation = 10;
+    assert!(st.ingest_remote_envelope(&debit, 1000.0));
+    let mut flight = active_snapshot();
+    assert!(st.ingest_remote_envelope(&flight, 1000.0));
+    for i in 6..10 {
+        flight.incarnation = i;
+        assert!(!st.ingest_remote_envelope(&flight, 1000.0));
+    }
+    assert!(!st.ingest_remote_envelope(&debit, 1000.0));
+    assert_eq!(st.debits.len(), 1);
+    assert_eq!(st.pools[0].rem_pct, Some(79.99));
+    let d = st.dedup_table.get_mut("remote").unwrap();
+    for i in 6..10 {
+        assert!(d.check_and_mark(i, 2));
+    }
+    assert!(!d.check_and_mark(6, 3));
+    assert!(!d.check_and_mark(10, 1));
+}
+
+#[tokio::test]
+async fn shutdown_drains_active_http_and_persists_every_admitted_debit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = TestDir::new();
+    let state = Arc::new(RwLock::new(dir.boot()));
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let ctx = ApiCtx {
+        shutdown: shutdown.clone(),
+        state: state.clone(),
+        config_path: PathBuf::new(),
+        config_generation: tokio::sync::watch::channel(1).0,
+        probe_ready: tokio::sync::watch::channel(1).1,
+        force_tx: mpsc::channel(1).0,
+        relay_tx: broadcast::channel(8).0,
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(crate::serve_http(
+        listener,
+        crate::api::build_router(ctx),
+        shutdown.clone(),
+    ));
+    let mut http = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = serde_json::json!({"id":"late","d":[[1000,"c","gpt-5",1,15]]}).to_string();
+    http.write_all(format!("POST /peer/push HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+    let mut ack = [0; 25];
+    tokio::time::timeout(std::time::Duration::from_secs(2), http.read_exact(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ack, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    let producer = state.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    workers.spawn(async move {
+        let mut seq = 1;
+        let mut started = Some(started);
+        loop {
+            let mut g = producer.write().await;
+            if !g.ingest_remote_envelope(&remote_debit(seq), 1000.0) {
+                assert!(g.shutting_down);
+                break;
+            }
+            if let Some(sender) = started.take() {
+                sender.send(()).unwrap();
+            }
+            seq += 1;
+            drop(g);
+            tokio::task::yield_now().await;
+        }
+    });
+    ready.await.unwrap();
+    let mut gate = shutdown.clone();
+    let finish = async {
+        gate.wait_for(|&closed| closed).await.unwrap();
+        http.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        http.read_to_string(&mut response).await.unwrap();
+        assert!(response.contains("\"ok\":false"), "{response}");
+    };
+    let (result, ()) = tokio::join!(crate::shutdown_and_flush(&state, stop, workers), finish);
+    result.unwrap();
+    let mut g = state.write().await;
+    let accepted = g.uncompacted_debits.clone();
+    assert!(!accepted.is_empty());
+    assert!(g.debits.iter().all(|d| d.origin_node == "remote"));
+    g.record_local_debit(1001.0, PoolCode::Codex, "gpt-5", 10, 1.0, 500);
+    g.record_anchor(reading(PoolCode::Codex, 1001.0, 80.0), true, true);
+    assert!(!g.ingest_remote_envelope(&remote_curve(500, 1, 150, 4), 1001.0));
+    assert_eq!(g.store.metrics.wal_records_buffered, 0);
+    assert!(g.persisted_anchors.is_empty());
+    drop(g);
+    drop(state);
+    assert_eq!(dir.boot().uncompacted_debits, accepted);
+}
+
+#[tokio::test]
+async fn sender_stamps_anchor_time_on_curve_and_restores_local_frontier() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.0, 80.0), true, true);
+    st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+    st.record_anchor(reading(pool, 1060.0, 79.8), true, true);
+    let curve = st
+        .outbound_queue
+        .iter()
+        .find(|e| matches!(e.payload, WirePayload::CurveCrdt { .. }))
+        .unwrap();
+    assert_eq!(curve.ts_ds, 10600);
+    assert!(matches!(
+        curve.payload,
+        WirePayload::CurveCrdt {
+            kappa_weight: 2,
+            kappa_ubp_per_ktok: 132,
+            ..
+        }
+    ));
+    compact(st).await;
+    let st = dir.boot();
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!(
+        (
+            p.calibrated_until_ts_ds,
+            p.kappa_weight,
+            p.kappa_ubp_per_ktok
+        ),
+        (10600, 2, 132)
+    );
+    assert_eq!(p.by_origin["local"].calibrated_until_ts_ds, 10600);
 }

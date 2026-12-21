@@ -28,14 +28,17 @@ pub struct OriginFitStats {
     #[serde(default)]
     pub kappa_weight: u64,
     #[serde(default)]
+    pub calibrated_until_ts_ds: i64,
+    #[serde(default)]
     pub calibration_version: (u32, u64),
     #[serde(default)]
     pub kappa_ubp_per_ktok: i64,
 }
 
 impl OriginFitStats {
-    fn calibration(&self) -> (u64, (u32, u64), i64) {
+    fn calibration(&self) -> (i64, u64, (u32, u64), i64) {
         (
+            self.calibrated_until_ts_ds,
             self.kappa_weight,
             self.calibration_version,
             self.kappa_ubp_per_ktok,
@@ -53,6 +56,7 @@ impl OriginFitStats {
             *self = other;
         }
         (
+            self.calibrated_until_ts_ds,
             self.kappa_weight,
             self.calibration_version,
             self.kappa_ubp_per_ktok,
@@ -141,6 +145,8 @@ pub struct ModelFitProfile {
     /// Single-price kappa: milli-bp per 1,000 equiv_out_tokens
     pub kappa_ubp_per_ktok: i64,
     pub kappa_weight: u64,
+    #[serde(default)]
+    pub calibrated_until_ts_ds: i64,
     /// "calibrating" | "locked"
     pub status: String,
     pub abs_residual_sum_ubp: u64,
@@ -188,6 +194,7 @@ impl ModelFitProfile {
             decode_ubp_per_s: dec_u,
             mean_dt_ds: dt_ds,
             kappa_ubp_per_ktok: kap_u,
+            calibrated_until_ts_ds: 0,
             kappa_weight: if seeded { 4 } else { 1 },
             status: if seeded {
                 "locked".to_string()
@@ -299,12 +306,18 @@ impl ModelFitProfile {
             .filter(|s| s.kappa_weight > 0)
             .max_by_key(|s| s.calibration())
         {
-            if best.kappa_weight >= self.kappa_weight {
+            if (best.calibrated_until_ts_ds, best.kappa_weight)
+                >= (self.calibrated_until_ts_ds, self.kappa_weight)
+            {
+                self.calibrated_until_ts_ds = best.calibrated_until_ts_ds;
                 self.kappa_weight = best.kappa_weight;
                 self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
-                if self.kappa_weight >= 2 {
-                    self.status = "locked".to_owned();
+                self.status = if self.kappa_weight >= 2 {
+                    "locked"
+                } else {
+                    "calibrating"
                 }
+                .to_owned();
             }
         }
         self.recompute_means();
@@ -494,7 +507,7 @@ impl ConsensusFitter {
     /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2]`:
     /// - Input `model_ktok`: summed equiv_out_tokens / 1000 across ALL linked nodes in `[t1, t2]`
     /// - Input `delta_server_ubp`: official server quota drop in ubp (`>= 0`)
-    /// Returns `(cloud_delta_ubp, calibrated_clean)`:
+    /// Returns cloud usage and the models calibrated by this window.
     /// - Uses Huber dirty-window gate to separate unlinked cloud burn from local+peer calibration!
     /// - Supports both 1D single-model clean windows AND multi-model concurrent Kaczmarz/RLS updates!
     pub fn reconcile_causal_window(
@@ -502,14 +515,16 @@ impl ConsensusFitter {
         pool: PoolCode,
         model_ktok: &HashMap<String, f64>,
         delta_server_ubp: i64,
-    ) -> (i64, bool) {
+        anchor_ts_ds: i64,
+    ) -> (i64, Vec<String>) {
         if delta_server_ubp <= 0 {
-            return (0, false);
+            return (0, Vec::new());
         }
         let mut pred_total_ubp = 0.0f64;
         let mut norm_sq = 0.0f64;
         let mut models: Vec<_> = model_ktok.iter().collect();
         models.sort_by_key(|(name, _)| *name);
+        let mut pending = Vec::new();
         for (m, &ktok) in models {
             if ktok <= 0.0 {
                 continue;
@@ -517,13 +532,19 @@ impl ConsensusFitter {
             let prof = self.get_or_create(m, pool);
             pred_total_ubp += (prof.kappa_ubp_per_ktok as f64) * ktok;
             norm_sq += ktok * ktok;
+            if ktok > 0.01 && anchor_ts_ds > prof.calibrated_until_ts_ds {
+                pending.push((m, ktok));
+            }
         }
 
         // Pure cloud activity (zero linked node tokens)
         if norm_sq < 1e-6 {
-            return (delta_server_ubp, false);
+            return (delta_server_ubp, Vec::new());
         }
 
+        if pending.is_empty() {
+            return (0, Vec::new());
+        }
         let err_ubp = delta_server_ubp as f64 - pred_total_ubp;
         // Huber dirty-window gate: if server dropped > 1.8x predicted AND excess > 0.35% (35_000 ubp),
         // an unlinked cloud/web device burned quota during this interval -> isolate cloud delta & do NOT corrupt kappa!
@@ -539,18 +560,18 @@ impl ConsensusFitter {
             && (delta_server_ubp as f64) > pred_total_ubp * 1.85
         {
             self.dirty_windows_rejected += 1;
-            return (err_ubp.round() as i64, false);
+            return (err_ubp.round() as i64, Vec::new());
         }
 
         // Clean window (or new calibrating model): damped Kaczmarz / RLS projection update!
         // Works seamlessly whether 1 model OR multiple concurrent models ran across N machines!
+        let mut calibrated = Vec::new();
         let damping = 0.35f64;
         let reg = 0.5f64;
-        for (m, &ktok) in model_ktok {
-            if ktok <= 0.01 {
-                continue;
-            }
+        for (m, ktok) in pending {
             let prof = self.get_or_create(m, pool);
+            prof.calibrated_until_ts_ds = anchor_ts_ds;
+            calibrated.push(m.clone());
             let step = damping * err_ubp * ktok / (norm_sq + reg);
             let next_k = (prof.kappa_ubp_per_ktok as f64 + step).clamp(15.0, 2500.0);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
@@ -567,7 +588,7 @@ impl ConsensusFitter {
         } else {
             0
         };
-        (cloud_out, true)
+        (cloud_out, calibrated)
     }
 }
 
@@ -620,8 +641,8 @@ mod tests {
         let mut fitter = ConsensusFitter::default();
         let mut map = HashMap::new();
         map.insert("gpt-7.0-nova".to_string(), 100.0);
-        for _ in 0..8 {
-            fitter.reconcile_causal_window(PoolCode::Codex, &map, 20_000);
+        for ts in 1..=8 {
+            fitter.reconcile_causal_window(PoolCode::Codex, &map, 20_000, ts);
         }
         let k = fitter.profiles["gpt-7.0-nova"].kappa_ubp_per_ktok;
         assert!((k - 200).abs() <= 15, "Expected kappa ~200, got {}", k);

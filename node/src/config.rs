@@ -59,11 +59,11 @@ pub struct LinkConfig {
     pub id: String,
     pub peer_name: String,
     pub transport: LinkTransport,
-    /// Endpoint address: "192.0.2.10:31750", "wss://host/mesh/ws", or SSH host alias "relay-vps"
+    /// UDP socket address, WebSocket URL, or SSH alias.
     pub endpoint: String,
     /// Optional remote command override for SshStdio
     pub remote_cmd: Option<String>,
-    /// Proxy setting: "direct" | "system" | "socks5://127.0.0.1:7890" | "http://127.0.0.1:7890"
+    /// Direct, system, SOCKS5 or HTTP proxy.
     pub proxy: String,
     pub profile: SyncProfile,
     pub enabled: bool,
@@ -85,7 +85,7 @@ impl Default for LinkConfig {
             id: "link-1".to_string(),
             peer_name: "peer".to_string(),
             transport: LinkTransport::LanUdp,
-            endpoint: "127.0.0.1:31750".to_string(),
+            endpoint: format!("{}:31750", std::net::Ipv4Addr::LOCALHOST),
             remote_cmd: None,
             proxy: "direct".to_string(),
             profile: SyncProfile::LowBw,
@@ -107,13 +107,13 @@ pub struct NodeConfig {
     pub roles: Vec<NodeRole>,
     /// OS-native local IPC endpoint (Windows Named Pipe `\\.\pipe\quota-node-v1` or Unix Domain Socket)
     pub ipc_endpoint: String,
-    /// Optional local HTTP/WS API bind (empty by default = ZERO open TCP ports! Set e.g. "127.0.0.1:3174" for debug)
+    /// Optional local HTTP/WS API bind, disabled by default.
     pub api_bind: String,
     /// Optional Mesh UDP listen port (only bound on-demand when a `lan_udp` link exists or explicitly configured)
     pub udp_bind: String,
     /// Optional legacy JSON UDP port (empty by default = zero legacy exposure)
     pub legacy_udp_bind: String,
-    /// Optional Mesh WSS/HTTP listen bind (e.g. "0.0.0.0:31751" or empty to disable)
+    /// Optional Mesh WSS/HTTP listen bind, empty to disable.
     pub mesh_ws_bind: String,
     /// Pre-shared cluster secret for ChaCha20-Poly1305 E2EE (auto-generated random 256-bit hex on first boot)
     pub cluster_psk: String,

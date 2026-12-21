@@ -281,6 +281,17 @@ impl AppendOnlyStore {
     }
 
     fn replace_wal(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut remaining = bytes
+            .strip_prefix(WAL_MAGIC)
+            .ok_or_else(|| invalid("invalid replacement WAL magic"))?;
+        let mut dict = StringInterner::new();
+        while !remaining.is_empty() {
+            let (body, used) = checked_frame(remaining, false)?
+                .ok_or_else(|| invalid("incomplete replacement WAL"))?;
+            parse_body(body, None, &mut dict)
+                .ok_or_else(|| invalid("invalid replacement WAL body"))?;
+            remaining = &remaining[used..];
+        }
         let staged = StagedFile::write(&self.wal_path, bytes)?;
         fs::rename(&staged.0, &self.wal_path)?;
         // The destination has changed even if directory durability is uncertain.
@@ -373,13 +384,17 @@ impl AppendOnlyStore {
         rec
     }
 
-    fn frame_record(buf: &mut Vec<u8>, body: &[u8]) {
+    fn try_frame_record(buf: &mut Vec<u8>, body: &[u8]) -> io::Result<()> {
+        if !(1..=MAX_WAL_RECORD_BYTES).contains(&body.len()) {
+            return Err(invalid("invalid WAL frame size"));
+        }
         let len = (body.len() as u32).to_le_bytes();
         buf.extend_from_slice(&len);
         buf.extend_from_slice(&crc32_ieee(&len).to_le_bytes());
         let crc = crc32_ieee(body);
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(body);
+        Ok(())
     }
 
     pub fn stage_dict_define(&mut self, is_node: bool, id: u16, name: &str) {
@@ -414,11 +429,10 @@ impl AppendOnlyStore {
         if !self.writable {
             return;
         }
-        if body.len() > MAX_WAL_RECORD_BYTES {
-            self.fail(&invalid("WAL record too large"));
+        if let Err(e) = Self::try_frame_record(&mut self.pending_wal_bytes, body) {
+            self.fail(&e);
             return;
         }
-        Self::frame_record(&mut self.pending_wal_bytes, body);
         self.pending_records += 1;
         self.metrics.wal_records_buffered = self.pending_records;
     }
@@ -572,7 +586,7 @@ impl AppendOnlyStore {
         if legacy.is_some() {
             if let Some(local) = interner.node_name(1) {
                 dict.intern_node(local)?;
-                Self::frame_record(&mut migrated, &Self::encode_dict_body(true, 1, local));
+                Self::try_frame_record(&mut migrated, &Self::encode_dict_body(true, 1, local))?;
             }
         }
         let mut converted = Vec::new();
@@ -605,7 +619,7 @@ impl AppendOnlyStore {
                 insert_event(&mut ordered, event)?;
             }
             if legacy == Some(2) {
-                Self::frame_record(&mut migrated, body);
+                Self::try_frame_record(&mut migrated, body)?;
             }
             pos += used;
         }
@@ -860,10 +874,7 @@ fn migrate_v1(bytes: &[u8], out: &mut Vec<u8>, dict: &mut StringInterner) -> io:
                 _ => return Err(error()),
             }
         };
-        if body.len() > MAX_WAL_RECORD_BYTES {
-            return Err(error());
-        }
-        AppendOnlyStore::frame_record(out, &body);
+        AppendOnlyStore::try_frame_record(out, &body)?;
     }
     Ok(())
 }
@@ -952,27 +963,27 @@ impl AppendOnlyStore {
         remaining_debits: &[ColumnarDebitRecord],
     ) -> io::Result<Vec<ArchiveBlockInfo>> {
         self.flush_wal()?;
+        let mut new_wal = WAL_MAGIC.to_vec();
+        for (id, name) in interner.all_nodes() {
+            Self::try_frame_record(&mut new_wal, &Self::encode_dict_body(true, id, &name))?;
+        }
+        for (id, name) in interner.all_models() {
+            Self::try_frame_record(&mut new_wal, &Self::encode_dict_body(false, id, &name))?;
+        }
+        for c in &self.curves {
+            Self::try_frame_record(&mut new_wal, &Self::encode_curve_body(c))?;
+        }
+        for a in anchors {
+            Self::try_frame_record(&mut new_wal, &Self::encode_anchor_body(a))?;
+        }
+        for r in remaining_debits {
+            Self::try_frame_record(&mut new_wal, &Self::encode_debit_body(r))?;
+        }
         let mut infos = Vec::new();
         for (info, staged) in prepared.chunks {
             staged.publish(&self.archive_dir.join(&info.file_name))?;
             self.cache_block(info.clone());
             infos.push(info);
-        }
-        let mut new_wal = WAL_MAGIC.to_vec();
-        for (id, name) in interner.all_nodes() {
-            Self::frame_record(&mut new_wal, &Self::encode_dict_body(true, id, &name));
-        }
-        for (id, name) in interner.all_models() {
-            Self::frame_record(&mut new_wal, &Self::encode_dict_body(false, id, &name));
-        }
-        for c in &self.curves {
-            Self::frame_record(&mut new_wal, &Self::encode_curve_body(c));
-        }
-        for a in anchors {
-            Self::frame_record(&mut new_wal, &Self::encode_anchor_body(a));
-        }
-        for r in remaining_debits {
-            Self::frame_record(&mut new_wal, &Self::encode_debit_body(r));
         }
         self.replace_wal(&new_wal)?;
         Ok(infos)
@@ -1035,7 +1046,7 @@ mod tests {
                 .open(dir.join("wal.qlog"))
                 .unwrap();
             let mut frame = Vec::new();
-            AppendOnlyStore::frame_record(&mut frame, &[1; 20]);
+            AppendOnlyStore::try_frame_record(&mut frame, &[1; 20]).unwrap();
             fh.write_all(&frame[..6]).unwrap();
         }
 
@@ -1339,7 +1350,7 @@ mod tests {
         .to_vec();
         for rec in records {
             if version == 3 {
-                AppendOnlyStore::frame_record(&mut bytes, &rec);
+                AppendOnlyStore::try_frame_record(&mut bytes, &rec).unwrap();
             } else {
                 write_uvarint(&mut bytes, rec.len() as u64);
                 if version == 2 {
@@ -1490,6 +1501,48 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn historical_limit_curve_cannot_publish_oversized_replacement() {
+        let dir = TestDir::new();
+        let path = dir.0.join("wal.qlog");
+        let mut curve = serde_json::json!({"event_ordinal":2,"origin":"remote","model":"","pool":PoolCode::Codex,
+            "stats":{"step_count":1,"sum_prefill_ubp":1,"sum_decode_ubp_per_s":1,"sum_dt_ds":15}});
+        curve["model"] = "m"
+            .repeat(MAX_WAL_RECORD_BYTES - 1 - curve.to_string().len())
+            .into();
+        let mut body = vec![WAL_REC_CURVE];
+        serde_json::to_writer(&mut body, &curve).unwrap();
+        assert_eq!(body.len(), MAX_WAL_RECORD_BYTES);
+        let original = wal(2, vec![AppendOnlyStore::encode_debit_body(&debit(1)), body]);
+        fs::write(&path, &original).unwrap();
+        let mut st = dir.boot();
+        assert_eq!(fs::read(dir.0.join("wal.qlog.v2.bak")).unwrap(), original);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            st.store
+                .compact_debits_transactionally("large", &st.uncompacted_debits, &st.interner, &[])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
+        drop(st);
+        assert_eq!(dir.boot().debits.len(), 1);
+    }
+
+    #[test]
+    fn invalid_replacement_never_overwrites_existing_wal() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.store.flush_wal().unwrap();
+        let before = fs::read(&st.store.wal_path).unwrap();
+        assert!(AppendOnlyStore::try_frame_record(&mut Vec::new(), &[]).is_err());
+        assert!(st.store.replace_wal(&before[..before.len() - 1]).is_err());
+        assert!(st.store.replace_wal(&wal(3, vec![vec![255]])).is_err());
+        assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
     }
 
     #[test]

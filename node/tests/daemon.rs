@@ -222,3 +222,65 @@ async fn enabled_probe_discovers_new_root_and_reactivation_skips_disabled_histor
     wait_for_calls(2).await;
     daemon.kill().await.unwrap();
 }
+
+#[tokio::test]
+async fn unread_saturated_stdout_does_not_hold_bridge_open() {
+    use tokio::io::AsyncReadExt;
+    let fx = Fixture::new();
+    // The daemon sends its identity before receiving anything. Make this
+    // larger than both the OS pipe and the bridge's bounded output queue.
+    let config = fx.dir.join("node.toml");
+    let mut settings = fs::read_to_string(&config)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    settings.insert(
+        "node_id".into(),
+        toml::Value::String("n".repeat(768 * 1024)),
+    );
+    fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
+    let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    assert_eq!(
+        fx.ipc(json!({"method":"GET","path":"/live"})).await["ok"],
+        true
+    );
+    let mut bridge = fx
+        .command()
+        .arg("--stdio-peer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_open = bridge.stdin.take().unwrap();
+    let mut unread = bridge.stdout.take().unwrap();
+    let mut prefix = [0; 4];
+    timeout(Duration::from_secs(5), unread.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&prefix, b"QW1:");
+    sleep(Duration::from_millis(100)).await;
+    assert!(bridge.try_wait().unwrap().is_none());
+    daemon.kill().await.unwrap();
+    assert!(timeout(Duration::from_secs(2), bridge.wait())
+        .await
+        .expect("bridge blocked on full stdout")
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+async fn ephemeral_session_ids_are_reserved() {
+    let fx = Fixture::new();
+    let mut daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    for id in ["ws-in-1", "stdio-in-1"] {
+        let result = fx
+            .ipc(json!({"method":"POST","path":"/api/node/links","body":{"id":id}}))
+            .await;
+        assert_eq!(
+            result,
+            json!({"ok":false,"error":"reserved link id prefix"})
+        );
+    }
+    daemon.kill().await.unwrap();
+}

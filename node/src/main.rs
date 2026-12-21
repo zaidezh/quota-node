@@ -18,7 +18,8 @@ use crate::storage::AppendOnlyStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::task::JoinSet;
 
 fn now_unix() -> f64 {
     SystemTime::now()
@@ -102,50 +103,51 @@ async fn main() {
     let (force_tx, force_rx) = mpsc::channel::<()>(8);
     let (relay_tx, _) = broadcast::channel::<(String, crate::codec::MeshEnvelope)>(256);
 
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let mut workers = JoinSet::new();
+
     // Background Append-Only WAL Flusher (durable sync_data only when dirty!)
     {
         let st = shared.clone();
-        tokio::spawn(async move {
+        workers.spawn(until_shutdown(shutdown.clone(), async move {
             let mut iv = tokio::time::interval(Duration::from_secs(4));
             loop {
                 iv.tick().await;
                 let mut g = st.write().await;
+                if g.shutting_down {
+                    return;
+                }
                 g.prune_rates(now_unix());
                 if let Err(e) = g.store.flush_wal() {
                     eprintln!("[quota-node] FATAL: persistence stopped: {e}");
                     std::process::exit(5);
                 }
             }
-        });
+        }));
     }
 
-    // OS Kernel FS Watcher Loop (active when Probe role enabled)
-    {
-        let st = shared.clone();
-        tokio::spawn(async move {
-            run_probe_loop(st, force_rx, config_rx, ready_tx).await;
-        });
-    }
+    workers.spawn(until_shutdown(
+        shutdown.clone(),
+        run_probe_loop(shared.clone(), force_rx, config_rx, ready_tx),
+    ));
 
     if probe_ready.wait_for(|&v| v >= 1).await.is_err() {
         eprintln!("[quota-node] probe startup failed");
         std::process::exit(6);
     }
 
-    // Decentralized Mesh Supervisor
-    {
-        let st = shared.clone();
-        let rtx = relay_tx.clone();
-        tokio::spawn(async move {
-            run_mesh_supervisor(st, rtx).await;
-        });
-    }
+    workers.spawn(run_mesh_supervisor(
+        shared.clone(),
+        relay_tx.clone(),
+        shutdown.clone(),
+    ));
 
     // Local OS-Native Zero-Port IPC Server (Windows Named Pipe / Unix Domain Socket)
     let api_bind = cfg.api_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
     let ctx = ApiCtx {
         state: shared.clone(),
+        shutdown: shutdown.clone(),
         config_path: cfg_path,
         config_generation,
         probe_ready,
@@ -154,11 +156,7 @@ async fn main() {
     };
 
     if !ipc_endpoint.is_empty() {
-        let ipc_ctx = ctx.clone();
-        let ipc_ep = ipc_endpoint.clone();
-        tokio::spawn(async move {
-            serve_ipc(ipc_ctx, ipc_ep).await;
-        });
+        workers.spawn(serve_ipc(ctx.clone(), ipc_endpoint.clone()));
     }
 
     eprintln!(
@@ -180,24 +178,64 @@ async fn main() {
         let listener = tokio::net::TcpListener::bind(&api_bind)
             .await
             .unwrap_or_else(|e| panic!("failed to bind {api_bind}: {e}"));
-        let shutdown_st = shared.clone();
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                let mut g = shutdown_st.write().await;
-                if let Err(e) = g.store.flush_wal() {
-                    eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
-                    std::process::exit(5);
-                }
-            })
-            .await
-            .ok();
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
-        let mut g = shared.write().await;
-        if let Err(e) = g.store.flush_wal() {
-            eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
-            std::process::exit(5);
-        }
+        workers.spawn(serve_http(listener, app, shutdown));
     }
+    let _ = tokio::signal::ctrl_c().await;
+    if let Err(e) = shutdown_and_flush(&shared, shutdown_tx, workers).await {
+        eprintln!("[quota-node] FATAL: final WAL flush failed: {e}");
+        std::process::exit(5);
+    }
+}
+
+async fn until_shutdown(
+    mut shutdown: watch::Receiver<bool>,
+    worker: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|&stop| stop) => {},
+        _ = worker => {},
+    }
+}
+
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|&stop| stop).await;
+        })
+        .await
+    {
+        eprintln!("[quota-node] HTTP server stopped: {e}");
+    }
+}
+
+async fn shutdown_and_flush(
+    state: &RwLock<NodeState>,
+    shutdown_tx: watch::Sender<bool>,
+    mut workers: JoinSet<()>,
+) -> std::io::Result<()> {
+    {
+        let mut g = state.write().await;
+        g.shutting_down = true;
+        shutdown_tx.send_replace(true);
+    }
+    let drain = async {
+        while let Some(result) = workers.join_next().await {
+            if let Err(e) = result {
+                eprintln!("[quota-node] worker stopped: {e}");
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(3), drain)
+        .await
+        .is_err()
+    {
+        workers.abort_all();
+    }
+    state.write().await.store.flush_wal()?;
+    Ok(())
 }

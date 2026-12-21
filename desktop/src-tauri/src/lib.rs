@@ -15,8 +15,8 @@ use tauri::{
     WindowEvent,
 };
 use tauri_plugin_deskband11lib::{
-    HostEvent, TaskbarContentHostOptions, TaskbarContentPlacement, TaskbarWindowController,
-    TaskbarWindowHandle, taskbar_window_builder,
+    taskbar_window_builder, HostEvent, TaskbarContentHostOptions, TaskbarContentPlacement,
+    TaskbarWindowController, TaskbarWindowHandle,
 };
 use telemetry::{CachedExtras, HistoryBundle, TelemetrySnapshot};
 
@@ -571,11 +571,7 @@ async fn get_history(state: State<'_, AppState>, hours: f64) -> Result<HistoryBu
 
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> UserConfig {
-    state
-        .config
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+    state.config.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -672,7 +668,8 @@ async fn node_api_request(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let (mut data, transport) = ipc_client::request(&state.client, &method, &path, body, 2500).await?;
+    let (mut data, transport) =
+        ipc_client::request(&state.client, &method, &path, body, 2500).await?;
     if let Some(obj) = data.as_object_mut() {
         obj.insert("transport".into(), transport.into());
     }
@@ -763,7 +760,8 @@ pub fn run() {
             let flyout_clone = flyout.clone();
             flyout.on_window_event(move |event| {
                 if let WindowEvent::Focused(false) = event {
-                    if let Ok(show_guard) = flyout_handle.state::<AppState>().last_flyout_show.lock()
+                    if let Ok(show_guard) =
+                        flyout_handle.state::<AppState>().last_flyout_show.lock()
                     {
                         if let Some(ts) = *show_guard {
                             if ts.elapsed() < Duration::from_millis(380) {
@@ -771,8 +769,7 @@ pub fn run() {
                             }
                         }
                     }
-                    if let Ok(mut guard) =
-                        flyout_handle.state::<AppState>().last_flyout_blur.lock()
+                    if let Ok(mut guard) = flyout_handle.state::<AppState>().last_flyout_blur.lock()
                     {
                         *guard = Some(Instant::now());
                     }
@@ -790,9 +787,22 @@ pub fn run() {
             let i_dash = MenuItem::with_id(app, "open_dash", "打开完整仪表盘", true, None::<&str>)?;
             let i_refresh = MenuItem::with_id(app, "refresh", "立即对账刷新", true, None::<&str>)?;
             let i_sep1 = PredefinedMenuItem::separator(app)?;
-            let i_pos_r = MenuItem::with_id(app, "pos_right", "位置：右侧托盘前（默认）", true, None::<&str>)?;
-            let i_pos_ls = MenuItem::with_id(app, "pos_left_start", "位置：左侧靠开始菜单", true, None::<&str>)?;
-            let i_pos_le = MenuItem::with_id(app, "pos_left_edge", "位置：最左端", true, None::<&str>)?;
+            let i_pos_r = MenuItem::with_id(
+                app,
+                "pos_right",
+                "位置：右侧托盘前（默认）",
+                true,
+                None::<&str>,
+            )?;
+            let i_pos_ls = MenuItem::with_id(
+                app,
+                "pos_left_start",
+                "位置：左侧靠开始菜单",
+                true,
+                None::<&str>,
+            )?;
+            let i_pos_le =
+                MenuItem::with_id(app, "pos_left_edge", "位置：最左端", true, None::<&str>)?;
             let i_sep2 = PredefinedMenuItem::separator(app)?;
             let i_quit = MenuItem::with_id(app, "quit", "退出 Quota Bar", true, None::<&str>)?;
             let menu = Menu::with_items(

@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 #[derive(Clone)]
 pub struct ApiCtx {
     pub state: Arc<RwLock<NodeState>>,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub config_path: PathBuf,
     pub config_generation: tokio::sync::watch::Sender<u64>,
     pub probe_ready: tokio::sync::watch::Receiver<u64>,
@@ -106,6 +107,9 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
         _ => "low_bw",
     };
     let mut g = ctx.state.write().await;
+    if g.shutting_down {
+        return Json(json!({"ok":false,"error":"shutting down"}));
+    }
     if let Some(err) = &g.store.metrics.storage_fatal_error {
         return Json(json!({"ok":false,"error":err}));
     }
@@ -145,6 +149,9 @@ async fn put_node_config(
     Json(patch): Json<NodeConfigPatch>,
 ) -> Json<Value> {
     let mut g = ctx.state.write().await;
+    if g.shutting_down {
+        return Json(json!({"ok":false,"error":"shutting down"}));
+    }
     if let Some(err) = &g.store.metrics.storage_fatal_error {
         return Json(json!({"ok":false,"error":err}));
     }
@@ -175,8 +182,8 @@ async fn put_node_config(
     let toggled = g.config.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
     g.config = candidate;
     if toggled {
-        ctx.config_generation
-            .send_modify(|v| *v = v.saturating_add(1));
+        g.config_generation = g.config_generation.saturating_add(1);
+        ctx.config_generation.send_replace(g.config_generation);
     }
     let generation = *ctx.config_generation.borrow();
     drop(g);
@@ -187,14 +194,24 @@ async fn put_node_config(
     Json(ctx.state.read().await.build_node_telemetry_json(now_unix()))
 }
 
+fn reserved_link_id(id: &str) -> bool {
+    id.starts_with("ws-in-") || id.starts_with("stdio-in-")
+}
+
 async fn post_upsert_link(
     State(ctx): State<ApiCtx>,
     Json(mut lk): Json<LinkConfig>,
 ) -> Json<Value> {
+    if reserved_link_id(&lk.id) {
+        return Json(json!({"ok":false,"error":"reserved link id prefix"}));
+    }
     if lk.id.trim().is_empty() {
         lk.id = format!("link-{}", (now_unix() as u64) % 100000);
     }
     let mut g = ctx.state.write().await;
+    if g.shutting_down {
+        return Json(json!({"ok":false,"error":"shutting down"}));
+    }
     if let Some(err) = &g.store.metrics.storage_fatal_error {
         return Json(json!({"ok":false,"error":err}));
     }
@@ -228,8 +245,14 @@ async fn post_upsert_link(
 
 async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<Value> {
     let mut g = ctx.state.write().await;
+    if g.shutting_down {
+        return Json(json!({"ok":false,"error":"shutting down"}));
+    }
     if let Some(err) = &g.store.metrics.storage_fatal_error {
         return Json(json!({"ok":false,"error":err}));
+    }
+    if reserved_link_id(&id) && !g.config.links.iter().any(|lk| lk.id == id) {
+        return Json(json!({"ok":false,"error":"reserved link id prefix"}));
     }
     let mut candidate = g.config.clone();
     candidate.links.retain(|x| x.id != id);
@@ -246,6 +269,9 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
     // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
     let (recs, archive_dir) = {
         let mut g = ctx.state.write().await;
+        if g.shutting_down {
+            return Json(json!({"ok":false,"error":"shutting down"}));
+        }
         if let Err(e) = g.store.flush_wal() {
             return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
         }
@@ -288,6 +314,9 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
 
     // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
     let mut g = ctx.state.write().await;
+    if g.shutting_down {
+        return Json(json!({"ok":false,"error":"shutting down"}));
+    }
     if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.first_ord) {
         return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
     }
@@ -321,7 +350,9 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
 }
 
 async fn ws_mesh_handler(ws: WebSocketUpgrade, State(ctx): State<ApiCtx>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_peer(socket, ctx))
+    ws.on_upgrade(move |socket| {
+        crate::until_shutdown(ctx.shutdown.clone(), handle_ws_peer(socket, ctx))
+    })
 }
 
 async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
@@ -329,13 +360,12 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     let mut relay_rx = ctx.relay_tx.subscribe();
     let mut rx_delta = WireDeltaState::default();
     let mut tx_delta = WireDeltaState::default();
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
-    let link_id = format!("ws-in-{}", NEXT_WS_ID.fetch_add(1, Ordering::Relaxed));
+    let link_id = crate::mesh::inbound_id(&ctx.state, "ws-in-").await;
 
     let psk = ctx.state.read().await.config.cluster_psk.clone();
     let handshake = crate::mesh::build_dict_handshake_envs(&ctx.state).await;
-    let packets = E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &handshake);
+    let cipher = E2eeCipher::from_psk(&psk);
+    let packets = cipher.seal_link_batches(&mut tx_delta, &handshake);
     let Some(pending) = crate::mesh::exchange_handshake(
         async {
             for pkt in packets {
@@ -344,6 +374,12 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
             Ok::<_, axum::Error>(())
         },
         &mut ws_rx,
+        |message, delta| match message {
+            Message::Binary(p) => crate::mesh::has_identity(&cipher, delta, p),
+            Message::Ping(_) | Message::Pong(_) => Some(false),
+            _ => None,
+        },
+        crate::mesh::HANDSHAKE_TIMEOUT,
     )
     .await
     else {
@@ -357,26 +393,33 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
                     Some(Ok(Message::Binary(pkt))) => {
                         let psk = ctx.state.read().await.config.cluster_psk.clone();
                         let cipher = E2eeCipher::from_psk(&psk);
-                        let Some(plains) = cipher.open_any(&pkt) else {
-                            // Silently drop unauthenticated probes!
+                        let Some(frames) = crate::mesh::stream_frames(&cipher, &mut rx_delta, &pkt) else {
                             break;
                         };
                         let now_u = now_unix();
                         let mut need_hb_ack = false;
                         let mut last_ts_ds = 0i64;
                         let mut last_hb_seq = 0u64;
-                        for (idx, plain) in plains.iter().enumerate() {
-                            let decoded = rx_delta.decode_envelope(plain);
-                            if let Some(env) = decoded {
-                                if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                                    need_hb_ack = true;
-                                    last_ts_ds = env.ts_ds;
-                                    last_hb_seq = env.seq;
-                                }
-                                let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
-                                let hdr_share = if idx == 0 { 52 } else { 0 };
-                                handle_inbound_envelope(&ctx.state, &ctx.relay_tx, &link_id, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
+                        for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                            if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                                need_hb_ack = true;
+                                last_ts_ds = env.ts_ds;
+                                last_hb_seq = env.seq;
                             }
+                            let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
+                            let hdr_share = if idx == 0 { 52 } else { 0 };
+                            handle_inbound_envelope(
+                                &ctx.state,
+                                &ctx.relay_tx,
+                                &link_id,
+                                &env,
+                                plain_len,
+                                wire_share,
+                                hdr_share,
+                                idx == 0,
+                                now_u,
+                            )
+                            .await;
                         }
                         if need_hb_ack {
                             let ack_env = {
@@ -477,6 +520,9 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                 _ => "low_bw",
             };
             let mut g = ctx.state.write().await;
+            if g.shutting_down {
+                return json!({"ok":false,"error":"shutting down"});
+            }
             let mut candidate = g.config.clone();
             candidate.peer_sync_mode = norm.to_string();
             if let Err(e) = save_config(&ctx.config_path, &candidate) {
@@ -559,6 +605,8 @@ where
 #[cfg(windows)]
 pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
     use tokio::net::windows::named_pipe::ServerOptions;
+    let mut shutdown = ctx.shutdown.clone();
+    let mut sessions = tokio::task::JoinSet::new();
     let mut first = true;
     loop {
         let mut opts = ServerOptions::new();
@@ -568,22 +616,26 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = shutdown.wait_for(|&stop| stop) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                }
                 continue;
             }
         };
-        if server.connect().await.is_ok() {
-            let c = ctx.clone();
-            tokio::spawn(async move {
-                handle_ipc_stream(server, c).await;
-            });
+        tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => break,
+            result = server.connect() => if result.is_ok() {
+                sessions.spawn(handle_ipc_stream(server, ctx.clone()));
+            }
         }
+        while sessions.try_join_next().is_some() {}
     }
+    sessions.shutdown().await;
 }
 
 #[cfg(unix)]
 pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
-    use std::os::unix::fs::PermissionsExt;
     let path = std::path::PathBuf::from(&endpoint);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -596,13 +648,50 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
             return;
         }
     };
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    loop {
-        if let Ok((stream, _)) = listener.accept().await {
-            let c = ctx.clone();
-            tokio::spawn(async move {
-                handle_ipc_stream(stream, c).await;
-            });
+    let listener = match private_socket(listener, &path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("[quota-node] refusing IPC without socket mode 0600: {e}");
+            let _ = std::fs::remove_file(&path);
+            return;
         }
+    };
+    let mut shutdown = ctx.shutdown.clone();
+    let mut sessions = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => break,
+            result = listener.accept() => if let Ok((stream, _)) = result {
+                sessions.spawn(handle_ipc_stream(stream, ctx.clone()));
+            }
+        }
+        while sessions.try_join_next().is_some() {}
     }
+    sessions.shutdown().await;
+}
+
+// Ownership ensures a failed chmod closes the listener before any accept.
+#[cfg(unix)]
+fn private_socket(
+    listener: tokio::net::UnixListener,
+    path: &std::path::Path,
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn unix_ipc_requires_private_mode_before_accept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::regression::TestDir::new();
+    let path = dir.0.join("ipc.sock");
+    let listener = private_socket(tokio::net::UnixListener::bind(&path).unwrap(), &path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(private_socket(listener, &path).is_err());
 }

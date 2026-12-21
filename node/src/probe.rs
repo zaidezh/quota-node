@@ -13,8 +13,12 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use tokio::sync::{mpsc, RwLock};
 
 const FORBIDDEN_FILES: &[&str] = &[
@@ -39,6 +43,7 @@ struct TailCursor {
     flight_started_at: f64,
 }
 
+const MAX_FUTURE_SKEW_SEC: f64 = 2.0;
 const MAX_LINE: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 struct JsonLines {
@@ -115,9 +120,20 @@ struct FileIdentity {
 }
 
 impl TailCursor {
+    fn agy_limit(&self) -> f64 {
+        if self.last_ev_type == "PLANNER_RESPONSE" && !self.last_has_tools {
+            3.0
+        } else {
+            35.0
+        }
+    }
+
     fn active_start(&mut self, now_after: f64, limit: f64) -> Option<f64> {
         let latest = self.last_ev_ts.max(self.prev_step_ts);
-        if latest <= 0.0 || (now_after - latest).max(0.0) > limit || latest - now_after > 2.0 {
+        if latest <= 0.0
+            || (now_after - latest).max(0.0) > limit
+            || latest - now_after > MAX_FUTURE_SKEW_SEC
+        {
             self.flight_started_at = 0.0;
             None
         } else {
@@ -255,28 +271,63 @@ fn discover_roots() -> Vec<PathBuf> {
     watch_roots
 }
 
-fn make_watcher(tx: mpsc::Sender<PathBuf>) -> Option<RecommendedWatcher> {
-    notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(ev) = res {
-            if !ev.kind.is_access() {
-                for p in ev.paths {
-                    let _ = tx.try_send(p);
-                }
-            }
+#[derive(Default)]
+struct Rescan {
+    rescan_needed: AtomicBool,
+    wake: Notify,
+}
+
+impl Rescan {
+    fn dispatch(&self, tx: &mpsc::Sender<PathBuf>, result: notify::Result<Event>) {
+        let lost = match result {
+            Ok(ev) if ev.need_rescan() => true,
+            Ok(ev) if ev.kind.is_access() => false,
+            Ok(ev) => ev.paths.into_iter().any(|p| tx.try_send(p).is_err()),
+            Err(_) => true,
+        };
+        if lost && !self.rescan_needed.swap(true, Ordering::AcqRel) {
+            self.wake.notify_one();
         }
-    })
-    .ok()
+    }
+}
+
+fn make_watcher(tx: mpsc::Sender<PathBuf>, rescan: Arc<Rescan>) -> Option<RecommendedWatcher> {
+    notify::recommended_watcher(move |event| rescan.dispatch(&tx, event)).ok()
 }
 
 pub async fn run_probe_loop(
     state: Arc<RwLock<NodeState>>,
+    force_rx: mpsc::Receiver<()>,
+    config_rx: tokio::sync::watch::Receiver<u64>,
+    ready: tokio::sync::watch::Sender<u64>,
+) {
+    probe_worker(
+        state,
+        force_rx,
+        config_rx,
+        ready,
+        discover_roots,
+        make_watcher,
+        Duration::from_secs(12),
+    )
+    .await;
+}
+
+async fn probe_worker(
+    state: Arc<RwLock<NodeState>>,
     mut force_rx: mpsc::Receiver<()>,
     mut config_rx: tokio::sync::watch::Receiver<u64>,
     ready: tokio::sync::watch::Sender<u64>,
+    discover_roots: impl Fn() -> Vec<PathBuf>,
+    make_watcher: impl Fn(mpsc::Sender<PathBuf>, Arc<Rescan>) -> Option<RecommendedWatcher>,
+    sweep_period: Duration,
 ) {
     let agy_brain = home_dir().join(".gemini").join("antigravity").join("brain");
     let (fs_tx, mut fs_rx) = mpsc::channel(256);
-    let mut watcher = make_watcher(fs_tx.clone());
+    let loss = Arc::new(Rescan::default());
+    let mut next_sweep = tokio::time::Instant::now();
+    let mut official = tokio::task::JoinSet::new();
+    let mut watcher = make_watcher(fs_tx.clone(), loss.clone());
     let mut roots = Vec::<PathBuf>::new();
     let mut cursors = HashMap::new();
     let mut active_files = Vec::new();
@@ -293,11 +344,12 @@ pub async fn run_probe_loop(
             if applied.is_some() {
                 enabled_since = now_unix();
             }
+            official.abort_all();
             cursors.clear();
             active_files.clear();
             roots.clear();
             if applied.is_some() {
-                watcher = make_watcher(fs_tx.clone());
+                watcher = make_watcher(fs_tx.clone(), loss.clone());
             }
             state
                 .write()
@@ -306,19 +358,35 @@ pub async fn run_probe_loop(
         }
         let mut discovered = Vec::new();
         if enabled {
+            let lost = loss.rescan_needed.swap(false, Ordering::AcqRel);
+            let sweep = lost || !initial_scan_done || tokio::time::Instant::now() >= next_sweep;
+            if sweep {
+                next_sweep = tokio::time::Instant::now() + sweep_period;
+            }
             let current = discover_roots();
             roots.retain(|root| current.contains(root));
             for root in current {
-                if roots.contains(&root) {
+                let known = roots.contains(&root);
+                if known && !sweep {
                     continue;
                 }
                 // Subscribe before taking the baseline. Events racing the scan remain queued.
-                let watched = watcher
-                    .as_mut()
-                    .is_some_and(|w| w.watch(&root, RecursiveMode::Recursive).is_ok());
+                let watched = !known
+                    && watcher
+                        .as_mut()
+                        .is_some_and(|w| w.watch(&root, RecursiveMode::Recursive).is_ok());
                 for (path, codex) in session_files(&root) {
                     if initial_scan_done {
-                        discovered.push(path);
+                        // Re-open changed files through position() so missed appends
+                        // and rotations preserve the cursor and partial JSON line.
+                        if lost
+                            || cursors.get(&path).is_none_or(|cur: &TailCursor| {
+                                cur.identity.is_none()
+                                    || fs::metadata(&path).is_ok_and(|m| m.len() != cur.offset)
+                            })
+                        {
+                            discovered.push(path);
+                        }
                     } else {
                         let mut cur = TailCursor::default();
                         if File::open(&path)
@@ -343,15 +411,16 @@ pub async fn run_probe_loop(
             ready.send_replace(generation);
             if enabled {
                 let st = state.clone();
-                tokio::spawn(async move {
+                official.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(600)).await;
-                    run_official_anchor_probe(st, false).await;
+                    run_official_anchor_probe(st, false, generation).await;
                 });
             }
         }
         loop {
             let mut rescan = false;
             let mut dirty_paths = std::mem::take(&mut discovered);
+            let mut notification_count = 0;
             let mut forced_refresh = false;
             if dirty_paths.is_empty() {
                 tokio::select! {
@@ -359,10 +428,14 @@ pub async fn run_probe_loop(
                         if result.is_err() { return; }
                         break;
                     }
+                    _ = official.join_next(), if !official.is_empty() => continue,
+                    _ = loss.wake.notified(), if enabled => break,
+                    _ = tokio::time::sleep_until(next_sweep), if enabled => break,
                     _ = reconcile.tick(), if enabled => rescan = true,
                     Some(p) = fs_rx.recv() => {
                         dirty_paths.push(p);
                         while let Ok(p) = fs_rx.try_recv() { dirty_paths.push(p); }
+                        notification_count = dirty_paths.len() as u64;
                     }
                     Some(()) = force_rx.recv() => forced_refresh = true,
                     _ = tokio::time::sleep(Duration::from_millis(800)), if !active_files.is_empty() => {}
@@ -372,10 +445,6 @@ pub async fn run_probe_loop(
                 continue;
             }
             let now_u = now_unix();
-            if !dirty_paths.is_empty() {
-                let mut st = state.write().await;
-                st.probe_metrics.kernel_fs_events += dirty_paths.len() as u64;
-            }
 
             // Resolve AGY conversation db-wal events -> corresponding transcript.jsonl
             let mut candidate_files: Vec<PathBuf> = active_files.clone();
@@ -461,10 +530,11 @@ pub async fn run_probe_loop(
                     let open = cur.last_ev_type != "event_msg:task_complete"
                         && cur.last_ev_type != "event_msg:turn_aborted";
                     if let Some(started_at) = cur.active_start(now_u, 35.0).filter(|_| open) {
-                        let self_node = state.read().await.config.node_id.clone();
+                        let g = state.read().await;
                         new_flights.push(ActiveFlight {
                             flight_id: format!("local:codex:{}", fname),
-                            origin_node: self_node,
+                            origin_node: g.config.node_id.clone(),
+                            incarnation: g.incarnation,
                             is_local: true,
                             pool: PoolCode::Codex,
                             channel: "codex".to_string(),
@@ -478,21 +548,18 @@ pub async fn run_probe_loop(
                         cur.flight_started_at = 0.0;
                     }
                 } else {
-                    let turn_open = matches!(
-                        cur.last_ev_type.as_str(),
-                        "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE"
-                    ) || cur.last_has_tools;
                     let inferring = matches!(
                         cur.last_ev_type.as_str(),
                         "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE"
                     );
-                    let limit = if turn_open { 35.0 } else { 3.0 };
+                    let limit = cur.agy_limit();
                     if let Some(started_at) = cur.active_start(now_u, limit) {
                         let pool = PoolCode::from_channel_and_model("agy", &cur.model);
-                        let self_node = state.read().await.config.node_id.clone();
+                        let g = state.read().await;
                         new_flights.push(ActiveFlight {
                             flight_id: format!("local:agy:{}", path.to_string_lossy()),
-                            origin_node: self_node,
+                            origin_node: g.config.node_id.clone(),
+                            incarnation: g.incarnation,
                             is_local: true,
                             pool,
                             channel: "agy".to_string(),
@@ -511,6 +578,7 @@ pub async fn run_probe_loop(
             active_files = next_active_files;
             {
                 let mut st = state.write().await;
+                st.probe_metrics.kernel_fs_events += notification_count;
                 st.probe_metrics.bytes_tailed += bytes_read_batch;
                 if st.config.has_role(NodeRole::Probe) && *config_rx.borrow() == generation {
                     st.update_local_flights(now_unix(), new_flights);
@@ -526,8 +594,8 @@ pub async fn run_probe_loop(
             if forced_refresh || (now_u - last_official_probe >= probe_iv) {
                 last_official_probe = now_u;
                 let st_clone = state.clone();
-                tokio::spawn(async move {
-                    run_official_anchor_probe(st_clone, forced_refresh).await;
+                official.spawn(async move {
+                    run_official_anchor_probe(st_clone, forced_refresh, generation).await;
                 });
             }
             if rescan {
@@ -569,7 +637,7 @@ fn session_files(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
 fn parse_codex_lines(
     lines: &[String],
     cur: &mut TailCursor,
-    _now_u: f64,
+    now_u: f64,
     boot_unix: f64,
     st: &mut NodeState,
 ) {
@@ -585,7 +653,9 @@ fn parse_codex_lines(
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(parse_iso_ts);
-        let Some(ev_t) = ev_ts_opt.filter(|&ts| ts >= boot_unix) else {
+        let Some(ev_t) =
+            ev_ts_opt.filter(|&ts| ts >= boot_unix && ts <= now_u + MAX_FUTURE_SKEW_SEC)
+        else {
             continue;
         };
         let ot = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -711,10 +781,12 @@ fn parse_agy_lines(
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(parse_iso_ts);
-        let Some(ev_t) = ev_t_opt.filter(|&ts| ts >= boot_unix) else {
+        let Some(ev_t) =
+            ev_t_opt.filter(|&ts| ts >= boot_unix && ts <= now_u + MAX_FUTURE_SKEW_SEC)
+        else {
             continue;
         };
-        if ev_t - cur.last_ev_ts > 35.0 {
+        if ev_t - cur.last_ev_ts > cur.agy_limit() {
             cur.flight_started_at = 0.0;
         }
         cur.flight_start(ev_t);
@@ -755,11 +827,14 @@ fn parse_agy_lines(
 }
 
 /// Cross-platform official anchor probe (`agy usage --json`) with Anchor Lease deduplication!
-pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool) {
+async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
     let now_u = now_unix();
-    let (should_probe_agy, self_node) = {
+    {
         let mut st = state.write().await;
-        if !st.config.has_role(NodeRole::Probe) {
+        if st.shutting_down
+            || st.config_generation != generation
+            || !st.config.has_role(NodeRole::Probe)
+        {
             return;
         }
         if !forced && st.has_fresh_anchor_lease(PoolCode::Gemini, now_u) {
@@ -767,10 +842,6 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
             st.codec_stats.anchor_leases_saved += 1;
             return;
         }
-        (true, st.config.node_id.clone())
-    };
-    if !should_probe_agy {
-        return;
     }
 
     let agy_bin = find_agy_binary();
@@ -779,7 +850,8 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
     };
 
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(["usage", "--json"])
+    cmd.kill_on_drop(true)
+        .args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -798,6 +870,10 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
     let Ok(root) = serde_json::from_slice::<Value>(&output.stdout) else {
         return;
     };
+    apply_official_result(&state, generation, &root).await;
+}
+
+async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root: &Value) {
     let groups = root
         .get("command")
         .and_then(|c| c.get("data"))
@@ -844,9 +920,13 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
 
     let now_u2 = now_unix();
     let mut st = state.write().await;
-    if !st.config.has_role(NodeRole::Probe) {
+    if st.shutting_down
+        || st.config_generation != generation
+        || !st.config.has_role(NodeRole::Probe)
+    {
         return;
     }
+    let self_node = st.config.node_id.clone();
     st.probe_metrics.official_probes_run += 1;
     if let Some((pct, rt_str, rt_sec)) = gem_w {
         st.record_anchor(
@@ -889,6 +969,127 @@ pub async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missed_file_and_nested_file_are_reconciled_exactly_once() {
+        let dir = crate::regression::TestDir::new();
+        let state = Arc::new(RwLock::new(dir.boot()));
+        let root = dir.0.join("sessions");
+        fs::create_dir(&root).unwrap();
+        let row = |stamp| {
+            format!(
+                "{}\n",
+                serde_json::json!({"timestamp":stamp,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":42}}}})
+            )
+        };
+        let fresh = row("1970-01-01T00:16:41Z");
+        fs::write(root.join("rollout-existing.jsonl"), &fresh).unwrap();
+        let (_force, rx) = mpsc::channel(1);
+        let (_config, config_rx) = tokio::sync::watch::channel(1);
+        let (ready, mut wait) = tokio::sync::watch::channel(0);
+        let watched = root.clone();
+        let task = tokio::spawn(probe_worker(
+            state.clone(),
+            rx,
+            config_rx,
+            ready,
+            move || vec![watched.clone()],
+            |_, _| Some(notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap()),
+            Duration::from_millis(30),
+        ));
+        wait.changed().await.unwrap();
+        assert_eq!(state.read().await.probe_metrics.watched_dirs.len(), 1);
+        let nested = root.join("new");
+        fs::create_dir(&nested).unwrap();
+        for parent in [&root, &nested] {
+            fs::write(
+                parent.join("rollout-new.jsonl"),
+                row("1970-01-01T00:16:39Z") + &fresh,
+            )
+            .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.read().await.debits.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        let _ = task.await;
+        let st = state.read().await;
+        assert_eq!(st.probe_metrics.kernel_fs_events, 0);
+        assert_eq!(st.debits.len(), 2);
+    }
+
+    #[test]
+    fn watcher_overflow_error_and_rescan_request_a_sweep() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(PathBuf::new()).unwrap();
+        let loss = Rescan::default();
+        for result in [
+            Ok(Event::default().add_path("new".into())),
+            Err(notify::Error::generic("lost")),
+            Ok(Event::default().set_flag(notify::event::Flag::Rescan)),
+        ] {
+            loss.dispatch(&tx, result);
+            assert!(loss.rescan_needed.swap(false, Ordering::AcqRel));
+        }
+    }
+
+    #[tokio::test]
+    async fn obsolete_official_result_is_discarded_after_reactivation() {
+        let dir = crate::regression::TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let output = serde_json::json!({"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5}]}]}}});
+        let mut st = state.write().await;
+        let pending = apply_official_result(&state, st.config_generation, &output);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        st.config.roles.clear();
+        st.config_generation += 1;
+        st.config.roles.push(NodeRole::Probe);
+        st.config_generation += 1;
+        drop(st);
+        pending.await;
+        assert!(state.read().await.persisted_anchors.is_empty());
+        apply_official_result(&state, 3, &output).await;
+        assert_eq!(state.read().await.persisted_anchors.len(), 1);
+    }
+
+    #[test]
+    fn future_timestamp_does_not_poison_next_activity() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        for parse in [parse_codex_lines, parse_agy_lines] {
+            let mut cur = TailCursor::default();
+            let batch = ["2099-01-01T00:00:00Z", "1970-01-01T00:16:40Z"].map(|ts| {
+                serde_json::json!({"timestamp":ts,"created_at":ts,"type":"USER_INPUT"}).to_string()
+            });
+            parse(&batch, &mut cur, 1000.0, 1000.0, &mut st);
+            assert_eq!(cur.last_ev_ts, 1000.0);
+            assert_eq!(cur.active_start(1000.0, 35.0), Some(1000.0));
+        }
+    }
+
+    #[test]
+    fn agy_turn_expiry_is_independent_of_batch_boundaries() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        for tools in [false, true] {
+            let batch=[serde_json::json!({"created_at":"1970-01-01T00:16:40Z","type":"PLANNER_RESPONSE","tool_calls":if tools {vec![1]}else{vec![]}}).to_string(),
+                serde_json::json!({"created_at":"1970-01-01T00:16:50Z","type":"USER_INPUT"}).to_string()];
+            for size in [1, 2] {
+                let mut cur = TailCursor::default();
+                for lines in batch.chunks(size) {
+                    parse_agy_lines(lines, &mut cur, 1010.0, 1000.0, &mut st);
+                    cur.active_start(1010.0, cur.agy_limit());
+                }
+                assert_eq!(cur.flight_started_at, if tools { 1000.0 } else { 1010.0 });
+            }
+        }
+    }
 
     #[test]
     fn continuous_activity_keeps_original_start_until_idle() {

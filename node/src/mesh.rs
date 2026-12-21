@@ -87,8 +87,10 @@ fn update_monthly_budget(
     overhead_per_pkt: u64,
 ) {
     let elapsed = (now_u - boot_unix).max(60.0);
+    let overhead = (u128::from(ls.tx_packets) + u128::from(ls.rx_packets))
+        .saturating_mul(u128::from(overhead_per_pkt));
     let total_bytes =
-        ls.tx_wire_bytes + ls.rx_wire_bytes + (ls.tx_packets + ls.rx_packets) * overhead_per_pkt;
+        (u128::from(ls.tx_wire_bytes) + u128::from(ls.rx_wire_bytes)).saturating_add(overhead);
     let est_mb = (total_bytes as f64 / (1024.0 * 1024.0)) * (SECONDS_PER_MONTH / elapsed);
     ls.monthly_est_mb = est_mb;
     ls.budget_throttled = ls.monthly_cap_mb > 0.0 && est_mb >= ls.monthly_cap_mb * 0.85;
@@ -98,13 +100,15 @@ fn update_monthly_budget(
 pub async fn run_mesh_supervisor(
     state: Arc<RwLock<NodeState>>,
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut workers = tokio::task::JoinSet::new();
     // 1. Event-driven outbound queue drainer using tokio::sync::Notify (ZERO 20ms idle polling! P1-20)
     {
         let st = state.clone();
         let tx = relay_tx.clone();
         let notify = state.read().await.outbound_notify.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 notify.notified().await;
                 let mut batch = Vec::new();
@@ -125,7 +129,7 @@ pub async fn run_mesh_supervisor(
     {
         let st = state.clone();
         let tx = relay_tx.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(30));
             iv.tick().await;
             loop {
@@ -194,7 +198,7 @@ pub async fn run_mesh_supervisor(
     {
         let st = state.clone();
         let tx = relay_tx.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             run_udp_listener(st, tx, format!("{}:31750", std::net::Ipv4Addr::UNSPECIFIED)).await;
         });
     }
@@ -202,7 +206,7 @@ pub async fn run_mesh_supervisor(
     // 3. Legacy JSON UDP 3175 listener (100% backwards compatibility with existing quota_peer_agent.exe!)
     {
         let st = state.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let bind_addr = st.read().await.config.legacy_udp_bind.clone();
             if bind_addr.is_empty() {
                 return;
@@ -225,7 +229,7 @@ pub async fn run_mesh_supervisor(
     }
 
     // 4. Dynamic Link Worker Supervisor (reconciles enabled links in config every 2s!)
-    let mut running_links: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut running_links: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     let mut running_fingerprints: HashMap<String, String> = HashMap::new();
 
     loop {
@@ -251,7 +255,7 @@ pub async fn run_mesh_supervisor(
                 let rtx = relay_tx.clone();
                 let rrx = relay_tx.subscribe();
                 let lk_c = lk.clone();
-                let handle = tokio::spawn(async move {
+                let handle = workers.spawn(async move {
                     run_single_link_worker(st_c, lk_c, rtx, rrx).await;
                 });
                 running_links.insert(lk.id.clone(), handle);
@@ -271,8 +275,13 @@ pub async fn run_mesh_supervisor(
             running_fingerprints.remove(&id);
         }
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        while workers.try_join_next().is_some() {}
+        tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => break,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
     }
+    workers.shutdown().await;
 }
 
 async fn run_udp_listener(
@@ -341,28 +350,26 @@ async fn run_udp_listener(
             let mut last_ts_ds = 0i64;
             let mut last_hb_seq = 0u64;
             let mut need_ack = false;
-            for (idx, plain) in plains.iter().enumerate() {
-                if let Some(env) = delta.decode_envelope(plain) {
-                    if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                        last_ts_ds = env.ts_ds;
-                        last_hb_seq = env.seq;
-                        need_ack = true;
-                    }
-                    let wire_share = if idx == 0 { n as u64 } else { 0 };
-                    let hdr_share = if idx == 0 { L3_L4_OVERHEAD_UDP } else { 0 };
-                    handle_inbound_envelope(
-                        &st,
-                        &tx,
-                        &addr_key,
-                        &env,
-                        plain.len() as u64,
-                        wire_share,
-                        hdr_share,
-                        idx == 0,
-                        now_u,
-                    )
-                    .await;
+            for (idx, (env, plain_len)) in datagram_frames(delta, &plains).enumerate() {
+                if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                    last_ts_ds = env.ts_ds;
+                    last_hb_seq = env.seq;
+                    need_ack = true;
                 }
+                let wire_share = if idx == 0 { n as u64 } else { 0 };
+                let hdr_share = if idx == 0 { L3_L4_OVERHEAD_UDP } else { 0 };
+                handle_inbound_envelope(
+                    &st,
+                    &tx,
+                    &addr_key,
+                    &env,
+                    plain_len,
+                    wire_share,
+                    hdr_share,
+                    idx == 0,
+                    now_u,
+                )
+                .await;
             }
             if need_ack {
                 // P1-17: Acknowledge ONLY Heartbeats with matching echo_seq so RTT never reads stale data ACKs!
@@ -389,6 +396,63 @@ async fn run_udp_listener(
                 let ack_wire = cipher.seal_batch(&ack_delta.encode_link(&[ack_env]));
                 let _ = sock.send_to(&ack_wire, addr).await;
             }
+        }
+    }
+}
+
+// A failed delta invalidates the rest of this datagram only.
+fn datagram_frames<'a>(
+    delta: &'a mut WireDeltaState,
+    plains: &'a [Vec<u8>],
+) -> impl Iterator<Item = (MeshEnvelope, u64)> + 'a {
+    plains
+        .iter()
+        .map_while(|p| Some((delta.decode_envelope(p)?, p.len() as u64)))
+}
+
+// Every caller must disconnect on None. A fresh connection owns a new
+// dictionary and delta baseline. Do not apply a partially decoded batch.
+pub(crate) fn stream_frames(
+    cipher: &E2eeCipher,
+    delta: &mut WireDeltaState,
+    packet: &[u8],
+) -> Option<Vec<(MeshEnvelope, u64)>> {
+    let decoded = cipher
+        .open_any(packet)
+        .filter(|frames| !frames.is_empty())
+        .and_then(|frames| {
+            frames
+                .into_iter()
+                .map(|p| Some((delta.decode_envelope(&p)?, p.len() as u64)))
+                .collect()
+        });
+    if decoded.is_none() {
+        eprintln!("[quota-node] invalid stream batch, disconnecting");
+    }
+    decoded
+}
+
+fn line_packet(line: &str) -> Option<Vec<u8>> {
+    let packet = line
+        .trim()
+        .strip_prefix("QW1:")
+        .and_then(|s| B64.decode(s).ok());
+    if packet.is_none() {
+        eprintln!("[quota-node] invalid QWIRE line, disconnecting");
+    }
+    packet
+}
+
+// Config files written by older versions may already contain a reserved ID.
+// A process-wide counter also keeps simultaneous inbound sessions distinct.
+pub(crate) async fn inbound_id(state: &RwLock<NodeState>, prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let g = state.read().await;
+    loop {
+        let id = format!("{}{}", prefix, NEXT.fetch_add(1, Ordering::Relaxed));
+        if !g.link_stats.contains_key(&id) {
+            return id;
         }
     }
 }
@@ -468,6 +532,16 @@ pub async fn handle_inbound_envelope(
         if fresh {
             ls.online = true;
             ls.last_seen_unix = now_u;
+            if matches!(
+                env.payload,
+                WirePayload::FlightDelta { .. } | WirePayload::Heartbeat { .. }
+            ) {
+                let source = (env.origin_name.clone(), env.incarnation);
+                if ls.flight_source.as_ref() != Some(&source) {
+                    ls.models.clear();
+                    ls.flight_source = Some(source);
+                }
+            }
             if let WirePayload::FlightDelta { ref flights } = env.payload {
                 ls.active_flights = flights.len();
                 let mut models: Vec<_> = flights.iter().map(|f| f.2.as_str()).collect();
@@ -513,7 +587,7 @@ pub async fn ingest_legacy_json_frame(
         .to_string();
 
     let mut g = state.write().await;
-    if !g.store.writable() {
+    if g.shutting_down || !g.store.writable() {
         return "storage_error".to_owned();
     }
     let mut fl_list = Vec::new();
@@ -531,6 +605,7 @@ pub async fn ingest_legacy_json_frame(
                     flight_id: format!("peer:{}:{}:{}", peer_id, pool.as_str(), i),
                     origin_node: peer_id.clone(),
                     is_local: false,
+                    incarnation: 0,
                     pool,
                     channel: if pool == PoolCode::Codex {
                         "codex".to_string()
@@ -719,7 +794,7 @@ async fn run_udp_link(
     link: LinkConfig,
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+    let Ok(sock) = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await else {
         return;
     };
     let mut hb_iv = heartbeat_interval(&link.profile, false, true);
@@ -752,7 +827,7 @@ async fn run_udp_link(
                     };
                     if let Some(plains) = cipher.open_any(&ack_buf[..n]) {
                         let mut d = WireDeltaState::default();
-                        if let Some(ack) = plains.iter().filter_map(|p|d.decode_envelope(p)).last() {
+                        if let Some((ack,_)) = datagram_frames(&mut d,&plains).last() {
                             if let WirePayload::Heartbeat { echo_seq, .. } = ack.payload {
                                 if echo_seq != 0 && echo_seq == expected_seq {
                                     let rtt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -852,6 +927,7 @@ async fn run_ssh_stdio_link(
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
 
+        cmd.kill_on_drop(true);
         let Ok(mut child) = cmd.spawn() else {
             mark_link_error(&state, &link.id, "failed to spawn ssh").await;
             tokio::time::sleep(Duration::from_secs(6)).await;
@@ -879,6 +955,7 @@ async fn run_ssh_stdio_link(
 
         // Send full DictDefine handshake (self node + dynamic models) immediately!
         let hs_envs = build_dict_handshake_envs(&state).await;
+        let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
         let Some(mut pending) = exchange_handshake(
             write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs),
             futures_util::stream::poll_fn(|cx| {
@@ -886,6 +963,8 @@ async fn run_ssh_stdio_link(
                     .poll_next_line(cx)
                     .map(Result::transpose)
             }),
+            |line, delta| has_identity(&cipher, delta, &line_packet(line)?),
+            HANDSHAKE_TIMEOUT,
         )
         .await
         else {
@@ -917,30 +996,41 @@ async fn run_ssh_stdio_link(
                                     ls.rx_wire_bytes += s.len() as u64;
                                     ls.last_error = None;
                                 }
-                            } else if let Some(b64_part) = s.strip_prefix("QW1:") {
-                                if let Ok(pkt) = B64.decode(b64_part) {
-                                    let psk = state.read().await.config.cluster_psk.clone();
-                                    let cipher = E2eeCipher::from_psk(&psk);
-                                    if let Some(plains) = cipher.open_any(&pkt) {
-                                        for (idx, plain) in plains.iter().enumerate() {
-                                            if let Some(env) = rx_delta.decode_envelope(plain) {
-                                                if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                                    if consume_echo(&mut last_hb_seq, echo_seq) {
-                                                        let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
-                                                        if rtt < 10000.0 {
-                                                            let mut g = state.write().await;
-                                                            if let Some(ls) = g.link_stats.get_mut(&link.id) {
-                                                                ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
-                                                            }
-                                                        }
-                                                    }
+                            } else {
+                                let Some(pkt) = line_packet(s) else {
+                                    break;
+                                };
+                                let psk = state.read().await.config.cluster_psk.clone();
+                                let cipher = E2eeCipher::from_psk(&psk);
+                                let Some(frames) = stream_frames(&cipher, &mut rx_delta, &pkt) else {
+                                    break;
+                                };
+                                for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                                    if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
+                                        if consume_echo(&mut last_hb_seq, echo_seq) {
+                                            let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
+                                            if rtt < 10000.0 {
+                                                let mut g = state.write().await;
+                                                if let Some(ls) = g.link_stats.get_mut(&link.id) {
+                                                    ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
                                                 }
-                                                let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
-                                                let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                                                handle_inbound_envelope(&state, &relay_tx, &link.id, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
                                             }
                                         }
                                     }
+                                    let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
+                                    let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
+                                    handle_inbound_envelope(
+                                        &state,
+                                        &relay_tx,
+                                        &link.id,
+                                        &env,
+                                        plain_len,
+                                        wire_share,
+                                        hdr_share,
+                                        idx == 0,
+                                        now_u,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1001,28 +1091,53 @@ async fn run_ssh_stdio_link(
     }
 }
 
-// While writing the dictionary, drain the peer into a bounded FIFO. The
-// regular decoder consumes these messages first, preserving wire deltas.
-// 512 batches of 128 definitions cover the entire u16 dictionary.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn has_identity(
+    cipher: &E2eeCipher,
+    delta: &mut WireDeltaState,
+    packet: &[u8],
+) -> Option<bool> {
+    let frames = stream_frames(cipher, delta, packet)?;
+    Some(frames.iter().any(|(env, _)| {
+        matches!(&env.payload,
+            WirePayload::DictDefine { is_node: true, id, name } if *id == env.origin_id && !name.is_empty())
+    }))
+}
+
+// Keep reading even after identity arrives while the local write is blocked.
+// The regular decoder replays the bounded FIFO from a fresh baseline.
 pub(crate) async fn exchange_handshake<T, E, R>(
     send: impl std::future::Future<Output = Result<(), E>>,
     mut receive: impl futures_util::Stream<Item = Result<T, R>> + Unpin,
+    mut inspect: impl FnMut(&T, &mut WireDeltaState) -> Option<bool>,
+    limit: Duration,
 ) -> Option<VecDeque<T>> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let deadline = tokio::time::Instant::now() + limit;
+    tokio::time::timeout_at(deadline, async {
         tokio::pin!(send);
         let mut pending = VecDeque::new();
-        loop {
+        let mut sent = false;
+        let mut identified = false;
+        let mut delta = WireDeltaState::default();
+        while !(sent && identified) {
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
             tokio::select! {
-                result = &mut send => {
+                result = &mut send, if !sent => {
                     result.ok()?;
-                    return Some(pending);
+                    sent = true;
                 }
                 msg = receive.next() => {
                     if pending.len() >= 1024 { return None; }
-                    pending.push_back(msg?.ok()?);
+                    let msg = msg?.ok()?;
+                    identified |= inspect(&msg, &mut delta)?;
+                    pending.push_back(msg);
                 }
             }
         }
+        Some(pending)
     })
     .await
     .ok()
@@ -1136,7 +1251,8 @@ async fn run_wss_link(
         let mut last_hb_seq = 0u64;
         let psk = state.read().await.config.cluster_psk.clone();
         let envs = build_dict_handshake_envs(&state).await;
-        let packets = E2eeCipher::from_psk(&psk).seal_link_batches(&mut tx_delta, &envs);
+        let cipher = E2eeCipher::from_psk(&psk);
+        let packets = cipher.seal_link_batches(&mut tx_delta, &envs);
         let Some(pending) = exchange_handshake(
             async {
                 for packet in packets {
@@ -1145,9 +1261,16 @@ async fn run_wss_link(
                 Ok::<_, tokio_tungstenite::tungstenite::Error>(())
             },
             &mut ws_rx,
+            |message, delta| match message {
+                Message::Binary(p) => has_identity(&cipher, delta, p),
+                Message::Ping(_) | Message::Pong(_) => Some(false),
+                _ => None,
+            },
+            HANDSHAKE_TIMEOUT,
         )
         .await
         else {
+            drop((ws_tx, ws_rx));
             mark_link_error(&state, &link.id, "dictionary handshake failed").await;
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue 'connect;
@@ -1161,25 +1284,35 @@ async fn run_wss_link(
                             let now_u = now_unix();
                             let psk = state.read().await.config.cluster_psk.clone();
                             let cipher = E2eeCipher::from_psk(&psk);
-                            if let Some(plains) = cipher.open_any(&pkt) {
-                                for (idx, plain) in plains.iter().enumerate() {
-                                    if let Some(env) = rx_delta.decode_envelope(plain) {
-                                        if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                            if consume_echo(&mut last_hb_seq, echo_seq) {
-                                                let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
-                                                if rtt < 10000.0 {
-                                                    let mut g = state.write().await;
-                                                    if let Some(ls) = g.link_stats.get_mut(&link.id) {
-                                                        ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
-                                                    }
-                                                }
+                            let Some(frames) = stream_frames(&cipher, &mut rx_delta, &pkt) else {
+                                break;
+                            };
+                            for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                                if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
+                                    if consume_echo(&mut last_hb_seq, echo_seq) {
+                                        let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
+                                        if rtt < 10000.0 {
+                                            let mut g = state.write().await;
+                                            if let Some(ls) = g.link_stats.get_mut(&link.id) {
+                                                ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
                                             }
                                         }
-                                        let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
-                                        let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                                        handle_inbound_envelope(&state, &relay_tx, &link.id, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
                                     }
                                 }
+                                let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
+                                let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
+                                handle_inbound_envelope(
+                                    &state,
+                                    &relay_tx,
+                                    &link.id,
+                                    &env,
+                                    plain_len,
+                                    wire_share,
+                                    hdr_share,
+                                    idx == 0,
+                                    now_u,
+                                )
+                                .await;
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
@@ -1251,6 +1384,7 @@ async fn run_wss_link(
                 }
             }
         }
+        drop((ws_tx, ws_rx));
         mark_link_error(&state, &link.id, "ws reconnecting").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -1437,7 +1571,26 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
                 }
             }
         })?;
-    let mut stdout = tokio::io::stdout();
+    // A full pipe can block a synchronous write forever. Keep it off
+    // Tokio's blocking pool, which the runtime waits for during shutdown.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (done, drained) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("stdio-writer".into())
+        .spawn(move || {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            while let Some(chunk) = out_rx.blocking_recv() {
+                if stdout
+                    .write_all(&chunk)
+                    .and_then(|_| stdout.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = done.send(());
+        })?;
     let result = tokio::select! {
         r = async {
             while let Some(line) = rx.recv().await {
@@ -1445,8 +1598,24 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
             }
             wr.flush().await
         } => r,
-        r = tokio::io::copy(&mut rd, &mut stdout) => r.map(|_| ()) ,
+        r = async {
+            let mut buf = [0; 16384];
+            loop {
+                let n = rd.read(&mut buf).await?;
+                if n == 0 { break; }
+                // A stalled queue also prevents reading daemon EOF. Close the
+                // session on sustained backpressure instead of dropping bytes.
+                let send = out_tx.send(buf[..n].to_vec());
+                if !matches!(tokio::time::timeout(Duration::from_secs(1), send).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            Ok(())
+        } => r,
+        _ = out_tx.closed() => Ok(()),
     };
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(300), drained).await;
     if let Err(e) = result {
         if !matches!(
             e.kind(),
@@ -1457,7 +1626,7 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
             return Err(e);
         }
     }
-    stdout.flush().await
+    Ok(())
 }
 
 pub async fn run_stdio_peer_loop<
@@ -1469,12 +1638,13 @@ pub async fn run_stdio_peer_loop<
     mut stdin_lines: tokio::io::Lines<R>,
     mut stdout: W,
 ) {
-    let link_id = format!("stdio-{}", rand::random::<u64>());
+    let link_id = inbound_id(&state, "stdio-in-").await;
     let mut relay_rx = relay_tx.subscribe();
     let mut tx_delta = WireDeltaState::default();
     let mut rx_delta = WireDeltaState::default();
 
     let handshake = build_dict_handshake_envs(&state).await;
+    let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
     let Some(mut pending) = exchange_handshake(
         write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &handshake),
         futures_util::stream::poll_fn(|cx| {
@@ -1482,6 +1652,8 @@ pub async fn run_stdio_peer_loop<
                 .poll_next_line(cx)
                 .map(Result::transpose)
         }),
+        |line, delta| has_identity(&cipher, delta, &line_packet(line)?),
+        HANDSHAKE_TIMEOUT,
     )
     .await
     else {
@@ -1495,28 +1667,42 @@ pub async fn run_stdio_peer_loop<
                 match line_res {
                     Ok(Some(line)) => {
                         let s = line.trim();
-                        if let Some(b64_part) = s.strip_prefix("QW1:") {
-                            if let Ok(pkt) = B64.decode(b64_part) {
-                                let psk = state.read().await.config.cluster_psk.clone();
-                                let cipher = E2eeCipher::from_psk(&psk);
-                                if let Some(plains) = cipher.open_any(&pkt) {
-                                    let now_u = now_unix();
-                                    let mut ack_hb_seq: Option<u64> = None;
-                                    for (idx, plain) in plains.iter().enumerate() {
-                                        if let Some(env) = rx_delta.decode_envelope(plain) {
-                                            if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                                                ack_hb_seq = Some(env.seq);
-                                            }
-                                            let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
-                                            let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                                            handle_inbound_envelope(&state, &relay_tx, &link_id, &env, plain.len() as u64, wire_share, hdr_share, idx == 0, now_u).await;
-                                        }
-                                    }
-                                    if let Some(echo) = ack_hb_seq {
-                                        let (ack_env, _) = build_heartbeat_env(&state, &link_id, echo).await;
-                                        if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[ack_env]).await.is_err() { break; }
-                                    }
-                                }
+                        let Some(pkt) = line_packet(s) else {
+                            break;
+                        };
+                        let psk = state.read().await.config.cluster_psk.clone();
+                        let cipher = E2eeCipher::from_psk(&psk);
+                        let Some(frames) = stream_frames(&cipher, &mut rx_delta, &pkt) else {
+                            break;
+                        };
+                        let now_u = now_unix();
+                        let mut ack_hb_seq = None;
+                        for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                            if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                                ack_hb_seq = Some(env.seq);
+                            }
+                            let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
+                            let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
+                            handle_inbound_envelope(
+                                &state,
+                                &relay_tx,
+                                &link_id,
+                                &env,
+                                plain_len,
+                                wire_share,
+                                hdr_share,
+                                idx == 0,
+                                now_u,
+                            )
+                            .await;
+                        }
+                        if let Some(echo) = ack_hb_seq {
+                            let (ack_env, _) = build_heartbeat_env(&state, &link_id, echo).await;
+                            if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[ack_env])
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }
@@ -1719,14 +1905,21 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_large_stdio_handshakes_over_tiny_pipe() {
+        exchange_over_tiny_pipe(350, 350).await;
+        exchange_over_tiny_pipe(2000, 0).await;
+    }
+
+    async fn exchange_over_tiny_pipe(left_count: u64, right_count: u64) {
         let da = TestDir::new();
         let db = TestDir::new();
         let mut a = da.boot();
         let mut b = db.boot();
         b.config.cluster_psk = a.config.cluster_psk.clone();
         b.config.node_id = "other".into();
-        for i in 0..350 {
+        for i in 0..left_count {
             a.interner.intern_model(&format!("a-{i}")).unwrap();
+        }
+        for i in 0..right_count {
             b.interner.intern_model(&format!("b-{i}")).unwrap();
         }
         let a = Arc::new(RwLock::new(a));
@@ -1747,11 +1940,11 @@ mod tests {
             bw,
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
-            for st in [&a, &b] {
-                while st.read().await.codec_stats.frames_rx < 351 {
+            for (st, expected) in [(&a, right_count + 1), (&b, left_count + 1)] {
+                while st.read().await.codec_stats.frames_rx < expected {
                     tokio::task::yield_now().await;
                 }
-                assert_eq!(st.read().await.codec_stats.frames_rx, 351);
+                assert_eq!(st.read().await.codec_stats.frames_rx, expected);
             }
             ta.abort();
             let _ = ta.await;
@@ -1760,5 +1953,136 @@ mod tests {
         })
         .await
         .expect("simultaneous dictionary exchange stalled");
+    }
+
+    #[tokio::test]
+    async fn silent_and_partial_handshake_expire_under_one_deadline() {
+        let cipher = E2eeCipher::from_psk("test");
+        let model = envelope(
+            0,
+            WirePayload::DictDefine {
+                is_node: false,
+                id: 9,
+                name: "model".into(),
+            },
+        );
+        let packet = cipher.seal(&WireDeltaState::default().encode_envelope(&model).unwrap());
+        for partial in [None, Some(packet)] {
+            let input = futures_util::stream::iter(partial.into_iter().map(Ok::<_, ()>))
+                .chain(futures_util::stream::pending());
+            let limit = Duration::from_millis(50);
+            let start = Instant::now();
+            let result = exchange_handshake(
+                async { Ok::<_, ()>(()) },
+                input,
+                |p, d| has_identity(&cipher, d, p),
+                limit,
+            )
+            .await;
+            assert!(result.is_none());
+            assert!(start.elapsed() >= limit);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_middle_delta_closes_stream_and_discards_datagram_suffix() {
+        let dir = TestDir::new();
+        let state = Arc::new(RwLock::new(dir.boot()));
+        let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
+        let mut tx = WireDeltaState::default();
+        let mut frames = tx.encode_link(
+            &(10..=12)
+                .map(|seq| envelope(seq, WirePayload::FlightDelta { flights: vec![] }))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(frames.len(), 4);
+        frames[2].push(0);
+        let mut udp = WireDeltaState::default();
+        assert_eq!(
+            datagram_frames(&mut udp, &frames)
+                .map(|(env, _)| env.seq)
+                .collect::<Vec<_>>(),
+            [0, 10]
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (rd, wr) = tokio::io::split(server);
+        let peer = tokio::spawn(run_stdio_peer_loop(
+            state.clone(),
+            broadcast::channel(8).0,
+            BufReader::new(rd).lines(),
+            wr,
+        ));
+        let line = |batch: &[Vec<u8>]| format!("QW1:{}\n", B64.encode(cipher.seal_batch(batch)));
+        client
+            .write_all(line(&frames[..2]).as_bytes())
+            .await
+            .unwrap();
+        // Establish the session before injecting the bad delta. Otherwise the
+        // handshake itself may reject the entire pending FIFO.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.read().await.codec_stats.frames_rx < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client
+            .write_all(line(&frames[2..]).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut st = state.write().await;
+        assert_eq!(st.codec_stats.frames_rx, 2);
+        assert!(st.link_stats.is_empty());
+        assert!(st.ingest_remote_envelope(
+            &envelope(11, WirePayload::FlightDelta { flights: vec![] }),
+            1000.0
+        ));
+    }
+
+    #[test]
+    fn extreme_traffic_counters_remain_finite() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let lk = LinkConfig::default();
+        let mut stats = LinkLiveStats {
+            tx_packets: u64::MAX,
+            rx_packets: u64::MAX,
+            tx_wire_bytes: u64::MAX,
+            rx_wire_bytes: u64::MAX,
+            ..Default::default()
+        };
+        update_monthly_budget(&mut stats, 0.0, 60.0, L3_L4_OVERHEAD_TCP);
+        assert!(stats.monthly_est_mb.is_finite() && stats.monthly_est_mb > 0.0);
+        st.link_stats.insert(lk.id.clone(), stats);
+        st.config.links.push(lk);
+        st.codec_stats.frames_tx = u64::MAX;
+        st.codec_stats.frames_rx = u64::MAX;
+        st.codec_stats.wire_bytes_tx = u64::MAX;
+        st.codec_stats.header_est_bytes_tx = u64::MAX;
+        let edge = LinkDigestEntry {
+            peer_name: "other".into(),
+            transport_code: 1,
+            online: true,
+            rtt_x10_ms: 1,
+            tx_bytes: u64::MAX,
+            rx_bytes: u64::MAX,
+            tx_packets: u64::MAX,
+            rx_packets: u64::MAX,
+            monthly_est_x100_mb: 1,
+            monthly_cap_x10_mb: 1,
+        };
+        st.ingest_remote_envelope(
+            &envelope(1, WirePayload::LinkDigest { edges: vec![edge] }),
+            1000.0,
+        );
+        let data = st.build_node_telemetry_json(1000.0);
+        for i in 0..2 {
+            assert_eq!(data["cluster_edges"][i]["header_pct"], 98.1);
+        }
     }
 }

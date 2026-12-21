@@ -17,21 +17,21 @@ quota-node/
 ### Core Capabilities / 核心特性
 
 - **Session probes and rolling usage**
-  - The probe registers filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only timestamped records at or after activation can change the live model, flight or usage. Windows uses volume and file indices from an open handle. Unix uses device and inode.
-  - Watch roots and mesh links are reconciled every two seconds. Active files get additional checks. The optional AGY usage probe targets 120 seconds idle and 25 seconds active, subject to the anchor lease. Mesh dispatch uses `tokio::sync::Notify`.
+  - The probe registers filesystem watches with `notify` and starts at EOF for files present at startup or reactivation. Newly discovered files and replacements start at byte zero. Only records timestamped at or after activation and at most two seconds ahead of the local clock can change the live model, flight or usage. Windows uses volume and file indices from an open handle. Unix uses device and inode.
+  - Watch roots and mesh links are reconciled every two seconds. Every 12 seconds the probe also scans existing roots recursively for missed files and size changes. A full notification queue, watcher error or rescan request triggers an immediate sweep. Active files get additional checks. The optional AGY usage probe targets 120 seconds idle and 25 seconds active, subject to the anchor lease. Mesh dispatch uses `tokio::sync::Notify`.
   - Minute counters track calls and burn for 1, 6 and 24 hours. Boundary minutes use the stored decisecond timestamps. The display history retains the latest 6,000 arrivals separately.
 - **Local IPC**
-  - The daemon uses a Windows named pipe or a Unix domain socket (requested mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
+  - The daemon uses a Windows named pipe or a Unix domain socket (required mode `0600`). The desktop client targets Windows. HTTP requires `api_bind` or `--http-bind`. UDP listening requires `udp_bind` or an enabled `lan_udp` link.
 - **Binary mesh protocol (`qwire v2`)**
-  - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes.
+  - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes. Stream peers must send their own identity and finish the local dictionary write within one 10-second deadline. Invalid stream batches close the connection. A bad UDP frame discards the rest of that datagram.
   - Each origin has a 128-sequence deduplication window for each of four recent incarnations. Flight snapshots and heartbeat liveness share a separate version check. Each upgraded sender persists its increasing boot number in `incarnation`. Upgrade senders together because older senders generated random boot numbers that cannot be ordered reliably across restarts.
   - SSH stdio supports micro-batches. Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from the cluster PSK. Relays with the PSK can read and forward messages. Traffic projections guide heartbeat backoff.
 - **WAL and columnar archives**
-  - A daemon holds the exclusive `quota-node.lock` for its lifetime. The dirty WAL is flushed with `sync_data()` on a four-second timer. A crash can lose buffered observations. A failed flush or directory sync after WAL replacement stops ingestion and causes the daemon to exit.
+  - A daemon holds the exclusive `quota-node.lock` for its lifetime. The dirty WAL is flushed with `sync_data()` on a four-second timer. On Ctrl+C the daemon stops accepting observations, allows up to three seconds for workers and HTTP requests to drain, then flushes the WAL. A crash can lose buffered observations. A failed flush or directory sync after WAL replacement stops ingestion and causes the daemon to exit.
   - `QWL3` frames contain a little-endian 32-bit length, CRC32 of the length bytes, CRC32 of the body and the body (up to 4 MiB). Replay orders events by ordinal.
   - Zstd level 15 blocks use Columnar v3 for unversioned data and v4 when remote debit versions are present.
 - **Per-origin fitting**
-  - A cumulative curve covers earlier debits from that origin through its envelope version. Later debits contribute separately. Calibration weight and value propagate on curve updates. Local calibration uses a damped projection and a dirty-window threshold.
+  - A cumulative curve covers earlier debits from that origin through its envelope version. Later debits contribute separately. Curve updates carry the calibration weight and value. The envelope timestamp identifies the last calibrated window so an accompanying anchor cannot train it twice. Local calibration uses a damped projection and a dirty-window threshold.
 - **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
   Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
 
@@ -63,7 +63,7 @@ Round 3 verification ran on Windows with Rust 1.94.1. Unix-specific code paths, 
 
 ### SSH stdio bridge
 
-Run a daemon with local IPC enabled on the remote host. The SSH command below connects to that daemon using the same config. It starts no probes, listeners or storage writer of its own.
+Run a daemon with local IPC enabled on the remote host. The SSH command below connects to that daemon using the same config. It starts no probes, listeners or storage writer of its own. The bridge closes a session if its stdout queue stays full for one second and allows 300 ms for pending output to drain on exit.
 
 ```bash
 ./quota-node --stdio-peer
@@ -125,7 +125,7 @@ npx tauri build --no-bundle
 
 - Credential files (`auth.json`, `.credentials.json`, cookies) are explicitly skipped by the file watcher.
 - On first boot, `quota-node` generates a random 256-bit hex `cluster_psk` in `node.toml`. Copy the same `cluster_psk` to peer nodes joining your private mesh.
-- Local IPC uses OS user-level isolation (Windows Named Pipe / Unix `0600` socket) with no default TCP listener and no wildcard CORS headers.
+- Local IPC uses a Windows named pipe or a Unix socket (the listener closes if setting mode `0600` fails) with no default TCP listener and no wildcard CORS headers.
 
 ---
 
