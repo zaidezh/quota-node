@@ -78,9 +78,9 @@ impl UserConfig {
 
     pub fn preferred_bar_width(&self) -> f64 {
         if self.mode == "compact" {
-            380.0
+            324.0
         } else {
-            468.0
+            488.0
         }
     }
 }

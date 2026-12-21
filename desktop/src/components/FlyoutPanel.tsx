@@ -530,13 +530,18 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenDashboard}
-            className="text-[10px] font-medium text-[#60A5FA] hover:text-[#93C5FD] shrink-0 cursor-pointer"
-          >
-            {t.chartAndLedger}
-          </button>
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-[#7E8AA2] tabular-nums shrink-0">
+            {(snapshot.peers ?? []).filter((p) => p.online).length > 0 ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+                <span className="text-violet-300">
+                  {(snapshot.peers ?? []).filter((p) => p.online).length} {t.linkedPeers}
+                </span>
+              </>
+            ) : (
+              <span>{snapshot.transport === "HTTP" ? "HTTP" : "IPC"}</span>
+            )}
+          </span>
         </div>
       </div>
     </div>

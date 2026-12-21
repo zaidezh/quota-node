@@ -211,6 +211,34 @@ fn notify_webview_position(win: &WebviewWindow) {
 fn notify_webview_position(_win: &WebviewWindow) {}
 
 #[cfg(windows)]
+fn set_window_cloaked(win: &WebviewWindow, cloaked: bool) {
+    if let Ok(hwnd) = win.hwnd() {
+        let h = hwnd.0 as isize;
+        unsafe {
+            // DWMWA_TRANSITIONS_FORCEDISABLED = 3 -> 1 (disable show/hide/reparent animations)
+            let disable_transitions: u32 = 1;
+            DwmSetWindowAttribute(
+                h,
+                3,
+                (&disable_transitions as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            // DWMWA_CLOAK = 13 -> 1 keeps HWND WS_VISIBLE for WebView2 init while 100% invisible on screen!
+            let val: u32 = if cloaked { 1 } else { 0 };
+            DwmSetWindowAttribute(
+                h,
+                13,
+                (&val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_cloaked(_win: &WebviewWindow, _cloaked: bool) {}
+
+#[cfg(windows)]
 fn style_sharp_win11_flyout(win: &WebviewWindow) {
     if let Ok(hwnd) = win.hwnd() {
         let h = hwnd.0 as isize;
@@ -312,6 +340,9 @@ fn apply_flyout_material(win: &WebviewWindow, mode: &str) {
 fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
     ACTIVE_BAR_HANDLE.with(|cell| {
         if let Some(old) = cell.borrow_mut().take() {
+            if let Some(old_win) = old.window() {
+                set_window_cloaked(&old_win, true);
+            }
             old.stop();
         }
     });
@@ -331,8 +362,11 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
             *g = Some(label.to_string());
         }
         let win = taskbar_window_builder(app, label, WebviewUrl::App("index.html?view=bar".into()))
+            .position(-32000.0, -32000.0)
             .transparent(true)
             .build()?;
+        // Disable DWM show/reparent animations without cloaking so WebView2 initializes its surface cleanly.
+        set_window_cloaked(&win, false);
         #[cfg(windows)]
         sync_bar_hit_rect(&win);
         Ok(win)
@@ -421,9 +455,9 @@ fn position_and_show_flyout(app: &AppHandle, flyout: &WebviewWindow) {
     let fh = (logical_h * scale).round() as i32;
 
     let fw = if let Some(r) = bar_rect {
-        (r.right - r.left).max((336.0 * scale).round() as i32)
+        (r.right - r.left).max((388.0 * scale).round() as i32)
     } else {
-        (cfg.preferred_bar_width() * scale).round() as i32
+        (cfg.preferred_bar_width().max(388.0) * scale).round() as i32
     };
 
     let monitor = app

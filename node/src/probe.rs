@@ -830,7 +830,10 @@ async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, 
         {
             return;
         }
-        if !forced && st.has_fresh_anchor_lease(PoolCode::Gemini, now_u) {
+        if !forced
+            && st.has_fresh_anchor_lease(PoolCode::Gemini, now_u)
+            && st.has_fresh_anchor_lease(PoolCode::Claude, now_u)
+        {
             st.probe_metrics.official_probes_skipped_by_lease += 1;
             st.codec_stats.anchor_leases_saved += 1;
             return;

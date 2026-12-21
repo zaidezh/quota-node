@@ -95,18 +95,85 @@ const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
   );
 };
 
+function shortPoolTitle(displayTitle: string, poolId: string): string {
+  const lower = displayTitle.trim().toLowerCase();
+  if (lower.startsWith("openai") || poolId === "codex") return "GPT";
+  if (lower.startsWith("google") || poolId === "gemini") return "Gemini";
+  if (lower.startsWith("claude") || poolId === "claude") return "Claude";
+  const first = displayTitle.trim().split(/\s+/)[0] || displayTitle;
+  return first.length > 7 ? first.slice(0, 7) : first;
+}
+
 /**
- * 3-Row Precision Pool Cell (fills full 48px taskbar height comfortably!):
- * - Row 1: Name (Google's Claude explicitly named "Claude") + calls/hint + independent reset time
+ * 2-Row Ultra-Compact Pool Cell (compact mode — saves ~34% taskbar width, zero title truncation!):
+ * - Row 1: Crisp short pool name (GPT / Gemini / Claude) + live dot if active + reset countdown
+ * - Row 2 (Hero): Bold 2-decimal quota % + live rate (or remote rate)
+ */
+const PoolCompactTwoRowCell: React.FC<{
+  displayTitle: string;
+  pool: QuotaPoolData;
+}> = ({ displayTitle, pool }) => {
+  const rateVal = pool.rateLive ?? 0;
+  const remoteVal = pool.rateRemote ?? 0;
+  const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
+  const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
+  const title = shortPoolTitle(displayTitle, pool.id);
+  const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
+
+  return (
+    <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[7px] py-[4px] leading-none">
+      {/* Row 1: Short Name + Live Dot + Reset */}
+      <div className="flex items-center justify-between gap-1 min-w-0">
+        <span className="inline-flex items-center gap-[3.5px] text-[10.5px] leading-[1.15] font-semibold text-[#E6EEFC] truncate text-crisp">
+          {totalCnt > 0 && (
+            <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+          )}
+          <span className="truncate">{title}</span>
+        </span>
+        <span className="text-[10px] leading-[1.15] font-medium tabular-nums text-[#B4C2D8] shrink-0 text-crisp">
+          {fmtResetCompact(pool.hoursUntilReset)}
+        </span>
+      </div>
+
+      {/* Row 2: Hero Quota % + Compact Rate */}
+      <div className="flex items-baseline justify-between gap-1 min-w-0 overflow-hidden">
+        <span className="text-[13px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
+          {fmtPct2(pool.remPct)}
+        </span>
+        {isPendingCheckout ? (
+          <span className="text-[11px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
+            ···
+          </span>
+        ) : showRemote && rateVal < 0.005 ? (
+          <span className="text-[10.5px] font-semibold tabular-nums leading-none text-violet-300 truncate text-crisp">
+            {remoteVal >= 0.005 ? `☁-${remoteVal.toFixed(1)}` : "☁···"}
+          </span>
+        ) : (
+          <span
+            className={`text-[11px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
+              rateVal,
+              pool.paceRatio
+            )}`}
+          >
+            {rateVal >= 0.005 ? `-${rateVal.toFixed(2)}` : "0.00"}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/**
+ * 3-Row Detailed Pool Cell (fills full 48px taskbar height with zero title clipping!):
+ * - Row 1: Full account name ("OpenAI Pro" / "Google Ultra" / "Claude") + 1h calls (or urgent alert) + reset time
  * - Row 2: Quota % (2 decimals) + local 1s rate + cloud/peer rate (☁)
- * - Row 3: Active model(s) & thread count (or compact standby info)
+ * - Row 3: Active model(s) & thread count on left + 5h window badge / remote peer count on right
  */
 const PoolThreeRowCell: React.FC<{
   displayTitle: string;
   pool: QuotaPoolData;
-  detailed: boolean;
   t: I18nDict;
-}> = ({ displayTitle, pool, detailed, t }) => {
+}> = ({ displayTitle, pool, t }) => {
   const rateVal = pool.rateLive ?? 0;
   const remoteVal = pool.rateRemote ?? 0;
   const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
@@ -115,20 +182,36 @@ const PoolThreeRowCell: React.FC<{
   const peerCnt = pool.peerActiveCount ?? 0;
   const totalCnt = localCnt + peerCnt;
 
-  // Row 1 middle hint: alert takes priority, else 1h calls in detailed mode
-  const row1Mid = pool.alertTag ? (
-    <span className="text-[10px] leading-[1.15] font-semibold text-amber-300 tabular-nums truncate text-crisp">
-      {pool.alertTag}
+  // Keep non-urgent "5h XX%" out of Row 1 so "Google Ultra" NEVER truncates to "Google U..."!
+  const is5hTag = Boolean(pool.alertTag && pool.alertTag.startsWith("5h "));
+  const urgentAlert = pool.alertTag && !is5hTag ? pool.alertTag : null;
+  const has5hSubWindow =
+    pool.window5hPct !== null && pool.window5hPct !== undefined && pool.window5hPct < 99.9;
+
+  // Row 1 middle hint: urgent ETA exhaust alert takes priority, else 1h calls
+  const row1Mid = urgentAlert ? (
+    <span className="text-[10px] leading-[1.15] font-semibold text-amber-300 tabular-nums shrink-0 text-crisp">
+      {urgentAlert}
     </span>
-  ) : detailed && (pool.calls1h ?? 0) > 0 ? (
+  ) : (pool.calls1h ?? 0) > 0 ? (
     <span className="text-[10px] leading-[1.15] font-medium text-[#A9B7CF] tabular-nums shrink-0 text-crisp">
       {pool.calls1h}
       {t.callsUnit}
     </span>
   ) : null;
 
-  // Row 3: Model(s) & count (supports multi-model concurrency & remote peer indicator)
-  let row3Content: React.ReactNode;
+  const right5hPill = has5hSubWindow ? (
+    <span
+      className={`text-[9.5px] leading-[1.15] font-semibold tabular-nums shrink-0 text-crisp ${
+        (pool.window5hPct ?? 100) < 75 ? "text-amber-300" : "text-[#9AB0CE]"
+      }`}
+    >
+      5h {Math.round(pool.window5hPct ?? 0)}%
+    </span>
+  ) : null;
+
+  // Row 3: Model(s) & count on left + 5h short window / remote peers on right
+  let row3Left: React.ReactNode;
   if (totalCnt > 0) {
     const models = pool.activeModels ?? [];
     const modelLabel =
@@ -140,34 +223,21 @@ const PoolThreeRowCell: React.FC<{
               models.length > 2 ? `+${models.length - 2}` : ""
             }`;
 
-    row3Content = (
-      <div className="flex items-center justify-between gap-1 w-full min-w-0">
-        <span className="inline-flex items-center gap-[3.5px] text-[10.5px] leading-[1.15] font-medium text-[#E5EEFC] tabular-nums truncate text-crisp">
-          <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
-          <span className="font-semibold text-emerald-300">{totalCnt}</span>
-          <span className="truncate text-[#C9D6EB]">{modelLabel}</span>
-        </span>
-        {peerCnt > 0 && (
-          <span className="text-[10px] leading-[1.15] font-semibold text-violet-300 tabular-nums shrink-0 text-crisp">
-            ☁{peerCnt}
-          </span>
-        )}
-      </div>
-    );
-  } else if (pool.window5hPct !== null && pool.window5hPct !== undefined && pool.window5hPct < 99.9) {
-    row3Content = (
-      <span className="text-[10px] leading-[1.15] font-medium text-[#98A8C2] tabular-nums truncate text-crisp">
-        {t.shortWindow5h} {pool.window5hPct.toFixed(1)}%
+    row3Left = (
+      <span className="inline-flex items-center gap-[3.5px] text-[10.5px] leading-[1.15] font-medium text-[#E5EEFC] tabular-nums truncate text-crisp">
+        <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+        <span className="font-semibold text-emerald-300">{totalCnt}</span>
+        <span className="truncate text-[#C9D6EB]">{modelLabel}</span>
       </span>
     );
   } else if (pool.credits !== null && pool.credits !== undefined) {
-    row3Content = (
+    row3Left = (
       <span className="text-[10px] leading-[1.15] font-medium text-[#98A8C2] tabular-nums truncate text-crisp">
         {t.idle} · {Math.round(pool.credits)}cr
       </span>
     );
   } else {
-    row3Content = (
+    row3Left = (
       <span className="text-[10px] leading-[1.15] font-medium text-[#8694AC] truncate text-crisp">
         {t.idle}
       </span>
@@ -176,7 +246,7 @@ const PoolThreeRowCell: React.FC<{
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col justify-between px-2 py-[2px] leading-none">
-      {/* Row 1: Name + Calls/Hint + Reset Countdown (enlarged for crisp readability, no descender clip) */}
+      {/* Row 1: Full Account Name + Calls/Urgent Alert + Reset Countdown */}
       <div className="flex items-center justify-between gap-1 min-w-0">
         <span className="text-[10.5px] leading-[1.18] font-semibold text-[#E6EEFC] truncate text-crisp">
           {displayTitle}
@@ -189,7 +259,7 @@ const PoolThreeRowCell: React.FC<{
         </div>
       </div>
 
-      {/* Row 2 (Hero Row — kept unchanged): Large 2-Decimal Quota % + Full-Size Local Rate + Cloud/Peer Rate */}
+      {/* Row 2 (Hero Row): Large 2-Decimal Quota % + Full-Size Local Rate + Cloud/Peer Rate */}
       <div className="flex items-baseline justify-between gap-1.5 min-w-0 overflow-hidden">
         <div className="flex items-baseline gap-[4px] min-w-0 shrink-0">
           <span className="text-[13.5px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp">
@@ -222,17 +292,25 @@ const PoolThreeRowCell: React.FC<{
         )}
       </div>
 
-      {/* Row 3: Active Model(s) & Count */}
-      <div className="flex items-center min-w-0">{row3Content}</div>
+      {/* Row 3: Active Model(s) & Count + 5h Sub-Window / Remote Peers */}
+      <div className="flex items-center justify-between gap-1.5 min-w-0">
+        <div className="min-w-0 truncate">{row3Left}</div>
+        <div className="flex items-center gap-1 shrink-0">
+          {right5hPill}
+          {peerCnt > 0 && (
+            <span className="text-[10px] leading-[1.15] font-semibold text-violet-300 tabular-nums shrink-0 text-crisp">
+              ☁{peerCnt}
+            </span>
+          )}
+        </div>
+      </div>
     </div>
   );
 };
 
 /**
  * Full-height rounded big card inside transparent master card:
- * - Zero outer padding between big card and taskbar top/bottom edge (maximizes 3-row height!)
- * - Dual-pool Google Ultra card has NO center divider line, symmetric 2px margins,
- *   left sub-card named after Google account ("Google Ultra") and right sub-card explicitly named "Claude".
+ * - Compact mode renders a sleek 2-row summary; Detailed mode renders the full 3-row precision telemetry cell.
  */
 const AccountBigCard: React.FC<{
   account: AccountCardData;
@@ -268,24 +346,21 @@ const AccountBigCard: React.FC<{
         )}
       </div>
 
-      {/* Foreground 3-Row Content (aligned with uniform 4px center gap) */}
+      {/* Foreground Content (2-Row Compact vs 3-Row Detailed) */}
       <div className="relative z-10 w-full h-full flex items-stretch gap-[4px]">
-        {p0 && (
-          <PoolThreeRowCell
-            displayTitle={account.name}
-            pool={p0}
-            detailed={detailed}
-            t={t}
-          />
-        )}
-        {isDual && p1 && (
-          <PoolThreeRowCell
-            displayTitle={p1.label || "Claude"}
-            pool={p1}
-            detailed={detailed}
-            t={t}
-          />
-        )}
+        {p0 &&
+          (detailed ? (
+            <PoolThreeRowCell displayTitle={account.name} pool={p0} t={t} />
+          ) : (
+            <PoolCompactTwoRowCell displayTitle={account.name} pool={p0} />
+          ))}
+        {isDual &&
+          p1 &&
+          (detailed ? (
+            <PoolThreeRowCell displayTitle={p1.label || "Claude"} pool={p1} t={t} />
+          ) : (
+            <PoolCompactTwoRowCell displayTitle={p1.label || "Claude"} pool={p1} />
+          ))}
       </div>
     </div>
   );
