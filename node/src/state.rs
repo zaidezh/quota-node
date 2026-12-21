@@ -1835,11 +1835,14 @@ impl NodeState {
         }
     }
 
-    /// Net official usage per hour, when readings cover enough of the window.
-    fn official_window_burn_rate(&self, pool: PoolCode, hours: f64, now_u: f64) -> Option<f64> {
-        if pool == PoolCode::Codex && hours < 6.0 {
-            return None;
-        }
+    /// Net drop and hourly rate, when readings cover enough of the window.
+    fn official_window_burn_rate(
+        &self,
+        pool: PoolCode,
+        hours: f64,
+        now_u: f64,
+        include_pending: bool,
+    ) -> Option<(f64, f64)> {
         let span = hours * 3600.0;
         let window_start = now_u - span;
         let earliest_tick = deciseconds(window_start - 1800.0);
@@ -1891,7 +1894,7 @@ impl NodeState {
                 prev_reset = a.reset_ts_sec;
             }
         }
-        if recent {
+        if recent && include_pending {
             let pending =
                 self.pending_balance[pool as usize].total.max(0) as f64 / UBP_PER_PCT as f64;
             let projected = latest_anchor.rem_pct - pending;
@@ -1904,7 +1907,8 @@ impl NodeState {
         } else {
             ((now_u - open.ts_sec) / 3600.0).max(hours * 0.5)
         };
-        Some(drop_pct.min(100.0) / covered_hours)
+        let drop_pct = drop_pct.min(100.0);
+        Some((drop_pct, drop_pct / covered_hours))
     }
 
     /// Evaluate live Predict-Update rate for a pool (local vs linked peer vs unlinked cloud)
@@ -2007,14 +2011,28 @@ impl NodeState {
         };
 
         let rate = |i: usize, h| {
-            self.official_window_burn_rate(pool, h, now_u)
+            self.official_window_burn_rate(pool, h, now_u, true)
+                .map(|(_, hourly)| hourly)
                 .unwrap_or_else(|| totals[i].rate(h))
+        };
+        let r1 = if pool == PoolCode::Codex {
+            // A single integer boundary can hide fractional token usage. Require a
+            // confirmed step with negligible tokens or a full step of excess burn.
+            let r1_tok = totals[0].rate(1.0);
+            self.official_window_burn_rate(pool, 1.0, now_u, false)
+                .filter(|&(drop_pct, hourly)| {
+                    (r1_tok < 0.05 && drop_pct >= 0.99) || hourly - r1_tok >= 1.0
+                })
+                .map(|(_, hourly)| hourly)
+                .unwrap_or(r1_tok)
+        } else {
+            rate(0, 1.0)
         };
         (
             rate_live,
             rate_peer,
             cloud_rate,
-            rate(0, 1.0),
+            r1,
             rate(1, 6.0),
             rate(2, 24.0),
             totals[0].calls,

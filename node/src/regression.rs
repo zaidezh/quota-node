@@ -954,6 +954,57 @@ fn official_rates_count_net_cloud_and_linked_drops_across_resets_and_use_six_hou
 }
 
 #[test]
+fn codex_hourly_rate_uses_official_steps_only_for_excess_burn() {
+    let now = 10_000.0;
+    let pool = PoolCode::Codex;
+    for (local_ubp, middle, end, expected) in [
+        (0, 60.0, 59.0, 2.0),       // Cloud or ephemeral usage with no local debit.
+        (42_000, 61.0, 61.0, 0.42), // No official step yet.
+        (4_000, 61.0, 60.0, 1.0),   // Negligible token usage with a confirmed step.
+        (5_000, 61.0, 60.0, 0.05),
+        (30_000, 61.0, 60.0, 0.30),
+        (74_000, 61.0, 60.0, 0.74),
+        (75_000, 61.0, 60.0, 0.75),
+        (30_000, 60.0, 59.0, 2.0),  // Mixed local and unlinked usage.
+        (100_000, 60.0, 59.0, 2.0), // Exactly one step above the token rate.
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_anchor(reading(pool, now - 3600.0, 61.0), false, true);
+        if local_ubp > 0 {
+            let debit = synthetic_debit(now - 2400.0, pool, local_ubp);
+            st.apply_debit_to_ram(&debit, "local", "model");
+        }
+        st.record_anchor(reading(pool, now - 1800.0, middle), false, true);
+        st.record_anchor(reading(pool, now - 60.0, end), false, true);
+        assert_eq!(
+            st.build_live_json(now)["codex"]["rate_1h"],
+            expected,
+            "local_ubp={local_ubp}, end={end}"
+        );
+    }
+}
+
+#[test]
+fn codex_hourly_rate_excludes_pending_debits_from_partial_official_coverage() {
+    let now = 10_000.0;
+    let pool = PoolCode::Codex;
+    for end in [61.0, 60.0] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_anchor(reading(pool, now - 2700.0, 61.0), false, true);
+        st.record_anchor(reading(pool, now - 60.0, end), false, true);
+        // Pending usage would inflate the 45-minute official rate by 1.20%/h.
+        st.apply_debit_to_ram(&synthetic_debit(now - 10.0, pool, 90_000), "local", "model");
+        assert_eq!(
+            st.build_live_json(now)["codex"]["rate_1h"],
+            0.90,
+            "end={end}"
+        );
+    }
+}
+
+#[test]
 fn eta_uses_the_inclusive_six_hour_threshold_and_falls_back_to_one_hour() {
     let pool = PoolCode::Codex;
     for (amount, sustained) in [(30_000, 0.05), (24_000, 0.24)] {

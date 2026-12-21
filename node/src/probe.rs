@@ -43,11 +43,13 @@ struct TailCursor {
     last_has_tools: bool,
     last_ev_ts: f64,
     prev_step_ts: f64,
+    wal_activity_ts: f64,
     /// Stable flight start timestamp (never reset on subsequent activity! P1-28)
     flight_started_at: f64,
 }
 
 const MAX_FUTURE_SKEW_SEC: f64 = 2.0;
+const AGY_WAL_MAX_AGE_SEC: f64 = 600.0;
 const MAX_LINE: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 struct JsonLines {
@@ -132,8 +134,37 @@ impl TailCursor {
         }
     }
 
+    fn agy_flight(&mut self, now_u: f64, wal_touched: bool) -> Option<(f64, bool)> {
+        // Check expiry before accepting a DB notification so it cannot revive an idle turn.
+        let Some(started_at) = self.active_start(now_u, self.agy_limit()) else {
+            // A clock rollback could make even the last transcript timestamp look fresh.
+            self.reset_flight();
+            return None;
+        };
+        let inferring = matches!(
+            self.last_ev_type.as_str(),
+            "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE"
+        );
+        if wal_touched && inferring && now_u - started_at <= AGY_WAL_MAX_AGE_SEC {
+            self.wal_activity_ts = self.wal_activity_ts.max(now_u);
+        }
+        Some((started_at, inferring))
+    }
+
+    // Beyond the cap only real transcript activity can sustain the flight.
+    fn effective_wal_ts(&self, at: f64) -> f64 {
+        if self.flight_started_at > 0.0 && at - self.flight_started_at <= AGY_WAL_MAX_AGE_SEC {
+            self.wal_activity_ts
+        } else {
+            0.0
+        }
+    }
+
     fn active_start(&self, now_after: f64, limit: f64) -> Option<f64> {
-        let latest = self.last_ev_ts.max(self.prev_step_ts);
+        let latest = self
+            .last_ev_ts
+            .max(self.prev_step_ts)
+            .max(self.effective_wal_ts(now_after));
         if self.flight_started_at <= 0.0
             || latest <= 0.0
             || (now_after - latest).max(0.0) > limit
@@ -144,6 +175,11 @@ impl TailCursor {
             // Display expiry must not change how delayed events are grouped.
             Some(self.flight_started_at)
         }
+    }
+
+    fn reset_flight(&mut self) {
+        self.flight_started_at = 0.0;
+        self.wal_activity_ts = 0.0;
     }
 
     fn flight_start(&mut self, latest_activity: f64) -> f64 {
@@ -796,6 +832,7 @@ async fn probe_worker(
             }
             // Resolve AGY conversation db-wal events -> corresponding transcript.jsonl
             let mut candidate_files: Vec<PathBuf> = active_files.clone();
+            let mut wal_touched = HashSet::new();
             for p in dirty_paths {
                 let fname = p.file_name().unwrap_or_default().to_string_lossy();
                 if is_forbidden(&fname) {
@@ -806,6 +843,7 @@ async fn probe_worker(
                 {
                     candidate_files.push(p);
                 } else if let Some(tr) = resolve_agy_transcript_from_db(&p) {
+                    wal_touched.insert(tr.clone());
                     candidate_files.push(tr);
                 }
             }
@@ -881,12 +919,9 @@ async fn probe_worker(
                         next_active_files.push(path);
                     }
                 } else {
-                    let inferring = matches!(
-                        cur.last_ev_type.as_str(),
-                        "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE"
-                    );
-                    let limit = cur.agy_limit();
-                    if let Some(started_at) = cur.active_start(now_u, limit) {
+                    if let Some((started_at, inferring)) =
+                        cur.agy_flight(now_u, wal_touched.contains(&path))
+                    {
                         let pool = PoolCode::from_channel_and_model("agy", &cur.model);
                         let g = state.read().await;
                         new_flights.push(ActiveFlight {
@@ -1153,10 +1188,10 @@ fn parse_codex_lines(
             format!("{ot}:{pt}")
         };
         if matches!(pt, "task_complete" | "turn_aborted") {
-            cur.flight_started_at = 0.0;
+            cur.reset_flight();
         } else {
             if ev_t - cur.last_ev_ts > 35.0 {
-                cur.flight_started_at = 0.0;
+                cur.reset_flight();
             }
             cur.flight_start(ev_t);
         }
@@ -1232,8 +1267,9 @@ fn parse_agy_lines(
         let Some(ev_t) = eligible_timestamp(&obj, false, boot_unix, now_u) else {
             continue;
         };
-        if ev_t - cur.last_ev_ts > cur.agy_limit() {
-            cur.flight_started_at = 0.0;
+        let prev_ts = cur.last_ev_ts.max(cur.effective_wal_ts(ev_t));
+        if ev_t - prev_ts > cur.agy_limit() {
+            cur.reset_flight();
         }
         cur.flight_start(ev_t);
         cur.last_ev_type = lt.to_string();
@@ -1247,6 +1283,7 @@ fn parse_agy_lines(
         }
         cur.last_ev_ts = cur.last_ev_ts.max(ev_t);
         if lt == "PLANNER_RESPONSE" {
+            cur.wal_activity_ts = 0.0;
             let in_u = obj
                 .get("input_tokens")
                 .and_then(|v| v.as_u64())
@@ -2608,6 +2645,79 @@ mod tests {
     }
 
     #[test]
+    fn agy_wal_extends_only_live_inference_for_at_most_ten_minutes() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        let active = Some((1000.0, true));
+        for now in (1030..=1600).step_by(30) {
+            assert_eq!(cur.agy_flight(now as f64, true), active);
+        }
+        assert_eq!(cur.agy_flight(1600.1, true), None);
+        assert_eq!(cur.last_ev_ts, 1000.0);
+
+        let mut cur = TailCursor::default();
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        assert_eq!(cur.agy_flight(1030.0, true), active);
+        assert_eq!(cur.agy_flight(1060.0, true), active);
+        assert_eq!(cur.agy_flight(1095.0, false), active);
+        assert_eq!(cur.agy_flight(1095.1, false), None);
+        assert_eq!(cur.agy_flight(1096.0, true), None);
+    }
+
+    #[test]
+    fn agy_expired_wal_cannot_revive_after_clock_rollback() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
+        // A rollback can put the last WAL or even the transcript back within 35s.
+        for wal in [1030.0, 1000.0] {
+            let mut cur = TailCursor::default();
+            parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+            assert_eq!(cur.agy_flight(wal, true), Some((1000.0, true)));
+            assert_eq!(cur.agy_flight(wal + 35.1, false), None);
+            assert_eq!(cur.wal_activity_ts, 0.0);
+            assert_eq!(cur.agy_flight(wal + 34.9, true), None);
+        }
+    }
+
+    #[test]
+    fn agy_transcript_during_wal_activity_preserves_original_cap() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        let active = Some((1000.0, true));
+        assert_eq!(cur.agy_flight(1030.0, true), active);
+        let event = r#"{"created_at":"1970-01-01T00:17:20Z","type":"GENERIC"}"#;
+        parse_agy_lines(&[event.into()], &mut cur, 1040.0, 1000.0, &mut st);
+        assert_eq!(cur.flight_started_at, 1000.0);
+        for now in (1060..=1600).step_by(30) {
+            assert_eq!(cur.agy_flight(now as f64, true), active);
+        }
+        assert_eq!(cur.agy_flight(1600.1, true), None);
+    }
+
+    #[test]
+    fn agy_finished_response_ignores_trailing_wal_flushes() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        assert_eq!(cur.agy_flight(1030.0, true), Some((1000.0, true)));
+        // The response was timestamped before the last WAL notification.
+        let response = r#"{"created_at":"1970-01-01T00:17:09Z","type":"PLANNER_RESPONSE"}"#;
+        parse_agy_lines(&[response.into()], &mut cur, 1031.0, 1000.0, &mut st);
+        assert_eq!(cur.agy_flight(1032.0, true), Some((1000.0, false)));
+        assert_eq!(cur.wal_activity_ts, 0.0);
+        assert_eq!(cur.agy_flight(1032.1, true), None);
+    }
+
+    #[test]
     fn agy_long_response_checks_out_at_flush_but_keeps_the_step_start() {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
@@ -2668,7 +2778,7 @@ mod tests {
         for time in 1000..2000 {
             assert_eq!(cursor.flight_start(time as f64), 1000.0);
         }
-        cursor.flight_started_at = 0.0;
+        cursor.reset_flight();
         assert_eq!(cursor.flight_start(2100.0), 2100.0);
     }
 
