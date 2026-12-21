@@ -1031,6 +1031,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "toml",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

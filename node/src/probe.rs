@@ -1,6 +1,6 @@
 //! OS file notifications with periodic root discovery and active-flight expiry.
 //! Session records must carry a timestamp at or after the current activation.
-//! The optional AGY usage command respects the remote anchor lease.
+//! AGY and Codex check remote anchor leases independently before polling.
 
 use crate::codec::PoolCode;
 use crate::config::NodeRole;
@@ -18,6 +18,7 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio::sync::{mpsc, RwLock};
 
@@ -945,18 +946,27 @@ struct CodexBucket {
 fn codex_buckets(rl: &Value) -> Option<(CodexBucket, Option<f64>)> {
     let bucket = |key: &str| {
         let obj = rl.get(key)?.as_object()?;
-        let used = obj.get("used_percent")?.as_f64()?;
+        let used = obj
+            .get("used_percent")
+            .or_else(|| obj.get("usedPercent"))?
+            .as_f64()?;
         if !(0.0..=100.0).contains(&used) {
             return None;
         }
-        let minutes = match obj.get("window_minutes") {
+        let minutes = match obj
+            .get("window_minutes")
+            .or_else(|| obj.get("windowDurationMins"))
+        {
             None => None,
             Some(value) => Some(value.as_u64().filter(|&m| m > 0)?),
         };
         Some(CodexBucket {
             remaining: 100.0 - used,
             minutes,
-            reset: obj.get("resets_at").and_then(Value::as_i64),
+            reset: obj
+                .get("resets_at")
+                .or_else(|| obj.get("resetsAt"))
+                .and_then(Value::as_i64),
         })
     };
     // Known long windows outrank legacy buckets, which outrank short ones.
@@ -977,6 +987,35 @@ fn codex_buckets(rl: &Value) -> Option<(CodexBucket, Option<f64>)> {
     }
     let short = other.filter(|b| b.minutes.map_or(secondary_main, |m| m <= 720));
     Some((main, short.map(|b| b.remaining)))
+}
+
+fn codex_anchor(rl: &Value, ts_sec: f64, origin: &str) -> Option<AnchorRecord> {
+    let (main, window_5h_pct) = codex_buckets(rl)?;
+    let reset_ts_sec = main.reset.unwrap_or(0);
+    let reset_time = main
+        .reset
+        .filter(|&t| t > 0)
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|d| d.to_rfc3339());
+    let credits = rl
+        .pointer("/credits/balance")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|v| v.is_finite());
+    Some(AnchorRecord {
+        relay_ttl: None,
+        floor_only: false,
+        source_version: None,
+        event_ordinal: 0,
+        ts_sec,
+        pool: PoolCode::Codex,
+        rem_pct: main.remaining,
+        server_rem_int: Some(main.remaining.round()),
+        window_5h_pct,
+        reset_time,
+        reset_ts_sec,
+        credits,
+        origin_node: origin.to_owned(),
+    })
 }
 
 fn parse_codex_lines(
@@ -1020,47 +1059,11 @@ fn parse_codex_lines(
         if let Some(model) = declared_model(&obj, true) {
             cur.model = model.to_owned();
         } else if ot == "event_msg" && pt == "token_count" {
-            // P0-04: Skip historical pre-boot records when reopening an older conversation file!
-            // Check embedded official Codex rate_limits (0-network passive anchor!)
-            if let Some(rl) = pl.and_then(|p| p.get("rate_limits")) {
-                if let Some((main, window_5h_pct)) = codex_buckets(rl) {
-                    let rem_pct = main.remaining;
-                    let resets_at = main.reset.unwrap_or(0);
-                    let reset_time = if resets_at > 0 {
-                        chrono::DateTime::from_timestamp(resets_at, 0).map(|d| d.to_rfc3339())
-                    } else {
-                        None
-                    };
-                    let credits = rl
-                        .get("credits")
-                        .and_then(|c| c.get("balance"))
-                        .and_then(|v| {
-                            v.as_str()
-                                .and_then(|x| x.parse::<f64>().ok())
-                                .or_else(|| v.as_f64())
-                        })
-                        .filter(|v| v.is_finite());
-                    let self_node = st.config.node_id.clone();
-                    st.record_anchor(
-                        AnchorRecord {
-                            relay_ttl: None,
-                            floor_only: false,
-                            source_version: None,
-                            event_ordinal: 0,
-                            ts_sec: ev_t,
-                            pool: PoolCode::Codex,
-                            rem_pct,
-                            server_rem_int: Some(rem_pct.round()),
-                            window_5h_pct,
-                            reset_time,
-                            reset_ts_sec: resets_at,
-                            credits,
-                            origin_node: self_node,
-                        },
-                        true,
-                        true,
-                    );
-                }
+            if let Some(anchor) = pl
+                .and_then(|p| p.get("rate_limits"))
+                .and_then(|rl| codex_anchor(rl, ev_t, &st.config.node_id))
+            {
+                st.record_anchor(anchor, true, true);
             }
             if let Some(lu) = pl
                 .and_then(|p| p.get("info"))
@@ -1178,29 +1181,251 @@ fn parse_agy_lines(
     }
 }
 
-/// Cross-platform official anchor probe (`agy usage --json`) with Anchor Lease deduplication!
 async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
-    let now_u = now_unix();
+    tokio::join!(
+        run_agy_anchor_probe(state.clone(), forced, generation),
+        run_codex_anchor_probe(state, forced, generation),
+    );
+}
+
+fn probe_enabled(st: &NodeState, generation: u64) -> bool {
+    !st.shutting_down && st.config_generation == generation && st.config.has_role(NodeRole::Probe)
+}
+
+/// Count one saved command when all pools served by that command have a lease.
+async fn official_probe_binary(
+    state: &RwLock<NodeState>,
+    binary: Option<PathBuf>,
+    pools: &[PoolCode],
+    forced: bool,
+    generation: u64,
+) -> Option<PathBuf> {
+    let exe = binary?;
+    let mut st = state.write().await;
+    if !probe_enabled(&st, generation) {
+        return None;
+    }
+    let now = now_unix();
+    if !forced
+        && pools
+            .iter()
+            .all(|&pool| st.has_fresh_anchor_lease(pool, now))
     {
-        let mut st = state.write().await;
-        if st.shutting_down
-            || st.config_generation != generation
-            || !st.config.has_role(NodeRole::Probe)
-        {
-            return;
+        st.probe_metrics.official_probes_skipped_by_lease += 1;
+        st.codec_stats.anchor_leases_saved += 1;
+        return None;
+    }
+    Some(exe)
+}
+
+async fn run_codex_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
+    let Some(exe) = official_probe_binary(
+        &state,
+        find_codex_binary(),
+        &[PoolCode::Codex],
+        forced,
+        generation,
+    )
+    .await
+    else {
+        return;
+    };
+    let started_at = now_unix();
+    if let Some(reply) = read_codex_limits(&exe).await {
+        apply_codex_official_result(&state, generation, started_at, &reply).await;
+    }
+}
+
+#[cfg(windows)]
+fn spawn_codex_in_job(
+    cmd: &mut tokio::process::Command,
+) -> Option<(tokio::process::Child, std::os::windows::io::OwnedHandle)> {
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+            Threading::{
+                GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+            },
+        },
+    };
+
+    // Each API below returns a new, non-inheritable handle. OwnedHandle calls CloseHandle
+    // on all exits, including when the async probe holding the job is cancelled.
+    unsafe fn owned(raw: HANDLE) -> Option<OwnedHandle> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return None;
         }
-        if !forced
-            && st.has_fresh_anchor_lease(PoolCode::Gemini, now_u)
-            && st.has_fresh_anchor_lease(PoolCode::Claude, now_u)
-        {
-            st.probe_metrics.official_probes_skipped_by_lease += 1;
-            st.codec_stats.anchor_leases_saved += 1;
-            return;
-        }
+        // SAFETY: the caller transfers unique ownership of a CloseHandle-compatible handle.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
-    let agy_bin = find_agy_binary();
-    let Some(exe) = agy_bin else {
+    // SAFETY: null attributes/name create a private job, and the typed limits
+    // buffer remains live for the synchronous SetInformationJobObject call.
+    let job = unsafe { owned(CreateJobObjectW(null(), null()))? };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return None;
+    }
+
+    // A running cmd wrapper could launch an untracked descendant before assignment.
+    // Fail closed with kill_on_drop if the suspended child cannot join the job.
+    let child = cmd
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()
+        .ok()?;
+    let pid = child.id()?;
+    // SAFETY: both handles are owned and live through assignment.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.raw_handle()?) } == 0 {
+        return None;
+    }
+
+    // Tokio retains the process handle only. Find the suspended startup thread
+    // and check its owner again after opening it to guard against thread ID reuse.
+    // SAFETY: the snapshot and thread handles are owned, and entry has the required size.
+    unsafe {
+        let snapshot = owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))?;
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = owned(OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                ))?;
+                if GetProcessIdOfThread(thread.as_raw_handle()) == pid
+                    && ResumeThread(thread.as_raw_handle()) == 1
+                {
+                    return Some((child, job));
+                }
+                return None;
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    None
+}
+
+async fn read_codex_limits(exe: &Path) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["app-server", "--listen", "stdio://"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    let (mut child, _job) = spawn_codex_in_job(&mut cmd)?;
+    #[cfg(not(windows))]
+    let mut child = cmd.kill_on_drop(true).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    // Give shutdown its own budget so a reply just before the deadline is retained.
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        request_codex_limits(&mut stdin, &mut stdout),
+    )
+    .await
+    .ok()?;
+    drop(stdin);
+    if !matches!(
+        tokio::time::timeout(Duration::from_millis(300), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        let _ = child.kill().await;
+    }
+    reply
+}
+
+async fn request_codex_limits(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::process::ChildStdout,
+) -> Option<Value> {
+    let requests = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "clientInfo":{"name":"quota-node","version":env!("CARGO_PKG_VERSION")}
+        }}),
+        serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}),
+    ];
+    for request in requests {
+        stdin.write_all(request.to_string().as_bytes()).await.ok()?;
+        stdin.write_all(b"\n").await.ok()?;
+    }
+    stdin.flush().await.ok()?;
+    // EOF can shut down the server while a request is in flight.
+    codex_limits_reply(stdout).await
+}
+
+async fn codex_limits_reply(stdout: impl tokio::io::AsyncRead + Unpin) -> Option<Value> {
+    let mut lines = BufReader::new(stdout.take(MAX_LINE as u64)).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(reply) = serde_json::from_str::<Value>(&line) {
+            if reply.get("id").and_then(Value::as_u64) == Some(2) {
+                return Some(reply);
+            }
+        }
+    }
+    None
+}
+
+async fn apply_codex_official_result(
+    state: &RwLock<NodeState>,
+    generation: u64,
+    started_at: f64,
+    reply: &Value,
+) {
+    let mut st = state.write().await;
+    if !probe_enabled(&st, generation)
+        || started_at < st.pools[PoolCode::Codex as usize].last_anchor_ts
+    {
+        return;
+    }
+    // An empty or short-only default can coexist with a valid named weekly limit.
+    let now = now_unix();
+    let anchor = ["/result/rateLimits", "/result/rateLimitsByLimitId/codex"]
+        .into_iter()
+        .find_map(|path| codex_anchor(reply.pointer(path)?, now, &st.config.node_id));
+    if let Some(anchor) = anchor {
+        st.probe_metrics.official_probes_run += 1;
+        st.record_anchor(anchor, true, true);
+    }
+}
+
+async fn run_agy_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
+    let Some(exe) = official_probe_binary(
+        &state,
+        find_agy_binary(),
+        &[PoolCode::Gemini, PoolCode::Claude],
+        forced,
+        generation,
+    )
+    .await
+    else {
         return;
     };
 
@@ -1215,6 +1440,7 @@ async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, 
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
+    let started_at = now_unix();
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
     let Ok(Ok(output)) = out else {
         return;
@@ -1225,10 +1451,15 @@ async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, 
     let Ok(root) = serde_json::from_slice::<Value>(&output.stdout) else {
         return;
     };
-    apply_official_result(&state, generation, &root).await;
+    apply_official_result(&state, generation, started_at, &root).await;
 }
 
-async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root: &Value) {
+async fn apply_official_result(
+    state: &RwLock<NodeState>,
+    generation: u64,
+    started_at: f64,
+    root: &Value,
+) {
     let groups = root
         .get("command")
         .and_then(|c| c.get("data"))
@@ -1273,58 +1504,46 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
         }
     }
 
-    let now_u2 = now_unix();
     let mut st = state.write().await;
-    if st.shutting_down
-        || st.config_generation != generation
-        || !st.config.has_role(NodeRole::Probe)
-    {
+    if !probe_enabled(&st, generation) {
         return;
     }
-    let self_node = st.config.node_id.clone();
-    st.probe_metrics.official_probes_run += 1;
-    if let Some((pct, rt_str, rt_sec)) = gem_w {
+    let now = now_unix();
+    let mut usable = false;
+    for (pool, weekly, window_5h_pct) in [
+        (PoolCode::Gemini, gem_w, gem_5h),
+        (PoolCode::Claude, cld_w, cld_5h),
+    ] {
+        let Some((pct, rt_str, rt_sec)) = weekly else {
+            continue;
+        };
+        if started_at < st.pools[pool as usize].last_anchor_ts {
+            continue;
+        }
+        usable = true;
+        let origin_node = st.config.node_id.clone();
         st.record_anchor(
             AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
                 source_version: None,
                 event_ordinal: 0,
-                ts_sec: now_u2,
-                pool: PoolCode::Gemini,
+                ts_sec: now,
+                pool,
                 rem_pct: pct,
                 server_rem_int: None,
-                window_5h_pct: gem_5h,
+                window_5h_pct,
                 reset_time: rt_str,
                 reset_ts_sec: rt_sec,
                 credits: None,
-                origin_node: self_node.clone(),
+                origin_node,
             },
             true,
             true,
         );
     }
-    if let Some((pct, rt_str, rt_sec)) = cld_w {
-        st.record_anchor(
-            AnchorRecord {
-                relay_ttl: None,
-                floor_only: false,
-                source_version: None,
-                event_ordinal: 0,
-                ts_sec: now_u2,
-                pool: PoolCode::Claude,
-                rem_pct: pct,
-                server_rem_int: None,
-                window_5h_pct: cld_5h,
-                reset_time: rt_str,
-                reset_ts_sec: rt_sec,
-                credits: None,
-                origin_node: self_node,
-            },
-            true,
-            true,
-        );
-    }
+    // Count one usable weekly response per command, even when AGY serves both pools.
+    st.probe_metrics.official_probes_run += u64::from(usable);
 }
 
 fn agy_flight_id(path: &std::path::Path) -> String {
@@ -1846,13 +2065,246 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_codex_outranks_earlier_path_wrappers() {
+        let dir = crate::regression::TestDir::new();
+        let npm = dir.0.join("npm");
+        let mut dirs = vec![dir.0.clone()];
+        add_npm_codex_dirs(&mut dirs, &npm);
+        let wrapper = dir.0.join("codex.cmd");
+        fs::write(&wrapper, "").unwrap();
+        assert_eq!(codex_in_dirs(&dirs).as_ref(), Some(&wrapper));
+        for (pkg, bin) in [
+            ("codex", "codex"),
+            ("codex-win32-x64", "codex"),
+            ("codex/node_modules/@openai/codex-win32-x64", "bin"),
+        ] {
+            let native = npm
+                .join("node_modules/@openai")
+                .join(pkg)
+                .join("vendor/x86_64-pc-windows-msvc")
+                .join(bin)
+                .join("codex.exe");
+            fs::create_dir_all(native.parent().unwrap()).unwrap();
+            fs::write(&native, "").unwrap();
+            assert_eq!(codex_in_dirs(&dirs).as_ref(), Some(&native));
+            fs::remove_file(native).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn closing_codex_job_terminates_descendants_holding_stdio() {
+        let dir = crate::regression::TestDir::new();
+        let wrapper = dir.0.join("codex.cmd");
+        // The nested shell holds stdout and waits for stdin even if its parent dies.
+        fs::write(
+            &wrapper,
+            "@echo off\r\ncmd /d /c \"echo ready& set /p line=\"\r\n",
+        )
+        .unwrap();
+        let mut cmd = tokio::process::Command::new(wrapper);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let (mut child, job) = spawn_codex_in_job(&mut cmd).unwrap();
+        let _stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+            child.kill().await.unwrap();
+            // Killing only the wrapper leaves the descendant's pipe open.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), lines.next_line())
+                    .await
+                    .is_err()
+            );
+            drop(job);
+            assert_eq!(lines.next_line().await.unwrap(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_wrapper_gets_eof_and_can_exit_after_reply() {
+        let dir = crate::regression::TestDir::new();
+        let wrapper = dir.0.join("codex.cmd");
+        fs::write(
+            &wrapper,
+            concat!(
+                "@echo off\r\n",
+                "echo {\"id\":1}\r\n",
+                "echo {\"id\":2,\"result\":{}}\r\n",
+                "more >nul\r\n",
+                "echo done>\"%~dp0done\"\r\n",
+            ),
+        )
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), read_codex_limits(&wrapper))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["id"], 2);
+        assert!(dir.0.join("done").is_file());
+    }
+
+    #[tokio::test]
+    async fn delayed_official_replies_skip_only_pools_with_newer_anchors() {
+        use serde_json::json;
+        let dir = crate::regression::TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let codex = |used| json!({"result":{"rateLimits":{"primary":{"usedPercent":used}}}});
+        let agy = |gem, claude: Option<f64>| {
+            json!({"command":{"data":{"groups":[{"buckets":[
+                {"id":"gemini-weekly","remaining_fraction":gem},
+                {"id":"3p-weekly","remaining_fraction":claude}
+            ]}]}}})
+        };
+        let early = now_unix() - 1.0;
+        apply_codex_official_result(&state, 1, now_unix(), &codex(20)).await;
+        apply_official_result(&state, 1, now_unix(), &agy(0.75, None)).await;
+        apply_codex_official_result(&state, 1, early, &codex(90)).await;
+        apply_official_result(&state, 1, early, &agy(0.1, Some(0.5))).await;
+
+        let st = state.read().await;
+        assert_eq!(st.persisted_anchors.len(), 3);
+        assert_eq!(st.pools[PoolCode::Codex as usize].rem_pct, Some(80.0));
+        assert_eq!(st.pools[PoolCode::Gemini as usize].rem_pct, Some(75.0));
+        assert_eq!(st.pools[PoolCode::Claude as usize].rem_pct, Some(50.0));
+        let started_at = st.pools[PoolCode::Codex as usize].last_anchor_ts;
+        drop(st);
+
+        apply_codex_official_result(&state, 1, started_at, &codex(35)).await;
+        apply_official_result(&state, 1, now_unix(), &agy(0.5, Some(0.25))).await;
+        let st = state.read().await;
+        assert_eq!(st.pools[PoolCode::Codex as usize].rem_pct, Some(65.0));
+        assert_eq!(st.pools[PoolCode::Gemini as usize].rem_pct, Some(50.0));
+        assert_eq!(st.pools[PoolCode::Claude as usize].rem_pct, Some(25.0));
+        assert_eq!(st.probe_metrics.official_probes_run, 5);
+    }
+
+    #[tokio::test]
+    async fn only_usable_weekly_replies_count_and_named_limits_can_supply_them() {
+        use serde_json::json;
+        for default in [
+            json!({}),
+            json!({"primary":{"usedPercent":10,"windowDurationMins":300}}),
+        ] {
+            let dir = crate::regression::TestDir::new();
+            let state = RwLock::new(dir.boot());
+            let mut reply = json!({"result":{"rateLimits":default}});
+            apply_codex_official_result(&state, 1, now_unix(), &reply).await;
+            let empty = json!({"command":{"data":{"groups":[]}}});
+            apply_official_result(&state, 1, now_unix(), &empty).await;
+            assert_eq!(state.read().await.probe_metrics.official_probes_run, 0);
+
+            reply["result"]["rateLimitsByLimitId"] = json!({"codex":{
+                "secondary":{"usedPercent":35,"windowDurationMins":10080}
+            }});
+            apply_codex_official_result(&state, 1, now_unix(), &reply).await;
+            let st = state.read().await;
+            assert_eq!(st.pools[PoolCode::Codex as usize].rem_pct, Some(65.0));
+            assert_eq!(st.probe_metrics.official_probes_run, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_app_server_reads_weekly_limits_and_optional_short_window() {
+        use serde_json::json;
+        for fallback in [false, true] {
+            let dir = crate::regression::TestDir::new();
+            let state = RwLock::new(dir.boot());
+            let mut limits = json!({
+                "primary": {"usedPercent": 32.25, "windowDurationMins": 10080, "resetsAt": 1798322341},
+                "credits": {"balance": "2.5"}
+            });
+            let result = if fallback {
+                limits["credits"]["balance"] = json!(2.5);
+                json!({"rateLimitsByLimitId":{"codex":limits}})
+            } else {
+                limits["secondary"] = json!({"usedPercent":17.5, "windowDurationMins":300});
+                json!({"rateLimits":limits})
+            };
+            let response = json!({"id":2,"result":result});
+            let stream = format!(
+                "{{\"id\":1,\"result\":{{}}}}\n{{\"method\":\"remoteControl/status/changed\"}}\n{response}\n"
+            );
+            let reply = codex_limits_reply(stream.as_bytes()).await.unwrap();
+            apply_codex_official_result(&state, 1, now_unix(), &reply).await;
+            let st = state.read().await;
+            assert_eq!(st.probe_metrics.official_probes_run, 1);
+            assert_eq!(st.persisted_anchors.len(), 1);
+            let g = &st.pools[PoolCode::Codex as usize];
+            assert_eq!(g.rem_pct, Some(67.75));
+            assert_eq!(g.server_rem_int, Some(68.0));
+            assert_eq!(g.window_5h_pct, (!fallback).then_some(82.5));
+            assert_eq!(g.credits, Some(2.5));
+            assert_eq!(g.reset_ts_sec, 1798322341);
+            assert!(g.reset_time.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_codex_reply_cannot_update_a_new_probe_generation() {
+        let dir = crate::regression::TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let reply = serde_json::json!({"id":2,"result":{"rateLimits":{
+            "primary":{"usedPercent":20,"windowDurationMins":10080}
+        }}});
+        let mut st = state.write().await;
+        let pending = apply_codex_official_result(&state, st.config_generation, now_unix(), &reply);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        st.config_generation += 1;
+        drop(st);
+        pending.await;
+        let st = state.read().await;
+        assert!(st.persisted_anchors.is_empty());
+        assert_eq!(st.probe_metrics.official_probes_run, 0);
+    }
+
+    #[tokio::test]
+    async fn leases_cover_commands_independently_unless_forced() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let agy = [PoolCode::Gemini, PoolCode::Claude];
+        let codex = [PoolCode::Codex];
+        for pool in [PoolCode::Gemini, PoolCode::Codex] {
+            let gauge = &mut st.pools[pool as usize];
+            gauge.last_anchor_ts = now_unix();
+            gauge.last_anchor_origin = "peer".into();
+        }
+        let state = RwLock::new(st);
+        let present = Some(std::env::current_exe().unwrap());
+        assert!(official_probe_binary(&state, None, &codex, false, 1)
+            .await
+            .is_none());
+        assert!(
+            official_probe_binary(&state, present.clone(), &agy, false, 1)
+                .await
+                .is_some()
+        );
+        assert!(
+            official_probe_binary(&state, present.clone(), &codex, false, 1)
+                .await
+                .is_none()
+        );
+        assert!(official_probe_binary(&state, present, &codex, true, 1)
+            .await
+            .is_some());
+        let st = state.read().await;
+        assert_eq!(st.probe_metrics.official_probes_skipped_by_lease, 1);
+        assert_eq!(st.codec_stats.anchor_leases_saved, 1);
+    }
+
     #[tokio::test]
     async fn obsolete_official_result_is_discarded_after_reactivation() {
         let dir = crate::regression::TestDir::new();
         let state = RwLock::new(dir.boot());
         let output = serde_json::json!({"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5}]}]}}});
         let mut st = state.write().await;
-        let pending = apply_official_result(&state, st.config_generation, &output);
+        let pending = apply_official_result(&state, st.config_generation, now_unix(), &output);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         st.config.roles.clear();
@@ -1862,7 +2314,7 @@ mod tests {
         drop(st);
         pending.await;
         assert!(state.read().await.persisted_anchors.is_empty());
-        apply_official_result(&state, 3, &output).await;
+        apply_official_result(&state, 3, now_unix(), &output).await;
         assert_eq!(state.read().await.persisted_anchors.len(), 1);
     }
 
@@ -2238,6 +2690,53 @@ mod tests {
         assert_eq!(l3, vec![r#"{"type":"second","ok":true}"#]);
         assert!(pending.pending.is_empty());
     }
+}
+
+fn find_codex_binary() -> Option<PathBuf> {
+    let mut dirs: Vec<_> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        add_npm_codex_dirs(&mut dirs, &PathBuf::from(appdata).join("npm"));
+    }
+    let home = home_dir();
+    if !home.as_os_str().is_empty() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    #[cfg(unix)]
+    dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
+    codex_in_dirs(&dirs)
+}
+
+#[cfg(windows)]
+fn add_npm_codex_dirs(dirs: &mut Vec<PathBuf>, npm: &Path) {
+    dirs.push(npm.to_owned());
+    let packages = npm.join("node_modules/@openai");
+    for package in [
+        "codex",
+        "codex-win32-x64",
+        "codex/node_modules/@openai/codex-win32-x64",
+    ] {
+        let vendor = packages.join(package).join("vendor/x86_64-pc-windows-msvc");
+        dirs.extend([vendor.join("codex"), vendor.join("bin")]);
+    }
+}
+
+fn codex_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names = ["codex.exe", "codex.cmd", "codex.bat"];
+    #[cfg(not(windows))]
+    let names = ["codex"];
+
+    names.into_iter().find_map(|name| {
+        dirs.iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
 }
 
 fn find_agy_binary() -> Option<PathBuf> {

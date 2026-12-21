@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
 import { useI18n } from "../i18n";
 import { resolveModelAlias } from "../modelAliases";
+import { buildCodexStepPoints, buildContinuousCodexSeries, isSeriesBreak } from "../chartSeries";
 
 export type AxisMode = "reset_split" | "reset_align" | "unified";
 export type ViewMode = "buckets" | "overlay";
@@ -10,6 +11,8 @@ export type BucketDensity = "ultra" | "fine" | "std";
 export interface PoolMeta {
   name: string;
   remPct: number | null;
+  serverRemInt?: number | null;
+  lastAnchorTs?: number | null;
   ratePctPerH: number;
   resetUnix: number | null;
 }
@@ -388,7 +391,8 @@ function sliceForWindow(
 function buildContinuousPath(
   pts: Array<{ t: number; v: number }>,
   toX: (t: number) => number,
-  toY: (v: number) => number
+  toY: (v: number) => number,
+  codex = false
 ): string {
   if (pts.length < 2) return "";
   const cmds: string[] = [];
@@ -403,7 +407,7 @@ function buildContinuousPath(
     const prev = pts[i - 1];
     const dt = p.t - prev.t;
     const dv = p.v - prev.v;
-    if (dv > 5.0 || dt > 4500 || (dt < 120 && dv < -4.0)) {
+    if (isSeriesBreak(dt, dv, codex)) {
       cmds.push(`M${x.toFixed(1)},${y.toFixed(1)}`);
     } else {
       cmds.push(`L${x.toFixed(1)},${y.toFixed(1)}`);
@@ -416,7 +420,8 @@ function buildColoredSegments(
   pts: Array<{ t: number; v: number }>,
   buckets: AggregatedBucket[],
   maxConc: number,
-  baseColor: string
+  baseColor: string,
+  codex: boolean
 ): Array<{ color: string; pts: Array<{ t: number; v: number }> }> {
   if (pts.length < 2) return [];
   const runs: Array<{ color: string; pts: Array<{ t: number; v: number }> }> = [];
@@ -426,7 +431,7 @@ function buildColoredSegments(
     const cur = pts[i];
     const dt = cur.t - prev.t;
     const dv = cur.v - prev.v;
-    if (dv > 5.0 || dt > 4500 || (dt < 120 && dv < -4.0)) {
+    if (isSeriesBreak(dt, dv, codex)) {
       continue;
     }
     const midT = 0.5 * (prev.t + cur.t);
@@ -453,34 +458,10 @@ function buildStaircasePath(
   toY: (v: number) => number
 ): string {
   if (pts.length < 2) return "";
-  const merged: Array<{ t0: number; t1: number; v: number }> = [];
-  for (const p of pts) {
-    const last = merged[merged.length - 1];
-    if (last && Math.abs(last.v - p.v) < 0.01 && p.t - last.t1 <= 4500) {
-      last.t1 = p.t;
-    } else {
-      merged.push({ t0: p.t, t1: p.t, v: p.v });
-    }
-  }
-  const cmds: string[] = [];
-  for (let i = 0; i < merged.length; i++) {
-    const run = merged[i];
-    const x0 = toX(run.t0);
-    const x1 = toX(run.t1);
-    const y = toY(run.v);
-    if (i === 0) {
-      cmds.push(`M${x0.toFixed(1)},${y.toFixed(1)}`);
-      if (x1 > x0 + 0.2) cmds.push(`H${x1.toFixed(1)}`);
-      continue;
-    }
-    const prev = merged[i - 1];
-    if (run.v - prev.v > 5.0 || run.t0 - prev.t1 > 4500) {
-      cmds.push(`M${x0.toFixed(1)},${y.toFixed(1)}`);
-    } else {
-      cmds.push(`H${x0.toFixed(1)}`);
-      cmds.push(`V${y.toFixed(1)}`);
-    }
-    if (x1 > x0 + 0.2) cmds.push(`H${x1.toFixed(1)}`);
+  const cmds = [`M${toX(pts[0].t).toFixed(1)},${toY(pts[0].v).toFixed(1)}`];
+  for (let i = 1; i < pts.length; i++) {
+    cmds.push(`H${toX(pts[i].t).toFixed(1)}`);
+    if (pts[i].v !== pts[i - 1].v) cmds.push(`V${toY(pts[i].v).toFixed(1)}`);
   }
   return cmds.join(" ");
 }
@@ -516,7 +497,8 @@ function nearestVal(pts: Array<{ t: number; v: number }>, targetT: number): numb
   let hi = pts.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (pts[mid].t < targetT) lo = mid + 1;
+    // At a vertical snap, the last point at this timestamp is the confirmed value.
+    if (pts[mid].t <= targetT) lo = mid + 1;
     else hi = mid;
   }
   if (lo > 0 && Math.abs(pts[lo - 1].t - targetT) < Math.abs(pts[lo].t - targetT)) {
@@ -581,20 +563,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   }, []);
 
   // Pre-clean full series once per series update
-  const cleanCodex = useMemo(
-    () =>
-      series
-        .filter((p) => typeof p.codexSmoothPct === "number" && Number.isFinite(p.codexSmoothPct))
-        .map((p) => ({ t: p.t, v: p.codexSmoothPct! })),
-    [series]
-  );
-  const cleanCodexStep = useMemo(
-    () =>
-      series
-        .filter((p) => typeof p.codexServerPct === "number" && Number.isFinite(p.codexServerPct))
-        .map((p) => ({ t: p.t, v: p.codexServerPct! })),
-    [series]
-  );
+  const cleanCodex = useMemo(() => buildContinuousCodexSeries(series), [series]);
   const cleanGemini = useMemo(
     () => smoothHighPrecisionSeries(series, (p) => p.geminiWeeklyPct),
     [series]
@@ -637,8 +606,16 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     [cleanCodex, domains.codex, nowUnix, pools.codex.remPct]
   );
   const codexStepPts = useMemo(
-    () => sliceForWindow(cleanCodexStep, domains.codex.from, domains.codex.to, nowUnix, null),
-    [cleanCodexStep, domains.codex, nowUnix]
+    () =>
+      buildCodexStepPoints(
+        series,
+        domains.codex.from,
+        domains.codex.to,
+        nowUnix,
+        pools.codex.serverRemInt,
+        pools.codex.lastAnchorTs
+      ),
+    [series, domains.codex, nowUnix, pools.codex.serverRemInt, pools.codex.lastAnchorTs]
   );
   const geminiPts = useMemo(
     () => sliceForWindow(cleanGemini, domains.gemini.from, domains.gemini.to, nowUnix, pools.gemini.remPct),
@@ -845,9 +822,9 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
 
   // Overlay mode domain
   const overlayDomain = useMemo(() => {
-    const all = [...codexPts, ...geminiPts, ...claudePts];
+    const all = [...codexPts, ...codexStepPts, ...geminiPts, ...claudePts];
     return computeYDomain(all, autoZoom);
-  }, [codexPts, geminiPts, claudePts, autoZoom]);
+  }, [codexPts, codexStepPts, geminiPts, claudePts, autoZoom]);
 
   const tooltipData = useMemo(() => {
     if (!hoverInfo) return null;
@@ -875,7 +852,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     return { items, anchorX, primaryT: hoverInfo.t, relSecLeft: hoverInfo.relSecLeft };
   }, [hoverInfo, lanes, axisMode, nowUnix, padL, plotW]);
 
-  const noData = codexPts.length < 2 && geminiPts.length < 2 && claudePts.length < 2;
+  const noData = [codexPts, codexStepPts, geminiPts, claudePts].every((pts) => pts.length < 2);
 
   return (
     <div ref={hostRef} className="relative flex-1 min-h-[260px] w-full">
@@ -902,7 +879,10 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
             {viewMode === "buckets" ? (
               <>
                 {lanes.map((lane, laneIdx) => {
-                  const dom = computeYDomain(lane.pts, autoZoom);
+                  const dom = computeYDomain(
+                    lane.stepPts.length ? lane.pts.concat(lane.stepPts) : lane.pts,
+                    autoZoom
+                  );
                   const toY = (v: number) =>
                     lane.plotY0 +
                     (1 -
@@ -914,7 +894,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                     lane.pts,
                     lane.bk.buckets,
                     sharedMaxConc,
-                    lane.color
+                    lane.color,
+                    lane.id === "codex"
                   );
                   const stepPath =
                     lane.stepPts.length >= 2
@@ -1189,7 +1170,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                           d={stepPath}
                           fill="none"
                           stroke="#7FC3EC"
-                          strokeOpacity={0.42}
+                          strokeOpacity={0.32}
                           strokeWidth={1.15}
                           strokeDasharray="3.5 2.5"
                         />
@@ -1382,8 +1363,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       d={buildStaircasePath(codexStepPts, lanes[0].toX, toY)}
                       fill="none"
                       stroke="#7FC3EC"
-                      strokeOpacity={0.42}
-                      strokeWidth={1.2}
+                      strokeOpacity={0.32}
+                      strokeWidth={1.15}
                       strokeDasharray="4 3"
                     />
                     {show5h && (
@@ -1415,7 +1396,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       strokeLinecap="round"
                     />
                     <path
-                      d={buildContinuousPath(codexPts, lanes[0].toX, toY)}
+                      d={buildContinuousPath(codexPts, lanes[0].toX, toY, true)}
                       fill="none"
                       stroke="#4EA8DE"
                       strokeWidth={2.2}

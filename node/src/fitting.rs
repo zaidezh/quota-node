@@ -706,9 +706,11 @@ impl ConsensusFitter {
         if delta_server_ubp <= 0 {
             return (0, rollback);
         }
+        const TRAINING_CUTOFF_KTOK: f64 = 0.01;
         let mut pred_total_ubp = 0.0f64;
         let mut norm_sq = 0.0f64;
         let mut total_ktok = 0.0;
+        let mut has_prior = false;
         let mut has_calibrating = false;
         let mut models: Vec<_> = model_ktok.iter().collect();
         models.sort_by_key(|(name, _)| *name);
@@ -720,24 +722,30 @@ impl ConsensusFitter {
             }
             let prof = self.get_or_create(m, pool);
             total_ktok += ktok;
-            has_calibrating |= matches!(prof.status.as_str(), "prior" | "calibrating");
+            if ktok > TRAINING_CUTOFF_KTOK {
+                has_prior |= prof.status == "prior";
+                has_calibrating |= prof.status == "calibrating";
+            }
             pred_total_ubp += (prof.kappa_ubp_per_ktok as f64) * ktok;
             norm_sq += ktok * ktok;
             // Every prediction term can leak the target, even below the training cutoff.
             if prof.calibrated_until_ts_ds >= anchor_ts_ds {
                 contaminated_for_oos = true;
-            } else if ktok > 0.01 {
+            } else if ktok > TRAINING_CUTOFF_KTOK {
                 pending.push((m, ktok));
             }
         }
 
-        let pure_cloud = total_ktok <= 0.01;
+        let pure_cloud = total_ktok <= TRAINING_CUTOFF_KTOK;
         if !pure_cloud && pending.is_empty() {
             return (0, rollback);
         }
         let oos_err = pred_total_ubp - delta_server_ubp as f64;
         let err_ubp = -oos_err;
+        // A cold contributor must not relax the gate for a calibrating model.
         let (excess, ratio) = if has_calibrating {
+            (50_000.0, 2.5)
+        } else if has_prior {
             (100_000.0, 4.0)
         } else {
             (35_000.0, 1.85)
@@ -775,7 +783,7 @@ impl ConsensusFitter {
                 stats.explained_server_drop_ubp.saturating_add(explained);
             stats.record(error, drop, permille);
         }
-        // Report the full residual, but limit how much a settled curve learns from cloud burn.
+        // Report the full residual, but protect every curve with calibration history.
         const CLOUD_THRESHOLD: f64 = 15_000.0;
         let cloud_residual = err_ubp.max(0.0);
         let cloud_out = if cloud_residual > CLOUD_THRESHOLD {
@@ -806,7 +814,7 @@ impl ConsensusFitter {
             prof.calibrated_until_ts_ds = anchor_ts_ds;
             prof.calibration_provisional = provisional;
             let settled = !matches!(prof.status.as_str(), "prior" | "calibrating");
-            let model_err_ubp = if settled && cloud_out > 0 {
+            let model_err_ubp = if prof.status != "prior" && cloud_out > 0 {
                 err_ubp.min(CLOUD_THRESHOLD)
             } else {
                 err_ubp
@@ -969,6 +977,66 @@ mod tests {
             }
         }
         assert_eq!(f.anchor_validation[0].abs_err_sum_ubp, 0);
+    }
+
+    #[test]
+    fn calibrating_codex_rejects_hidden_burn_and_caps_smaller_residuals() {
+        let mut f = ConsensusFitter::default();
+        let pool = PoolCode::Codex;
+        f.get_or_create("gpt-5", pool).kappa_ubp_per_ktok = 100;
+        let usage = HashMap::from([("gpt-5".into(), 300.0)]);
+        f.reconcile_causal_window(pool, &usage, 30_000, 1, "local", false);
+        let before = f.profiles["gpt-5"].clone();
+        assert_eq!(before.status, "calibrating");
+
+        // A 1% drop contains only 0.30% linked usage.
+        let (cloud, fit) = f.reconcile_causal_window(pool, &usage, 100_000, 2, "local", false);
+        assert_eq!(cloud, 70_000);
+        assert!(fit.rejected);
+        assert_eq!(f.dirty_windows_rejected, 1);
+        assert_eq!(f.profiles["gpt-5"], before);
+
+        let tiny = HashMap::from([("gpt-5".into(), 0.01)]);
+        let (cloud, fit) = f.reconcile_causal_window(pool, &tiny, 100_000, 3, "local", false);
+        assert_eq!(cloud, 100_000);
+        assert!(fit.models.is_empty());
+        assert_eq!(f.profiles["gpt-5"], before);
+
+        // Report 0.30% cloud, but project at most 0.15% onto the curve.
+        let (cloud, _) = f.reconcile_causal_window(pool, &usage, 60_000, 4, "local", false);
+        assert_eq!(cloud, 30_000);
+        assert_eq!(f.profiles["gpt-5"].kappa_ubp_per_ktok, 117);
+    }
+
+    #[test]
+    fn sub_cutoff_models_cannot_relax_verified_gate_and_rejection_rolls_back() {
+        let pool = PoolCode::Codex;
+        let mut f = ConsensusFitter::default();
+        for (name, windows) in [("cold", 0), ("learning", 1), ("settled", 3)] {
+            f.get_or_create(name, pool).kappa_ubp_per_ktok = 100;
+            let usage = HashMap::from([(name.to_owned(), 100.0)]);
+            for tick in 1..=windows {
+                f.reconcile_causal_window(pool, &usage, 10_000, tick, "local", false);
+            }
+        }
+        assert_eq!(f.profiles["cold"].status, "prior");
+        assert_eq!(f.profiles["learning"].status, "calibrating");
+        assert_eq!(f.profiles["settled"].status, "verified");
+        let before = f.clone();
+        let usage = HashMap::from([
+            ("cold".into(), 0.01),
+            ("learning".into(), 0.009),
+            ("settled".into(), 100.0),
+        ]);
+        // Both tiny terms count in the prediction. Only the verified gate rejects this drop.
+        let (cloud, rollback) = f.reconcile_causal_window(pool, &usage, 50_000, 4, "local", false);
+        assert_eq!(cloud, 39_998);
+        assert!(rollback.rejected);
+        assert_eq!(f.dirty_windows_rejected, 1);
+        assert_eq!(f.anchor_validation[pool as usize].rejected_windows, 1);
+        assert_eq!(f.profiles, before.profiles);
+        rollback.restore(&mut f, pool, "local", 4);
+        assert_eq!(f, before);
     }
 
     #[test]

@@ -1134,6 +1134,8 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   codex: {
                     name: snapshot.accounts[0]?.name || config.openaiName,
                     remPct: codexPool?.remPct ?? null,
+                    serverRemInt: codexPool?.subIntPct ?? null,
+                    lastAnchorTs: codexPool?.lastAnchorTs ?? null,
                     ratePctPerH: pickRate(codexPool),
                     resetUnix: parseResetU(codexPool),
                   },
