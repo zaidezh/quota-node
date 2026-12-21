@@ -132,6 +132,11 @@ export interface I18nDict {
   predictiveResidual: string;
   fixedPointSync: string;
   monthlyBudget: string;
+  actualMtd: string;
+  projected: string;
+  budgetCoalesce: string;
+  budgetThrottled: string;
+  budgetHardCap: string;
   headerInclusive: string;
   noBudgetLinks: string;
   // Models Tab
@@ -279,7 +284,7 @@ const ZH: I18nDict = {
   colProfile: "档位",
   colRtt: "延迟",
   colTopics: "主题",
-  colEstCap: "月估 / 上限",
+  colEstCap: "本月已用 · 预计 / 上限",
   colAction: "操作",
   phPeerName: "节点名称",
   phEndpoint: "主机 / IP:端口 / WSS",
@@ -296,6 +301,11 @@ const ZH: I18nDict = {
   predictiveResidual: "预测残差 |ε| (bp)",
   fixedPointSync: "定点同步",
   monthlyBudget: "月流量看门狗",
+  actualMtd: "本月已用",
+  projected: "预计全月",
+  budgetCoalesce: "合并发送",
+  budgetThrottled: "限流",
+  budgetHardCap: "硬上限",
   headerInclusive: "含 L3/L4 包头",
   noBudgetLinks: "暂无链路预算",
   stepBurnCurve: "步内消耗曲线",
@@ -459,7 +469,7 @@ const EN: I18nDict = {
   colProfile: "PROFILE",
   colRtt: "RTT",
   colTopics: "TOPICS",
-  colEstCap: "EST / CAP",
+  colEstCap: "ACTUAL MTD · PROJECTED / CAP",
   colAction: "ACT",
   phPeerName: "PEER NAME",
   phEndpoint: "HOST / IP:PORT / WSS",
@@ -476,6 +486,11 @@ const EN: I18nDict = {
   predictiveResidual: "PREDICTIVE RESIDUAL |ε| (bp)",
   fixedPointSync: "FIXED-POINT SYNC",
   monthlyBudget: "MONTHLY BUDGET",
+  actualMtd: "Actual MTD",
+  projected: "Projected",
+  budgetCoalesce: "COALESCE",
+  budgetThrottled: "THROTTLED",
+  budgetHardCap: "HARD CAP",
   headerInclusive: "L3/L4 HEADER-INCLUSIVE",
   noBudgetLinks: "NO BUDGET LINKS",
   stepBurnCurve: "STEP BURN CURVE",

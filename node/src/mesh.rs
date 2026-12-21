@@ -15,7 +15,7 @@ use crate::codec::{
 };
 use crate::config::{LinkConfig, LinkTransport, SyncProfile, SyncTopic};
 use crate::fitting::UBP_PER_BP;
-use crate::state::{ActiveFlight, LinkLiveStats, NodeState};
+use crate::state::{ActiveFlight, BudgetTier, LinkLiveStats, NodeState};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -30,7 +30,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 const L3_L4_OVERHEAD_UDP: u64 = 64;
 const L3_L4_OVERHEAD_TCP: u64 = 52;
-const SECONDS_PER_MONTH: f64 = 30.0 * 86400.0;
 
 fn now_unix() -> f64 {
     SystemTime::now()
@@ -103,17 +102,8 @@ fn account_tx(
         link.tx_packets = link.tx_packets.saturating_add(1);
         link.tx_wire_bytes = link.tx_wire_bytes.saturating_add(wire_bytes);
         link.tx_header_bytes = link.tx_header_bytes.saturating_add(header_bytes);
-        update_monthly_budget(link, state.boot_unix, now_unix());
+        state.record_traffic(link_id, now_unix(), true, wire_bytes, header_bytes);
     }
-}
-
-fn update_monthly_budget(ls: &mut LinkLiveStats, boot_unix: f64, now_u: f64) {
-    let elapsed = (now_u - boot_unix).max(60.0);
-    let overhead = u128::from(ls.tx_header_bytes) + u128::from(ls.rx_header_bytes);
-    let total_bytes = u128::from(ls.tx_wire_bytes) + u128::from(ls.rx_wire_bytes) + overhead;
-    let est_mb = (total_bytes as f64 / (1024.0 * 1024.0)) * (SECONDS_PER_MONTH / elapsed);
-    ls.monthly_est_mb = est_mb;
-    ls.budget_throttled = ls.monthly_cap_mb > 0.0 && est_mb >= ls.monthly_cap_mb * 0.85;
 }
 
 /// Core Mesh Supervisor: drains `state.outbound_queue` into broadcast bus, runs UDP listeners & link workers
@@ -145,12 +135,14 @@ pub async fn run_mesh_supervisor(
         });
     }
 
-    // 1B. Periodic LinkDigest cluster gossip (every 30s -> enables full Node A <-> Node B transfer matrix!)
+    // Sample every 30s. Ignore small RTT jitter and the gossip traffic itself.
     {
         let st = state.clone();
         let tx = relay_tx.clone();
         workers.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(30));
+            let mut previous = Vec::new();
+            let mut last_digest = Instant::now();
             iv.tick().await;
             loop {
                 iv.tick().await;
@@ -176,7 +168,7 @@ pub async fn run_mesh_supervisor(
                             transport_code: transport_to_code(
                                 &format!("{:?}", lk.transport).to_lowercase(),
                             ),
-                            online: st_opt.map(|s| s.online && age < 120.0).unwrap_or(false),
+                            online: st_opt.map(|s| s.online && age < 150.0).unwrap_or(false),
                             rtt_x10_ms: st_opt
                                 .and_then(|s| s.rtt_ms)
                                 .map(|r| (r * 10.0).round().max(0.0) as u32)
@@ -191,9 +183,11 @@ pub async fn run_mesh_supervisor(
                             monthly_cap_x10_mb: (lk.monthly_cap_mb * 10.0).round().max(0.0) as u64,
                         });
                     }
-                    if edges.is_empty() {
+                    if edges.is_empty() || !digest_due(&previous, &edges, last_digest.elapsed()) {
                         None
                     } else {
+                        previous.clone_from(&edges);
+                        last_digest = Instant::now();
                         let seq = g.next_seq();
                         let inc = g.incarnation;
                         Some(MeshEnvelope {
@@ -545,7 +539,6 @@ pub async fn handle_inbound_envelope(
             }
         }
 
-        let boot_u = g.boot_unix;
         let ls = g
             .link_stats
             .entry(source_link_id.to_string())
@@ -570,7 +563,13 @@ pub async fn handle_inbound_envelope(
             ls.last_seen_unix = now_u;
             update_link_flights(ls, env);
         }
-        update_monthly_budget(ls, boot_u, now_u);
+        g.record_traffic(
+            source_link_id,
+            now_u,
+            false,
+            wire_bytes,
+            if count_packet { header_overhead } else { 0 },
+        );
     }
 
     if should_relay {
@@ -700,7 +699,6 @@ pub async fn ingest_legacy_json_frame(
         }
     }
 
-    let boot_u = g.boot_unix;
     let ls = g
         .link_stats
         .entry(peer_id.clone())
@@ -721,7 +719,13 @@ pub async fn ingest_legacy_json_frame(
     ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_TCP);
     ls.active_flights = fl_cnt;
     ls.models = model_names.join(",");
-    update_monthly_budget(ls, boot_u, now_u);
+    g.record_traffic(
+        &peer_id,
+        now_u,
+        false,
+        raw_json.len() as u64,
+        L3_L4_OVERHEAD_TCP,
+    );
 
     g.config.peer_sync_mode.clone()
 }
@@ -750,41 +754,205 @@ fn consume_echo(pending: &mut u64, echo: u64) -> bool {
     true
 }
 
-fn heartbeat_interval(profile: &SyncProfile, throttled: bool, idle: bool) -> Duration {
-    let base_sec = match profile {
+fn topology_changed(old: &[LinkDigestEntry], new: &[LinkDigestEntry]) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(a, b)| {
+            a.peer_name != b.peer_name
+                || a.transport_code != b.transport_code
+                || a.online != b.online
+        })
+}
+
+fn digest_due(old: &[LinkDigestEntry], new: &[LinkDigestEntry], age: Duration) -> bool {
+    age >= Duration::from_secs(120)
+        || topology_changed(old, new)
+        || old.iter().zip(new).any(|(a, b)| {
+            a.rtt_x10_ms.abs_diff(b.rtt_x10_ms) >= 100.max(a.rtt_x10_ms / 4)
+                || a.tx_bytes
+                    .abs_diff(b.tx_bytes)
+                    .saturating_add(a.rx_bytes.abs_diff(b.rx_bytes))
+                    >= 4096
+                || a.monthly_cap_x10_mb != b.monthly_cap_x10_mb
+        })
+}
+
+fn heartbeat_interval(profile: &SyncProfile, tier: BudgetTier, idle: bool) -> Duration {
+    let base = match profile {
         SyncProfile::Turbo => 2,
-        SyncProfile::LowBw => {
-            if idle {
-                60
-            } else {
-                30
-            }
-        }
-        SyncProfile::Eco => 90,
+        SyncProfile::LowBw if idle => 60,
+        SyncProfile::Eco if idle => 90,
+        _ => 20,
     };
-    if !idle {
-        return Duration::from_secs(base_sec.min(20));
-    }
-    Duration::from_secs(if throttled {
-        base_sec.max(90)
+    let floor = match tier {
+        BudgetTier::Normal => 0,
+        BudgetTier::Coalesce => 45,
+        BudgetTier::Throttled if !idle => 60,
+        BudgetTier::Throttled | BudgetTier::HardCap => 120,
+    };
+    Duration::from_secs(base.max(floor))
+}
+
+pub(crate) fn effective_coalesce_ms(link: &LinkConfig, tier: BudgetTier) -> u64 {
+    let base = if link.coalesce_ms > 0 {
+        link.coalesce_ms
     } else {
-        base_sec
+        match link.profile {
+            SyncProfile::Turbo => 0,
+            SyncProfile::LowBw => 300,
+            SyncProfile::Eco => 800,
+        }
+    };
+    base.max(match tier {
+        BudgetTier::Normal => 0,
+        BudgetTier::Coalesce => 2500,
+        BudgetTier::Throttled | BudgetTier::HardCap => 10000,
     })
 }
 
-fn effective_coalesce_ms(link: &LinkConfig) -> u64 {
-    if link.coalesce_ms > 0 {
-        return link.coalesce_ms;
+fn batch_limit(tier: BudgetTier) -> usize {
+    match tier {
+        BudgetTier::Normal => 16,
+        BudgetTier::Coalesce => 32,
+        BudgetTier::Throttled | BudgetTier::HardCap => 64,
     }
-    match link.profile {
-        SyncProfile::Turbo => 0,
-        SyncProfile::LowBw => 300,
-        SyncProfile::Eco => 800,
+}
+
+fn critical(payload: &WirePayload) -> bool {
+    matches!(
+        payload,
+        WirePayload::DictDefine { .. }
+            | WirePayload::AnchorResidual { .. }
+            | WirePayload::Heartbeat { .. }
+    )
+}
+
+// Remove the superseded snapshot and append its replacement in sequence
+// order. Debit events and dictionary definitions are never interchangeable.
+fn coalesce_push(batch: &mut Vec<MeshEnvelope>, env: MeshEnvelope) {
+    use WirePayload::*;
+    batch.retain(|old| !match (&old.payload, &env.payload) {
+        (FlightDelta { .. }, FlightDelta { .. }) | (LinkDigest { .. }, LinkDigest { .. }) => {
+            old.origin_name == env.origin_name
+        }
+        (AnchorResidual { pool: a, .. }, AnchorResidual { pool: b, .. }) => a == b,
+        (CurveCrdt { model_name: a, .. }, CurveCrdt { model_name: b, .. }) => a == b,
+        _ => false,
+    });
+    batch.push(env);
+}
+
+#[derive(Default)]
+struct Outbox {
+    batch: Vec<MeshEnvelope>,
+    started: Option<Instant>,
+    last_hb: Option<Instant>,
+    last_hb_seq: u64,
+    digests: HashMap<String, Vec<LinkDigestEntry>>,
+}
+
+impl Outbox {
+    fn filter(&mut self, tier: BudgetTier) {
+        self.batch.retain(|env| {
+            if tier == BudgetTier::HardCap {
+                return critical(&env.payload);
+            }
+            if let WirePayload::LinkDigest { edges } = &env.payload {
+                let previous = self.digests.entry(env.origin_name.clone()).or_default();
+                if tier == BudgetTier::Throttled && !topology_changed(previous, edges) {
+                    return false;
+                }
+                previous.clone_from(edges);
+            }
+            true
+        });
+    }
+
+    // Cancellation-safe when select! services an inbound frame: queued
+    // envelopes and the deadline of the first one live outside the future.
+    async fn next(
+        &mut self,
+        state: &RwLock<NodeState>,
+        link: &LinkConfig,
+        rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
+    ) -> Vec<MeshEnvelope> {
+        loop {
+            let (tier, idle) = {
+                let g = state.read().await;
+                let stats = g.link_stats.get(&link.id);
+                if link.transport != LinkTransport::LanUdp
+                    && stats.is_some_and(|s| {
+                        s.monthly_cap_mb > 0.0 && s.monthly_actual_mb >= s.monthly_cap_mb
+                    })
+                {
+                    // Close both directions once the actual allowance is gone.
+                    return Vec::new();
+                }
+                (
+                    stats.map(|s| s.budget_tier).unwrap_or_default(),
+                    g.local_flights.is_empty(),
+                )
+            };
+            if tier == BudgetTier::HardCap && self.last_hb.is_none() {
+                // A reconnect already sends an identity. Don't send another
+                // immediate keepalive on every reconnect at the hard cap.
+                self.last_hb = Some(Instant::now());
+            }
+            let interval = heartbeat_interval(&link.profile, tier, idle);
+            let hb_wait = self
+                .last_hb
+                .map(|t| interval.saturating_sub(t.elapsed()))
+                .unwrap_or_default();
+            let mut wait = hb_wait;
+            if let Some(start) = self.started {
+                let window = Duration::from_millis(effective_coalesce_ms(link, tier));
+                wait = wait.min(window.saturating_sub(start.elapsed()));
+            }
+            if wait.is_zero() || self.batch.len() >= batch_limit(tier) {
+                if hb_wait.is_zero() {
+                    let mut g = state.write().await;
+                    let hb = build_heartbeat_env(&mut g, 0);
+                    self.last_hb = Some(Instant::now());
+                    self.last_hb_seq = hb.seq;
+                    self.batch.push(hb);
+                }
+                self.filter(tier);
+                self.started = None;
+                if !self.batch.is_empty() {
+                    return std::mem::take(&mut self.batch);
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                result = rx.recv() => match result {
+                    Ok((src, env)) if src != link.id && topic_allowed(&link.send_topics, &env.payload)
+                        && (tier != BudgetTier::HardCap || critical(&env.payload)) => {
+                        self.started.get_or_insert_with(Instant::now);
+                        // Keep only the final flight snapshot per origin, even
+                        // through long throttled windows.
+                        coalesce_push(&mut self.batch, env);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Vec::new(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn rtt(&mut self, echo: u64) -> Option<f64> {
+        if !consume_echo(&mut self.last_hb_seq, echo) {
+            return None;
+        }
+        let rtt = self.last_hb?.elapsed().as_secs_f64() * 1000.0;
+        (rtt < 10000.0).then(|| (rtt * 10.0).round() / 10.0)
     }
 }
 
 pub async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<MeshEnvelope> {
-    let g = state.read().await;
+    dict_handshake(&*state.read().await, true)
+}
+
+fn dict_handshake(g: &NodeState, include_models: bool) -> Vec<MeshEnvelope> {
     let self_id = g.config.node_id.clone();
     let oid = g.local_id;
     let inc = g.incarnation;
@@ -804,6 +972,10 @@ pub async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<Me
             name: self_id.clone(),
         },
     });
+    if !include_models {
+        // encode_link defines dynamic models on first use.
+        return out;
+    }
     // Also announce all dynamic models (>8) so peer resolves them accurately across restarts!
     let dyn_models: Vec<(u16, String)> = g
         .interner
@@ -830,6 +1002,47 @@ pub async fn build_dict_handshake_envs(state: &Arc<RwLock<NodeState>>) -> Vec<Me
     out
 }
 
+fn stream_packet(cipher: &E2eeCipher, frames: &[Vec<u8>], ssh: bool) -> Vec<u8> {
+    let sealed = cipher.seal_batch(frames);
+    if ssh {
+        format!("QW1:{}\n", B64.encode(sealed)).into_bytes()
+    } else {
+        sealed
+    }
+}
+
+// Do not open SSH/TLS connections in a retry loop while a link cannot
+// afford even its identity. The writer still reserves the exact cost.
+async fn outbound_handshake(
+    state: &Arc<RwLock<NodeState>>,
+    link: &LinkConfig,
+) -> Vec<MeshEnvelope> {
+    loop {
+        {
+            let g = state.read().await;
+            let hard = g
+                .link_stats
+                .get(&link.id)
+                .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
+            let envs = dict_handshake(&g, !hard);
+            if !hard {
+                return envs;
+            }
+            let frames = WireDeltaState::default().encode_link(&envs);
+            let cipher = E2eeCipher::from_psk(&g.config.cluster_psk);
+            let identity =
+                stream_packet(&cipher, &frames, link.transport == LinkTransport::SshStdio);
+            if g.available_tx(&link.id, now_unix())
+                >= (identity.len() as u64 + L3_L4_OVERHEAD_TCP) as f64
+            {
+                return envs;
+            }
+        }
+        mark_link_error(state, &link.id, "waiting for traffic budget").await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
 async fn run_udp_link(
     state: Arc<RwLock<NodeState>>,
     link: LinkConfig,
@@ -838,69 +1051,66 @@ async fn run_udp_link(
     let Ok(sock) = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await else {
         return;
     };
-    let mut hb_iv = heartbeat_interval(&link.profile, false, true);
-    let mut hb_timer = tokio::time::interval(hb_iv);
+    let mut outbox = Outbox::default();
     let mut ack_buf = [0u8; 4096];
     let mut tx_delta = WireDeltaState::default();
 
     loop {
-        tokio::select! {
-            res = relay_rx.recv() => {
-                if let Ok((src_id, env)) = res {
-                    if src_id == link.id || !topic_allowed(&link.send_topics, &env.payload) {
-                        continue;
-                    }
-                    send_udp_envelope(&state, &sock, &link, &mut tx_delta, &env).await;
-                }
+        let batch = outbox.next(&state, &link, relay_rx).await;
+        if batch.is_empty() {
+            return;
+        }
+        for env in batch {
+            let t0 = Instant::now();
+            if !send_udp_envelope(&state, &sock, &link, &mut tx_delta, &env).await
+                || !matches!(env.payload, WirePayload::Heartbeat { .. })
+            {
+                continue;
             }
-            _ = hb_timer.tick() => {
-                let (env, throttled) = build_heartbeat_env(&state, &link.id, 0).await;
-                let expected_seq = env.seq;
-                let t0 = Instant::now();
-                send_udp_envelope(&state, &sock, &link, &mut tx_delta, &env).await;
-                // Drain until matching echo_seq or 600ms timeout (P1-17)
-                let deadline = Instant::now() + Duration::from_millis(600);
-                let psk = state.read().await.config.cluster_psk.clone();
-                let cipher = E2eeCipher::from_psk(&psk);
-                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                    let Ok(Ok((n, _))) = tokio::time::timeout(rem, sock.recv_from(&mut ack_buf)).await else {
-                        break;
-                    };
-                    if let Some(plains) = cipher.open_any(&ack_buf[..n]) {
-                        let mut d = WireDeltaState::default();
-                        if let Some((ack,_)) = datagram_frames(&mut d,&plains).last() {
-                            if let WirePayload::Heartbeat { echo_seq, .. } = ack.payload {
-                                if echo_seq != 0 && echo_seq == expected_seq {
-                                    let rtt = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let mut g = state.write().await;
-                                    let now_u = now_unix();
-                                    // An authenticated ACK is also a sequenced flight update.
-                                    if !g.ingest_remote_envelope(&ack, now_u) {
-                                        continue;
-                                    }
-                                    let boot_u = g.boot_unix;
-                                    if let Some(ls) = g.link_stats.get_mut(&link.id) {
-                                        ls.online = true;
-                                        update_link_flights(ls, &ack);
-                                        ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
-                                        ls.last_seen_unix = now_u;
-                                        ls.rx_packets = ls.rx_packets.saturating_add(1);
-                                        ls.rx_wire_bytes = ls.rx_wire_bytes.saturating_add(n as u64);
-                                        ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_UDP);
-                                        ls.last_error = None;
-                                        update_monthly_budget(ls, boot_u, now_u);
-                                    }
-                                    break;
+            let expected_seq = env.seq;
+            // Drain until matching echo_seq or 600ms timeout (P1-17)
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let psk = state.read().await.config.cluster_psk.clone();
+            let cipher = E2eeCipher::from_psk(&psk);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                let Ok(Ok((n, _))) = tokio::time::timeout(rem, sock.recv_from(&mut ack_buf)).await
+                else {
+                    break;
+                };
+                if let Some(plains) = cipher.open_any(&ack_buf[..n]) {
+                    let mut d = WireDeltaState::default();
+                    if let Some((ack, _)) = datagram_frames(&mut d, &plains).last() {
+                        if let WirePayload::Heartbeat { echo_seq, .. } = ack.payload {
+                            if echo_seq != 0 && echo_seq == expected_seq {
+                                let rtt = t0.elapsed().as_secs_f64() * 1000.0;
+                                let mut g = state.write().await;
+                                let now_u = now_unix();
+                                // An authenticated ACK is also a sequenced flight update.
+                                if !g.ingest_remote_envelope(&ack, now_u) {
+                                    continue;
                                 }
+                                if let Some(ls) = g.link_stats.get_mut(&link.id) {
+                                    ls.online = true;
+                                    update_link_flights(ls, &ack);
+                                    ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
+                                    ls.last_seen_unix = now_u;
+                                    ls.rx_packets = ls.rx_packets.saturating_add(1);
+                                    ls.rx_wire_bytes = ls.rx_wire_bytes.saturating_add(n as u64);
+                                    ls.rx_header_bytes =
+                                        ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_UDP);
+                                    ls.last_error = None;
+                                    g.record_traffic(
+                                        &link.id,
+                                        now_u,
+                                        false,
+                                        n as u64,
+                                        L3_L4_OVERHEAD_UDP,
+                                    );
+                                }
+                                break;
                             }
                         }
                     }
-                }
-                let idle = state.read().await.local_flights.is_empty();
-                let next_iv = heartbeat_interval(&link.profile, throttled, idle);
-                if next_iv != hb_iv {
-                    hb_iv = next_iv;
-                    hb_timer = tokio::time::interval(hb_iv);
                 }
             }
         }
@@ -913,18 +1123,34 @@ async fn send_udp_envelope(
     link: &LinkConfig,
     tx_delta: &mut WireDeltaState,
     env: &MeshEnvelope,
-) {
+) -> bool {
     let psk = state.read().await.config.cluster_psk.clone();
     let cipher = E2eeCipher::from_psk(&psk);
     // P1-04: Self-contained UDP datagram (independent of previous dropped UDP packets!)
     if matches!(env.payload, WirePayload::DictDefine { .. }) {
-        return;
+        return false;
     }
     let frames = tx_delta.encode_datagram(env);
     if frames.is_empty() || frames.len() > 256 {
-        return;
+        return false;
     }
     let sealed = cipher.seal_batch(&frames);
+    {
+        let mut g = state.write().await;
+        let hard = g
+            .link_stats
+            .get(&link.id)
+            .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
+        if (hard && !critical(&env.payload))
+            || !g.allow_tx(
+                &link.id,
+                now_unix(),
+                sealed.len() as u64 + L3_L4_OVERHEAD_UDP,
+            )
+        {
+            return false;
+        }
+    }
     if sock.send_to(&sealed, &link.endpoint).await.is_ok() {
         let mut g = state.write().await;
         account_tx(
@@ -935,6 +1161,9 @@ async fn send_udp_envelope(
             L3_L4_OVERHEAD_UDP,
             estimate_json_equiv_bytes(&env.payload),
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -947,6 +1176,7 @@ async fn run_ssh_stdio_link(
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
     loop {
+        let hs_envs = outbound_handshake(&state, &link).await;
         let remote_cmd = link
             .remote_cmd
             .clone()
@@ -956,7 +1186,7 @@ async fn run_ssh_stdio_link(
             "-o",
             "BatchMode=yes",
             "-o",
-            "ServerAliveInterval=25",
+            "ServerAliveInterval=120",
             "-o",
             "ServerAliveCountMax=3",
             &link.endpoint,
@@ -989,15 +1219,7 @@ async fn run_ssh_stdio_link(
         let mut reader = BufReader::new(stdout).lines();
         let mut tx_delta = WireDeltaState::default();
         let mut rx_delta = WireDeltaState::default();
-        let mut hb_iv = heartbeat_interval(&link.profile, false, true);
-        let mut hb_timer = tokio::time::interval(hb_iv);
-        let mut last_hb_sent = Instant::now();
-        let coal_ms = effective_coalesce_ms(&link);
-        let mut flush_iv = tokio::time::interval(Duration::from_millis(coal_ms.max(50)));
-        let mut pending_batch: Vec<MeshEnvelope> = Vec::new();
-
-        // Send full DictDefine handshake (self node + dynamic models) immediately!
-        let hs_envs = build_dict_handshake_envs(&state).await;
+        let mut outbox = Outbox::default();
         let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
         let Some(mut pending) = exchange_handshake(
             write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs),
@@ -1016,7 +1238,6 @@ async fn run_ssh_stdio_link(
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
-        let mut last_hb_seq = 0u64;
 
         loop {
             tokio::select! {
@@ -1031,13 +1252,9 @@ async fn run_ssh_stdio_link(
                             };
                             for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
                                 if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                    if consume_echo(&mut last_hb_seq, echo_seq) {
-                                        let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
-                                        if rtt < 10000.0 {
-                                            let mut g = state.write().await;
-                                            if let Some(ls) = g.link_stats.get_mut(&link.id) {
-                                                ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
-                                            }
+                                    if let Some(rtt) = outbox.rtt(echo_seq) {
+                                        if let Some(ls) = state.write().await.link_stats.get_mut(&link.id) {
+                                            ls.rtt_ms = Some(rtt);
                                         }
                                     }
                                 }
@@ -1060,49 +1277,9 @@ async fn run_ssh_stdio_link(
                         _ => break,
                     }
                 }
-                res = relay_rx.recv() => {
-                    if let Ok((src_id, env)) = res {
-                        if src_id == link.id || !topic_allowed(&link.send_topics, &env.payload) {
-                            continue;
-                        }
-                        if coal_ms == 0 {
-                            if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &[env]).await.is_err() {
-                                break;
-                            }
-                        } else {
-                            if matches!(env.payload, WirePayload::FlightDelta { .. }) {
-                                pending_batch.retain(|e| !matches!(e.payload, WirePayload::FlightDelta { .. }) || e.origin_name != env.origin_name);
-                            }
-                            pending_batch.push(env);
-                            if pending_batch.len() >= 16 {
-                                let batch = std::mem::take(&mut pending_batch);
-                                if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &batch).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ = flush_iv.tick(), if !pending_batch.is_empty() => {
-                    let batch = std::mem::take(&mut pending_batch);
-                    if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &batch).await.is_err() {
+                batch = outbox.next(&state, &link, relay_rx) => {
+                    if batch.is_empty() || write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &batch).await.is_err() {
                         break;
-                    }
-                }
-                _ = hb_timer.tick() => {
-                    let (env, throttled) = build_heartbeat_env(&state, &link.id, 0).await;
-                    last_hb_seq = env.seq;
-                    let idle = state.read().await.local_flights.is_empty();
-                    last_hb_sent = Instant::now();
-                    let mut batch = std::mem::take(&mut pending_batch);
-                    batch.push(env);
-                    if write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &batch).await.is_err() {
-                        break;
-                    }
-                    let next_iv = heartbeat_interval(&link.profile, throttled, idle);
-                    if next_iv != hb_iv {
-                        hb_iv = next_iv;
-                        hb_timer = tokio::time::interval(hb_iv);
                     }
                 }
             }
@@ -1182,42 +1359,123 @@ async fn buffered_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+type WebSocketSink<'a> = dyn futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+    + Unpin
+    + Send
+    + 'a;
+enum StreamSink<'a> {
+    Ssh(&'a mut (dyn tokio::io::AsyncWrite + Unpin + Send)),
+    Ws(&'a mut WebSocketSink<'a>),
+}
+
 async fn write_ssh_qwire_batch(
     state: &Arc<RwLock<NodeState>>,
-    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
     link_id: &str,
     tx_delta: &mut WireDeltaState,
     envs: &[MeshEnvelope],
 ) -> std::io::Result<()> {
-    if envs.is_empty() {
+    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::Ssh(stdin)).await
+}
+
+async fn write_wss_qwire_batch(
+    state: &Arc<RwLock<NodeState>>,
+    sink: &mut WebSocketSink<'_>,
+    link_id: &str,
+    tx_delta: &mut WireDeltaState,
+    envs: &[MeshEnvelope],
+) -> std::io::Result<()> {
+    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::Ws(sink)).await
+}
+
+// Reserve the full encoded cost before any I/O. A refused batch must not
+// advance the dictionary or delta baseline seen by the other end.
+async fn write_stream_batch(
+    state: &RwLock<NodeState>,
+    link_id: &str,
+    tx_delta: &mut WireDeltaState,
+    envs: &[MeshEnvelope],
+    mut sink: StreamSink<'_>,
+) -> std::io::Result<()> {
+    let ssh = matches!(sink, StreamSink::Ssh(_));
+    let (cipher, tier, capped) = {
+        let g = state.read().await;
+        let stats = g.link_stats.get(link_id);
+        (
+            E2eeCipher::from_psk(&g.config.cluster_psk),
+            stats.map(|s| s.budget_tier).unwrap_or_default(),
+            stats.is_some_and(|s| s.monthly_cap_mb > 0.0),
+        )
+    };
+    let critical_only = envs.iter().all(|e| critical(&e.payload));
+    if tier == BudgetTier::HardCap && !critical_only {
         return Ok(());
     }
-    let psk = state.read().await.config.cluster_psk.clone();
-    let cipher = E2eeCipher::from_psk(&psk);
+    let mut staged = capped.then(|| tx_delta.clone());
+    let frames = staged.as_mut().unwrap_or(tx_delta).encode_link(envs);
+    if frames.is_empty() {
+        return Ok(());
+    }
+    // Include implicit dictionary frames in the packet limit. Normal
+    // handshakes retain the original v2 chunk size.
+    let limit = if tier == BudgetTier::Normal {
+        SEND_BATCH_FRAMES
+    } else {
+        batch_limit(tier)
+    };
+    let packets: Vec<_> = frames
+        .chunks(limit)
+        .map(|chunk| stream_packet(&cipher, chunk, ssh))
+        .collect();
+    if let Some(next) = staged {
+        let cost = packets
+            .iter()
+            .map(|p| p.len() as u64 + L3_L4_OVERHEAD_TCP)
+            .sum();
+        let mut g = state.write().await;
+        if (!critical_only
+            && g.link_stats
+                .get(link_id)
+                .is_some_and(|s| s.budget_tier == BudgetTier::HardCap))
+            || !g.allow_tx(link_id, now_unix(), cost)
+        {
+            return Ok(());
+        }
+        *tx_delta = next;
+    }
     let mut json_total = envs
         .iter()
         .map(|e| estimate_json_equiv_bytes(&e.payload))
         .fold(0u64, u64::saturating_add);
-    for plains in tx_delta.encode_link(envs).chunks(SEND_BATCH_FRAMES) {
-        let sealed = cipher.seal_batch(plains);
-        let line = format!("QW1:{}\n", B64.encode(&sealed));
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
+    for (packet, chunk) in packets.into_iter().zip(frames.chunks(limit)) {
+        let wire = packet.len() as u64;
+        match &mut sink {
+            StreamSink::Ssh(writer) => {
+                writer.write_all(&packet).await?;
+                writer.flush().await?;
+            }
+            StreamSink::Ws(writer) => writer
+                .send(Message::Binary(packet.into()))
+                .await
+                .map_err(std::io::Error::other)?,
+        }
         let mut g = state.write().await;
-        g.link_stats
-            .entry(link_id.to_owned())
-            .or_insert_with(|| LinkLiveStats {
-                link_id: link_id.to_owned(),
-                transport: "ssh_stdio".into(),
-                enabled: true,
-                ..Default::default()
-            });
-        // Include the serialized prefix, base64 expansion and line ending.
+        if ssh && !g.link_stats.contains_key(link_id) {
+            g.link_stats.insert(
+                link_id.to_owned(),
+                LinkLiveStats {
+                    link_id: link_id.to_owned(),
+                    transport: "ssh_stdio".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
         account_tx(
             &mut g,
             link_id,
-            plains,
-            line.len() as u64,
+            chunk,
+            wire,
             L3_L4_OVERHEAD_TCP,
             std::mem::take(&mut json_total),
         );
@@ -1233,6 +1491,7 @@ async fn run_wss_link(
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
     'connect: loop {
+        let envs = outbound_handshake(&state, &link).await;
         let eff_proxy = state.read().await.config.effective_proxy(&link.proxy);
         let url_str = if link.endpoint.starts_with("ws://") || link.endpoint.starts_with("wss://") {
             link.endpoint.clone()
@@ -1263,21 +1522,11 @@ async fn run_wss_link(
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let mut tx_delta = WireDeltaState::default();
         let mut rx_delta = WireDeltaState::default();
-        let mut hb_iv = heartbeat_interval(&link.profile, false, true);
-        let mut hb_timer = tokio::time::interval(hb_iv);
-        let mut last_hb_sent = Instant::now();
-        let mut last_hb_seq = 0u64;
+        let mut outbox = Outbox::default();
         let psk = state.read().await.config.cluster_psk.clone();
-        let envs = build_dict_handshake_envs(&state).await;
         let cipher = E2eeCipher::from_psk(&psk);
-        let packets = cipher.seal_link_batches(&mut tx_delta, &envs);
         let Some(pending) = exchange_handshake(
-            async {
-                for packet in packets {
-                    ws_tx.send(Message::Binary(packet.into())).await?;
-                }
-                Ok::<_, tokio_tungstenite::tungstenite::Error>(())
-            },
+            write_wss_qwire_batch(&state, &mut ws_tx, &link.id, &mut tx_delta, &envs),
             &mut ws_rx,
             |message, delta| match message {
                 Message::Binary(p) => has_identity(&cipher, delta, p),
@@ -1307,13 +1556,9 @@ async fn run_wss_link(
                             };
                             for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
                                 if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                    if consume_echo(&mut last_hb_seq, echo_seq) {
-                                        let rtt = last_hb_sent.elapsed().as_secs_f64() * 1000.0;
-                                        if rtt < 10000.0 {
-                                            let mut g = state.write().await;
-                                            if let Some(ls) = g.link_stats.get_mut(&link.id) {
-                                                ls.rtt_ms = Some((rtt * 10.0).round() / 10.0);
-                                            }
+                                    if let Some(rtt) = outbox.rtt(echo_seq) {
+                                        if let Some(ls) = state.write().await.link_stats.get_mut(&link.id) {
+                                            ls.rtt_ms = Some(rtt);
                                         }
                                     }
                                 }
@@ -1334,52 +1579,35 @@ async fn run_wss_link(
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = ws_tx.send(Message::Pong(p)).await;
+                            // WebSocket control frames sit outside the QWIRE codec.
+                            let bytes = p.len() as u64;
+                            {
+                                let mut g = state.write().await;
+                                g.record_traffic(&link.id, now_unix(), false, bytes, L3_L4_OVERHEAD_TCP);
+                                if !g.allow_tx(&link.id, now_unix(), bytes + L3_L4_OVERHEAD_TCP) {
+                                    break;
+                                }
+                            }
+                            if ws_tx.send(Message::Pong(p)).await.is_err() {
+                                break;
+                            }
+                            state.write().await.record_traffic(&link.id, now_unix(), true, bytes, L3_L4_OVERHEAD_TCP);
+                        }
+                        Some(Ok(Message::Pong(p))) => {
+                            state.write().await.record_traffic(&link.id, now_unix(), false, p.len() as u64, L3_L4_OVERHEAD_TCP);
                         }
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         _ => {}
                     }
                 }
-                res = relay_rx.recv() => {
-                    if let Ok((src_id, env)) = res {
-                        if src_id == link.id || !topic_allowed(&link.send_topics, &env.payload) {
-                            continue;
-                        }
-                        let psk = state.read().await.config.cluster_psk.clone();
-                        let frames = tx_delta.encode_link(std::slice::from_ref(&env));
-                        if frames.is_empty() { continue; }
-                        let sealed = E2eeCipher::from_psk(&psk).seal_batch(&frames);
-                        if ws_tx.send(Message::Binary(sealed.clone().into())).await.is_err() {
-                            break;
-                        }
-                        let mut g = state.write().await;
-                        account_tx(&mut g, &link.id, &frames, sealed.len() as u64,
-                            L3_L4_OVERHEAD_TCP, estimate_json_equiv_bytes(&env.payload));
-                    }
-                }
-                _ = hb_timer.tick() => {
-                    let (env, throttled) = build_heartbeat_env(&state, &link.id, 0).await;
-                    last_hb_seq = env.seq;
-                    let idle = state.read().await.local_flights.is_empty();
-                    last_hb_sent = Instant::now();
-                    let psk = state.read().await.config.cluster_psk.clone();
-                    let frames = tx_delta.encode_link(std::slice::from_ref(&env));
-                    if frames.is_empty() { continue; }
-                    let sealed = E2eeCipher::from_psk(&psk).seal_batch(&frames);
-                    if ws_tx.send(Message::Binary(sealed.clone().into())).await.is_err() {
+                batch = outbox.next(&state, &link, relay_rx) => {
+                    if batch.is_empty() || write_wss_qwire_batch(&state, &mut ws_tx, &link.id, &mut tx_delta, &batch).await.is_err() {
                         break;
-                    }
-                    let mut g = state.write().await;
-                    account_tx(&mut g, &link.id, &frames, sealed.len() as u64,
-                        L3_L4_OVERHEAD_TCP, estimate_json_equiv_bytes(&env.payload));
-                    let next_iv = heartbeat_interval(&link.profile, throttled, idle);
-                    if next_iv != hb_iv {
-                        hb_iv = next_iv;
-                        hb_timer = tokio::time::interval(hb_iv);
                     }
                 }
             }
         }
+
         drop((ws_tx, ws_rx));
         mark_link_error(&state, &link.id, "ws reconnecting").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1501,26 +1729,16 @@ fn parse_ws_host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
-async fn build_heartbeat_env(
-    state: &Arc<RwLock<NodeState>>,
-    link_id: &str,
-    echo_seq: u64,
-) -> (MeshEnvelope, bool) {
-    let mut g = state.write().await;
+fn build_heartbeat_env(g: &mut NodeState, echo_seq: u64) -> MeshEnvelope {
     let oid = g.local_id;
     let seq = g.next_seq();
     let inc = g.incarnation;
-    let throttled = g
-        .link_stats
-        .get(link_id)
-        .map(|l| l.budget_throttled)
-        .unwrap_or(false);
     let mode_code = match g.config.peer_sync_mode.as_str() {
         "turbo" | "realtime" => 1,
         "eco" => 2,
         _ => 0,
     };
-    let env = MeshEnvelope {
+    MeshEnvelope {
         origin_id: oid,
         origin_name: g.config.node_id.clone(),
         incarnation: inc,
@@ -1532,8 +1750,7 @@ async fn build_heartbeat_env(
             mode_code,
             echo_seq,
         },
-    };
-    (env, throttled)
+    }
 }
 
 async fn mark_link_error(state: &Arc<RwLock<NodeState>>, link_id: &str, err: &str) {
@@ -1627,7 +1844,7 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
 
 pub async fn run_stdio_peer_loop<
     R: tokio::io::AsyncBufRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send,
 >(
     state: Arc<RwLock<NodeState>>,
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
@@ -1688,7 +1905,7 @@ pub async fn run_stdio_peer_loop<
                             .await;
                         }
                         if let Some(echo) = ack_hb_seq {
-                            let (ack_env, _) = build_heartbeat_env(&state, &link_id, echo).await;
+                            let ack_env = build_heartbeat_env(&mut *state.write().await, echo);
                             if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[ack_env])
                                 .await
                                 .is_err()
@@ -1717,6 +1934,322 @@ pub async fn run_stdio_peer_loop<
 mod tests {
     use super::*;
     use crate::regression::{envelope, TestDir};
+
+    fn anchor(pool: PoolCode) -> WirePayload {
+        WirePayload::AnchorResidual {
+            pool,
+            server_rem_ubp: 123,
+            window_5h_ubp: -1,
+            reset_ts_sec: 0,
+            credits_x100: -1,
+        }
+    }
+
+    fn curve(model: &str) -> WirePayload {
+        WirePayload::CurveCrdt {
+            model_id: 9,
+            model_name: model.into(),
+            pool: PoolCode::Codex,
+            step_count: 1,
+            sum_prefill_ubp: 1,
+            sum_decode_ubp_per_s: 2,
+            sum_dt_ds: 3,
+            kappa_ubp_per_ktok: 4,
+            kappa_weight: 5,
+            calibration_provisional: false,
+        }
+    }
+
+    fn debit() -> WirePayload {
+        WirePayload::DebitResidual {
+            model_id: 9,
+            model_name: "model".into(),
+            pool: PoolCode::Codex,
+            elapsed_ds: 1,
+            actual_ubp: 1,
+            pred_ubp: 2,
+            prefill_share_permille: 3,
+            equiv_out_tokens: 4,
+        }
+    }
+
+    fn digest_entry() -> LinkDigestEntry {
+        LinkDigestEntry {
+            peer_name: "other".into(),
+            transport_code: 1,
+            online: true,
+            rtt_x10_ms: 200,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            monthly_est_x100_mb: 0,
+            monthly_cap_x10_mb: 500,
+        }
+    }
+
+    #[test]
+    fn coalesce_push_replaces_snapshots_in_order_and_preserves_debits() {
+        let mut batch = Vec::new();
+        for seq in [1, 2] {
+            for payload in [
+                flight("m").payload,
+                WirePayload::LinkDigest {
+                    edges: vec![digest_entry()],
+                },
+                anchor(PoolCode::Codex),
+                anchor(PoolCode::Gemini),
+                curve("a"),
+                curve("b"),
+                debit(),
+                WirePayload::DictDefine {
+                    is_node: false,
+                    id: 9,
+                    name: "m".into(),
+                },
+            ] {
+                coalesce_push(&mut batch, envelope(seq, payload));
+            }
+        }
+        for payload in [
+            flight("m").payload,
+            WirePayload::LinkDigest { edges: vec![] },
+        ] {
+            let mut env = envelope(3, payload);
+            env.origin_name = "second".into();
+            coalesce_push(&mut batch, env);
+        }
+        assert_eq!(batch.len(), 12);
+        assert!(matches!(
+            batch[0].payload,
+            WirePayload::DebitResidual { .. }
+        ));
+        assert!(matches!(batch[1].payload, WirePayload::DictDefine { .. }));
+        assert!(batch[2..10].iter().all(|e| e.seq == 2));
+        assert_eq!(
+            batch
+                .iter()
+                .filter(|e| matches!(e.payload, WirePayload::DebitResidual { .. }))
+                .count(),
+            2
+        );
+        let mut out = Outbox {
+            batch,
+            ..Default::default()
+        };
+        out.filter(BudgetTier::HardCap);
+        assert_eq!(out.batch.len(), 4);
+        assert!(out.batch.iter().all(|e| critical(&e.payload)));
+    }
+
+    #[test]
+    fn tiers_change_active_and_idle_schedules_at_exact_boundaries() {
+        use BudgetTier::*;
+        let mut link = LinkConfig::default();
+        for (usage, tier, ms, limit, active, idle) in [
+            (29.99, Normal, 300, 16, 20, 60),
+            (30.0, Coalesce, 2500, 32, 45, 60),
+            (42.5, Throttled, 10000, 64, 60, 120),
+            (50.0, HardCap, 10000, 64, 120, 120),
+        ] {
+            assert_eq!(BudgetTier::for_usage(0.0, usage, 50.0), tier);
+            assert_eq!(BudgetTier::for_usage(usage, 0.0, 50.0), tier);
+            assert_eq!(effective_coalesce_ms(&link, tier), ms);
+            assert_eq!(batch_limit(tier), limit);
+            assert_eq!(
+                heartbeat_interval(&link.profile, tier, false).as_secs(),
+                active
+            );
+            assert_eq!(
+                heartbeat_interval(&link.profile, tier, true).as_secs(),
+                idle
+            );
+        }
+        assert_eq!(BudgetTier::for_usage(100.0, 200.0, -1.0), Normal);
+        link.profile = SyncProfile::Turbo;
+        assert_eq!(effective_coalesce_ms(&link, Normal), 0);
+        assert_eq!(
+            heartbeat_interval(&link.profile, Coalesce, false).as_secs(),
+            45
+        );
+        link.profile = SyncProfile::Eco;
+        assert_eq!(effective_coalesce_ms(&link, Normal), 800);
+        link.coalesce_ms = 12000;
+        assert_eq!(effective_coalesce_ms(&link, Throttled), 12000);
+    }
+
+    #[test]
+    fn steady_digests_wait_and_throttled_links_only_report_topology() {
+        let old = [digest_entry()];
+        let mut new = old.clone();
+        new[0].tx_bytes += 100;
+        new[0].rtt_x10_ms += 5;
+        assert!(!digest_due(&old, &new, Duration::from_secs(119)));
+        assert!(digest_due(&old, &new, Duration::from_secs(120)));
+        new[0].rx_bytes += 4096;
+        assert!(digest_due(&old, &new, Duration::from_secs(30)));
+        let mut out = Outbox::default();
+        for (edge, count) in [
+            (old[0].clone(), 1),
+            (new[0].clone(), 0),
+            (
+                LinkDigestEntry {
+                    online: false,
+                    ..digest_entry()
+                },
+                1,
+            ),
+        ] {
+            out.batch = vec![envelope(1, WirePayload::LinkDigest { edges: vec![edge] })];
+            out.filter(BudgetTier::Throttled);
+            assert_eq!(out.batch.len(), count);
+        }
+        out.filter(BudgetTier::HardCap);
+        assert!(out.batch.is_empty());
+    }
+
+    fn budget_link(node: &mut NodeState, cap: f64) {
+        node.config.links.push(LinkConfig {
+            id: "test".into(),
+            monthly_cap_mb: cap,
+            ..Default::default()
+        });
+        node.link_stats
+            .insert("test".into(), LinkLiveStats::default());
+        node.refresh_budgets(now_unix());
+    }
+
+    #[tokio::test]
+    async fn outbox_rechecks_pressure_before_flushing_and_closes_exhausted_streams() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        budget_link(&mut node, 1.0);
+        let link = LinkConfig {
+            id: "test".into(),
+            transport: LinkTransport::SshStdio,
+            ..Default::default()
+        };
+        node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+        let state = Arc::new(RwLock::new(node));
+        let (_tx, mut rx) = broadcast::channel(1);
+        let mut out = Outbox {
+            batch: vec![
+                flight("m"),
+                envelope(9, debit()),
+                envelope(10, anchor(PoolCode::Codex)),
+            ],
+            started: Some(Instant::now() - Duration::from_secs(11)),
+            ..Default::default()
+        };
+        let batch = out.next(&state, &link, &mut rx).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].seq, 10);
+        state
+            .write()
+            .await
+            .record_traffic("test", now_unix(), false, crate::state::MB as u64, 0);
+        assert!(out.next(&state, &link, &mut rx).await.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), outbound_handshake(&state, &link))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_ssh_packets_cannot_advance_deltas_or_exceed_wire_burst() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        budget_link(&mut node, 1.0);
+        node.record_traffic("test", now_unix(), false, 900_000, 52);
+        // Force projected pressure even in the final seconds of a month.
+        node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let st = Arc::new(RwLock::new(node));
+        let mut tx = WireDeltaState::default();
+        let mut wire = Vec::new();
+        write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[flight("m")])
+            .await
+            .unwrap();
+        assert!(wire.is_empty());
+        let mut rejected = envelope(9, anchor(PoolCode::Codex));
+        rejected.origin_name = "x".repeat(8500);
+        write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[rejected])
+            .await
+            .unwrap();
+        assert_eq!(tx.last_seq, 0);
+        assert!(wire.is_empty());
+        for seq in 1..=150 {
+            let env = envelope(seq, anchor(PoolCode::Codex));
+            write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[env])
+                .await
+                .unwrap();
+            st.write()
+                .await
+                .link_stats
+                .get_mut("test")
+                .unwrap()
+                .budget_tier = BudgetTier::HardCap;
+        }
+        let mut rx = WireDeltaState::default();
+        let mut packets = 0;
+        for line in std::str::from_utf8(&wire).unwrap().lines() {
+            let frames = stream_frames(&cipher, &mut rx, &line_packet(line).unwrap()).unwrap();
+            packets += 1;
+            assert_eq!(frames.last().unwrap().0.seq, packets);
+        }
+        assert!(packets > 1 && packets < 150);
+        assert_eq!(tx.last_seq, packets);
+        let cost = wire.len() as u64 + packets * L3_L4_OVERHEAD_TCP;
+        assert!(cost <= 8192 && cost > 8000);
+        let g = st.read().await;
+        assert_eq!(
+            g.link_stats["test"].monthly_actual_mb * crate::state::MB,
+            (900_052 + cost) as f64
+        );
+    }
+
+    #[tokio::test]
+    async fn wss_limits_encoded_frames_including_implicit_dictionary_and_counts_headers() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        budget_link(&mut node, 50.0);
+        node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::Coalesce;
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        let (mut writer, mut reader) = tokio::io::duplex(16384);
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let mut sink = WebSocketStream::from_raw_socket(&mut writer, Role::Client, None).await;
+        let mut source = WebSocketStream::from_raw_socket(&mut reader, Role::Server, None).await;
+        let mut tx = WireDeltaState::default();
+        let envs: Vec<_> = (1..=32).map(|seq| envelope(seq, debit())).collect();
+        write_wss_qwire_batch(&state, &mut sink, "test", &mut tx, &envs)
+            .await
+            .unwrap();
+        let mut rx = WireDeltaState::default();
+        let mut total = 0;
+        for count in [32, 2] {
+            let msg = tokio::time::timeout(Duration::from_secs(1), source.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(packet) = msg else {
+                panic!("missing binary packet")
+            };
+            assert_eq!(
+                stream_frames(&cipher, &mut rx, &packet).unwrap().len(),
+                count
+            );
+            total += packet.len() as u64 + L3_L4_OVERHEAD_TCP;
+        }
+        let g = state.read().await;
+        assert_eq!(
+            g.link_stats["test"].monthly_actual_mb * crate::state::MB,
+            total as f64
+        );
+        assert_eq!(g.codec_stats.packets_tx, 2);
+    }
 
     #[test]
     fn only_the_pending_nonzero_echo_can_measure_rtt() {
@@ -1904,7 +2437,7 @@ mod tests {
         }
         assert_eq!(counts, [128, 128, 45]);
         assert_eq!(rx.peer_models.len(), 308);
-        let ack = build_heartbeat_env(&st, "test", 17).await.0;
+        let ack = build_heartbeat_env(&mut *st.write().await, 17);
         write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[ack])
             .await
             .unwrap();
@@ -2243,16 +2776,18 @@ mod tests {
                     if first { 120 } else { 0 },
                     if first { hdr } else { 0 },
                     first,
-                    1060.0,
+                    now_unix(),
                 )
                 .await;
             }
             let st = state.read().await;
             let link = &st.link_stats[&id];
             assert_eq!((link.tx_header_bytes, link.rx_header_bytes), (hdr, hdr));
-            let project =
-                |bytes: u64| bytes as f64 / (1024.0 * 1024.0) * (SECONDS_PER_MONTH / 60.0);
-            assert_eq!(link.monthly_est_mb - project(240), project(2 * hdr));
+            assert_eq!(
+                link.monthly_actual_mb * crate::state::MB,
+                (240 + 2 * hdr) as f64
+            );
+            assert!(link.monthly_est_mb >= link.monthly_actual_mb);
         }
     }
 
@@ -2261,7 +2796,7 @@ mod tests {
         let dir = TestDir::new();
         let mut st = dir.boot();
         let lk = LinkConfig::default();
-        let mut stats = LinkLiveStats {
+        let stats = LinkLiveStats {
             tx_packets: u64::MAX,
             rx_packets: u64::MAX,
             tx_wire_bytes: u64::MAX,
@@ -2270,8 +2805,7 @@ mod tests {
             rx_header_bytes: u64::MAX,
             ..Default::default()
         };
-        update_monthly_budget(&mut stats, 0.0, 60.0);
-        assert!(stats.monthly_est_mb.is_finite() && stats.monthly_est_mb > 0.0);
+
         st.link_stats.insert(lk.id.clone(), stats);
         st.config.links.push(lk.clone());
         st.codec_stats.frames_tx = u64::MAX;
@@ -2309,6 +2843,8 @@ mod tests {
         )
         .await;
         let st = state.read().await;
+        let est = st.link_stats[&lk.id].monthly_est_mb;
+        assert!(est.is_finite() && est > 0.0);
         assert_eq!(st.codec_stats.frames_rx, u64::MAX);
         assert_eq!(st.link_stats[&lk.id].rx_packets, u64::MAX);
         assert_eq!(st.link_stats[&lk.id].rx_header_bytes, u64::MAX);

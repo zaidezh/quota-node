@@ -246,7 +246,9 @@ async fn post_upsert_link(
             ..Default::default()
         },
     );
-    Json(g.build_node_telemetry_json(now_unix()))
+    let now = now_unix();
+    g.refresh_budgets(now);
+    Json(g.build_node_telemetry_json(now))
 }
 
 async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<Value> {
@@ -630,7 +632,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
 
 async fn handle_ipc_stream<S>(stream: S, ctx: ApiCtx)
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (rd, mut wr) = tokio::io::split(stream);

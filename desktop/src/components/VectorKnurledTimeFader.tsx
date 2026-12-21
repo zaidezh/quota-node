@@ -1,10 +1,36 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AppLang } from "../types";
+
+export interface CylinderProjectionConfig {
+  radiusR: number;
+  cameraDistD: number; // D > R
+  halfAngleRad: number; // Keep within the visible silhouette, acos(R / D).
+}
+
+export const DEFAULT_PROJECTION: CylinderProjectionConfig = {
+  radiusR: 1,
+  cameraDistD: 8,
+  halfAngleRad: Math.PI * 0.46,
+};
+
+export interface DateSurfaceConfig {
+  halfSpanDays: number;
+  daysPerTick: number;
+  majorEveryDays: number;
+}
+
+export const DEFAULT_DATE_SURFACE: DateSurfaceConfig = {
+  halfSpanDays: 15,
+  daysPerTick: 1,
+  majorEveryDays: 5,
+};
 
 export interface VectorKnurledTimeFaderProps {
   roleLabel: "起" | "止";
   valueUnix: number;
   otherUnix: number;
+  minUnix?: number;
+  maxUnix?: number;
   onChangeUnix: (nextUnix: number) => void;
   onPreviewUnix?: (previewUnix: number | null) => void;
   anchorBadge?: string;
@@ -25,959 +51,613 @@ const COCKPIT = {
   axisLine: "#384152",
   gridMajor: "#252B37",
   frontier: "#E6B84C",
+  blocked: "#E58E52",
   frontierFill: "rgba(230, 184, 76, 0.14)",
 };
 
-function toLocalParts(unixSec: number) {
-  const d = new Date(unixSec * 1000);
+const HOUR = 3600;
+const DAY = 24 * HOUR;
+const GLIDE_SECONDS = 0.27;
+const RECOIL_SECONDS = 0.18;
+const halfSpan = { date: DEFAULT_DATE_SURFACE.halfSpanDays * DAY, time: 12 * HOUR };
+type Track = keyof typeof halfSpan;
+
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function createProjection(halfWidth: number, config = DEFAULT_PROJECTION) {
+  const { radiusR: r, cameraDistD: d, halfAngleRad: angle } = config;
+  const p = (theta: number) => (r * Math.sin(theta)) / (d - r * Math.cos(theta));
+  const scale = halfWidth / p(angle);
+  // Exact derivative at the hairline, in pixels per normalized half-span.
+  const centerScale = (scale * angle * r) / (d - r);
   return {
-    y: d.getFullYear(),
-    mo: d.getMonth(),
-    d: d.getDate(),
-    w: d.getDay(),
-    h: d.getHours(),
-    mi: d.getMinutes(),
-    sec: d.getSeconds() + d.getMilliseconds() / 1000,
+    centerScale,
+    x: (fraction: number) => scale * p(angle * fraction),
+    light: (fraction: number) => Math.cos(angle * fraction),
   };
 }
 
-function fromLocalParts(p: {
-  y: number;
-  mo: number;
-  d: number;
-  h: number;
-  mi: number;
-  sec?: number;
-}): number {
-  return new Date(p.y, p.mo, p.d, p.h, p.mi, Math.floor(p.sec || 0)).getTime() / 1000;
+type Projection = ReturnType<typeof createProjection>;
+
+function localDate(unix: number) {
+  return new Date(unix * 1000);
 }
 
-function daysInMonth(y: number, mo: number): number {
-  return new Date(y, mo + 1, 0).getDate();
+function localMidnight(unix: number) {
+  return localDate(unix).setHours(0, 0, 0, 0) / 1000;
 }
 
-/**
- * Pure-SVG Parallel Dual-Layer Diamond-Knurled Linear Time Fader:
- * - C^0 continuous month (top) and hour/day (bottom) non-linear rulers: zero jump across midnight or 1st of month.
- * - Sub-step continuous analog glide (`onPreviewUnix`) drives the chart live at 60/120fps while dragging.
- * - Proportional grid-aware first-step alignment + midnight/month boundary tactile detents.
- * - Shift-drag for 1-minute fine scrub; wheel scrub; zero-height-shift inline `-10 -5 -1 [val] +1 +5 +10` adjuster.
- */
-export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = ({
-  roleLabel,
-  valueUnix,
-  otherUnix,
-  onChangeUnix,
-  onPreviewUnix,
-  anchorBadge,
-  minuteStep = 10,
-  lang = "zh",
-}) => {
+function withDate(unix: number, date: Date) {
+  const time = localDate(unix);
+  return date.setHours(time.getHours(), time.getMinutes(), 0, 0) / 1000;
+}
+
+function shiftDays(unix: number, days: number) {
+  const date = localDate(unix);
+  date.setDate(date.getDate() + days);
+  return withDate(unix, date);
+}
+
+function snapTime(unix: number, minutes: number, direction = 0) {
+  const step = minutes * 60;
+  const offset = localDate(unix).getTimezoneOffset() * 60;
+  const grid = (unix - offset) / step;
+  const index = direction > 0 ? Math.floor(grid) + 1 : direction < 0 ? Math.ceil(grid) - 1 : Math.round(grid);
+  return index * step + offset;
+}
+
+interface Mark {
+  unix: number;
+  x: number;
+  labelX: number;
+  light: number;
+  rank: number;
+  label: string;
+  minor: boolean;
+}
+
+function rulerMarks(
+  track: Track, visualUnix: number, dayOrigin: number, projection: Projection,
+  midX: number, halfWidth: number, reserve: number, isEn: boolean
+) {
+  const date = track === "date";
+  const span = halfSpan[track];
+  const step = date ? DEFAULT_DATE_SURFACE.daysPerTick * DAY : HOUR / 2;
+  const origin = date ? dayOrigin : localDate(visualUnix).getTimezoneOffset() * 60;
+  const first = Math.ceil((visualUnix - span - origin) / step);
+  const last = Math.floor((visualUnix + span - origin) / step);
+  const marks: Mark[] = [];
+  for (let i = first; i <= last; i++) {
+    const unix = origin + i * step;
+    const fraction = (unix - visualUnix) / span;
+    const minor = !date && i % 2 !== 0;
+    if (minor && Math.abs(fraction) >= 0.55) continue;
+    // Sample the calendar at noon so DST cannot duplicate or skip a day label.
+    const d = localDate(unix + (date ? DAY / 2 : 0));
+    const day = d.getDate();
+    const month = d.getMonth() + 1;
+    const hour = d.getHours();
+    let label = "";
+    let rank = 0;
+    if (date) {
+      if (day === 1) {
+        const year = String(d.getFullYear()).slice(-2);
+        label = month === 1 ? (isEn ? `'${year}` : `${year}年`) : (isEn ? `M${month}` : `${month}月`);
+        rank = 3;
+      } else if (day <= 25 && day % DEFAULT_DATE_SURFACE.majorEveryDays === 0) {
+        label = String(day);
+        rank = 2;
+      }
+    } else if (!minor) {
+      if (hour === 0) {
+        label = isEn ? `${month}/${day}` : day === 1 ? `${month}月1日` : `${day}日`;
+        rank = 3;
+      } else if (hour % 3 === 0) {
+        label = isEn ? `${hour}h` : `${hour}时`;
+        rank = hour % 6 === 0 ? 2 : 1;
+      }
+    }
+    const light = minor ? clamp((0.55 - Math.abs(fraction)) * 5, 0, 1) : projection.light(fraction);
+    const x = midX + projection.x(fraction);
+    marks.push({ unix, x, labelX: x, label, rank, light, minor });
+  }
+
+  // Reserve the readout first, then month/year and midnight labels before smaller divisions.
+  const occupied = [{ x: midX, radius: reserve + 4 }];
+  const labels = marks.filter((m) => m.label).sort((a, b) => b.rank - a.rank || b.light - a.light);
+  for (const mark of labels) {
+    const radius = Array.from(mark.label).reduce((w, c) => w + (c.charCodeAt(0) > 127 ? 5 : 3.2), 3);
+    // Keep a month or midnight visible even when its tick is right at the rim.
+    const limit = halfWidth + 9 - radius;
+    mark.labelX = clamp(mark.x, midX - limit, midX + limit);
+    if (occupied.some((box) => Math.abs(box.x - mark.labelX) < box.radius + radius)) {
+      mark.label = "";
+    } else {
+      occupied.push({ x: mark.labelX, radius });
+    }
+  }
+  return marks;
+}
+
+// A single SVG path per drum. Both ends of each diagonal ride the same arc as the ticks.
+function knurlPath(unix: number, span: number, projection: Projection, midX: number) {
+  const pitch = 6 / projection.centerScale;
+  const phase = ((unix / span) % pitch + pitch) % pitch;
+  const x = (u: number) => (midX + projection.x(clamp(u, -1, 1))).toFixed(2);
+  let path = "";
+  for (let u = -Math.ceil(1 / pitch) * pitch - phase; u < 1; u += pitch) {
+    const a = x(u);
+    const b = x(u + pitch);
+    path += `M${a} 0L${b} 12M${b} 0L${a} 12`;
+  }
+  return path;
+}
+
+interface Drag {
+  id: number;
+  track: Track;
+  startX: number;
+  lastX: number;
+  x: number;
+  startUnix: number;
+  fine: boolean;
+  moved: boolean;
+  overshootPx: number;
+  tick?: Mark;
+}
+
+interface Motion {
+  unix: number;
+  target: number;
+  strain: number;
+  drag: Drag | null;
+  glide: { from: number; elapsed: number; blocked: number; confirm?: Track } | null;
+  recoil: { from: number; elapsed: number; bump: boolean } | null;
+  frame: number | null;
+  lastTime: number;
+}
+
+function useFaderMotion(
+  { valueUnix, minUnix = -Infinity, maxUnix = Infinity, minuteStep = 10,
+    onPreviewUnix, onChangeUnix }: VectorKnurledTimeFaderProps,
+  projection: Projection
+) {
+  const bound = (unix: number) => clamp(unix, minUnix, maxUnix);
+  const motion = useRef<Motion>({
+    unix: bound(valueUnix), target: bound(valueUnix), strain: 0,
+    drag: null, glide: null, recoil: null, frame: null, lastTime: 0,
+  });
+  const [view, setView] = useState({ unix: bound(valueUnix), strain: 0, pulse: 0 });
+  const [activeTrack, setActiveTrack] = useState<Track | null>(null);
+  const frameCallback = useRef<() => void>(() => {});
+
+  function requestFrame() {
+    const m = motion.current;
+    if (m.frame !== null) return;
+    m.lastTime = performance.now();
+    m.frame = requestAnimationFrame(() => frameCallback.current());
+  }
+
+  function startSmoothGlide(raw: number, track?: Track) {
+    const m = motion.current;
+    m.target = bound(raw);
+    const blocked = Math.sign(raw - m.target);
+    // Re-selecting the current day at the same h:mm confirms the selection in place.
+    const confirm = raw === m.unix ? track : undefined;
+    m.glide = { from: m.unix, elapsed: 0, blocked, confirm };
+    requestFrame();
+    return m.target;
+  }
+
+  function commit(raw: number, track?: Track) {
+    const next = startSmoothGlide(raw, track);
+    if (next !== valueUnix) onChangeUnix(next);
+    return next;
+  }
+
+  function applyDrag(drag: Drag) {
+    if (!drag.moved && Math.abs(drag.x - drag.startX) < 2) return;
+    drag.moved = true;
+    const dx = drag.x - drag.lastX;
+    if (!dx) return;
+    drag.lastX = drag.x;
+    const m = motion.current;
+    const fineScale = drag.track === "time" && drag.fine ? Math.max(1, minuteStep) : 1;
+    const secondsPerPx = halfSpan[drag.track] / (projection.centerScale * fineScale);
+    // Integrate from the clamped position so reversing direction immediately leaves the stop.
+    const raw = m.unix - dx * secondsPerPx;
+    m.unix = bound(raw);
+    const overshoot = raw - m.unix;
+    if (overshoot) {
+      drag.overshootPx += overshoot / secondsPerPx;
+      m.strain = Math.sign(overshoot) * 3 * Math.tanh(Math.abs(drag.overshootPx) / 28);
+      m.recoil = null;
+    } else if (drag.overshootPx) {
+      drag.overshootPx = 0;
+      m.recoil = { from: m.strain, elapsed: 0, bump: false };
+    }
+    onPreviewUnix?.(bound(Math.round(m.unix)));
+  }
+
+  function animate() {
+    const m = motion.current;
+    const now = performance.now();
+    const dt = clamp((now - m.lastTime) / 1000, 0.001, 0.05);
+    m.lastTime = now;
+    let pulse = 0;
+    if (m.drag) applyDrag(m.drag);
+    if (m.glide) {
+      const glide = m.glide;
+      glide.elapsed += dt;
+      const stationary = glide.from === m.target && !glide.confirm;
+      const t = stationary ? 1 : Math.min(1, glide.elapsed / GLIDE_SECONDS);
+      if (glide.confirm) pulse = (glide.confirm === "date" ? 1 : -1) * 4 * t * (1 - t);
+      m.unix = bound(m.target + (glide.from - m.target) * (1 - t) ** 3);
+      if (t === 1) {
+        m.glide = null;
+        if (glide.blocked) m.recoil = { from: glide.blocked * 3, elapsed: 0, bump: true };
+      }
+    }
+    if (m.recoil) {
+      const recoil = m.recoil;
+      recoil.elapsed += dt;
+      const t = Math.min(1, recoil.elapsed / RECOIL_SECONDS);
+      // A blocked click loads the spring on impact. A released drag is already loaded.
+      const weight = recoil.bump
+        ? 6.75 * t * (1 - t) ** 2
+        : (1 + 6 * t) * Math.exp(-6 * t) * (1 - t);
+      m.strain = t === 1 ? 0 : recoil.from * weight;
+      if (t === 1) m.recoil = null;
+    }
+    setView({ unix: m.unix, strain: m.strain, pulse });
+    m.frame = m.glide || m.recoil ? requestAnimationFrame(() => frameCallback.current()) : null;
+  }
+
+  // Pending frames always see the latest bounds, callbacks and measured geometry.
+  useLayoutEffect(() => { frameCallback.current = animate; });
+  useLayoutEffect(() => {
+    const m = motion.current;
+    m.unix = bound(m.unix);
+    if (!m.drag && m.target !== bound(valueUnix)) startSmoothGlide(valueUnix);
+  }, [valueUnix, minUnix, maxUnix]);
+
+  useEffect(() => () => {
+    const m = motion.current;
+    if (m.frame !== null) cancelAnimationFrame(m.frame);
+    m.frame = null;
+  }, []);
+
+  function selectMark(track: Track, mark: Mark) {
+    const target = track === "date"
+      ? withDate(motion.current.unix, localDate(mark.unix + DAY / 2))
+      : mark.unix;
+    commit(target, track);
+  }
+
+  function pointerDown(track: Track, marks: Mark[], e: React.PointerEvent<SVGRectElement>) {
+    const m = motion.current;
+    if (e.button !== 0 || m.drag) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const svg = e.currentTarget.ownerSVGElement!;
+    const rect = svg.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * svg.viewBox.baseVal.width / rect.width + m.strain;
+    const nearest = marks.reduce((a, b) => Math.abs(a.x - x) < Math.abs(b.x - x) ? a : b);
+    m.glide = null;
+    m.drag = {
+      id: e.pointerId, track, startX: e.clientX, lastX: e.clientX, x: e.clientX,
+      startUnix: m.unix, fine: e.shiftKey, moved: false, overshootPx: 0,
+      tick: Math.abs(nearest.x - x) <= 6 ? nearest : undefined,
+    };
+    setActiveTrack(track);
+  }
+
+  function pointerMove(e: React.PointerEvent<SVGRectElement>) {
+    const drag = motion.current.drag;
+    if (!drag || drag.id !== e.pointerId) return;
+    drag.x = e.clientX;
+    drag.fine = e.shiftKey;
+    requestFrame();
+  }
+
+  function pointerUp(e: React.PointerEvent<SVGRectElement>) {
+    const m = motion.current;
+    const drag = m.drag;
+    if (!drag || drag.id !== e.pointerId) return;
+    const released = e.type === "pointerup";
+    if (released) {
+      if (drag.x !== e.clientX) drag.fine = e.shiftKey;
+      drag.x = e.clientX;
+      applyDrag(drag);
+    }
+    m.drag = null;
+    setActiveTrack(null);
+    onPreviewUnix?.(null);
+    if (drag.overshootPx) m.recoil = { from: m.strain, elapsed: 0, bump: false };
+    if (!released || !drag.moved) {
+      if (released && drag.tick) selectMark(drag.track, drag.tick);
+      else startSmoothGlide(valueUnix);
+      return;
+    }
+
+    let next = m.unix;
+    if (next !== minUnix && next !== maxUnix) {
+      next = drag.track === "date"
+        ? shiftDays(drag.startUnix, Math.round((next - drag.startUnix) / DAY))
+        : snapTime(next, drag.fine ? 1 : minuteStep);
+    }
+    commit(next);
+  }
+
+  function wheel(track: Track, e: WheelEvent) {
+    const m = motion.current;
+    if (m.drag || !e.deltaY) return;
+    const dir = e.deltaY < 0 ? 1 : -1;
+    commit(track === "date" ? shiftDays(m.target, dir) : snapTime(m.target, e.shiftKey ? 1 : minuteStep, dir));
+  }
+
+  return {
+    visualUnix: bound(view.unix), wallStrainPx: view.strain, activeTrack, pulse: view.pulse,
+    commit, selectMark, pointerDown, pointerMove, pointerUp, wheel,
+  };
+}
+
+export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = (props) => {
+  const { roleLabel, valueUnix, otherUnix, anchorBadge, lang } = props;
   const isEn = lang === "en";
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState<number>(360);
-  const [activeTrack, setActiveTrack] = useState<"date" | "time" | null>(null);
-  const [datePhasePx, setDatePhasePx] = useState<number>(0);
-  const [timePhasePx, setTimePhasePx] = useState<number>(0);
-
-  const [visualUnix, setVisualUnix] = useState<number>(valueUnix);
-  const visualUnixRef = useRef<number>(valueUnix);
-  const targetUnixRef = useRef<number>(valueUnix);
-  const rafRef = useRef<number | null>(null);
-
+  const uid = useId();
+  const badgeText = isEn ? (roleLabel === "起" ? "FROM" : "TO") : roleLabel;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(360);
+  const [dayOrigin] = useState(() => localMidnight(valueUnix));
   const [editMode, setEditMode] = useState<"year" | "minute" | null>(null);
-  const [draftNumber, setDraftNumber] = useState<string>("");
+  const [draftNumber, setDraftNumber] = useState("");
 
-  const dragRef = useRef<{
-    track: "date" | "time";
-    lastX: number;
-    accumPx: number;
-    snappedUnix: number;
-  } | null>(null);
+  const bezelX = isEn ? 37 : 32;
+  const bezelW = Math.max(120, width - bezelX - 4);
+  const midX = bezelX + bezelW / 2;
+  const halfWidth = bezelW / 2 - 12;
+  const projection = useMemo(() => createProjection(halfWidth), [halfWidth]);
+  const motion = useFaderMotion(props, projection);
+  const { activeTrack, visualUnix, wallStrainPx } = motion;
+  const hairline = wallStrainPx ? COCKPIT.blocked : COCKPIT.frontier;
+  const readout = localDate(visualUnix);
+  const timeReserve = anchorBadge ? 60 : 44;
 
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return;
+  const wheelRef = useRef(motion.wheel);
+  useLayoutEffect(() => { wheelRef.current = motion.wheel; });
+  useLayoutEffect(() => {
+    const host = hostRef.current!;
     const sync = () => {
-      const w = Math.floor(el.getBoundingClientRect().width);
+      const w = Math.floor(host.getBoundingClientRect().width);
       if (w > 120) setWidth(w);
     };
     sync();
-    const ro = new ResizeObserver(sync);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  const startSmoothGlide = useCallback((nextTarget: number) => {
-    targetUnixRef.current = nextTarget;
-    if (rafRef.current !== null) return;
-
-    const tick = () => {
-      const cur = visualUnixRef.current;
-      const tgt = targetUnixRef.current;
-      const diff = tgt - cur;
-      if (Math.abs(diff) < 1.5 || Math.abs(diff) > 45 * 86400) {
-        visualUnixRef.current = tgt;
-        setVisualUnix(tgt);
-        rafRef.current = null;
-        return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(host);
+    // Non-passive so the dashboard stays put during a wheel scrub.
+    const wheel = (e: WheelEvent) => {
+      const track = (e.target as Element).closest("[data-track]")?.getAttribute("data-track");
+      if (track === "date" || track === "time") {
+        e.preventDefault();
+        wheelRef.current(track, e);
       }
-      const next = cur + diff * 0.28;
-      visualUnixRef.current = next;
-      setVisualUnix(next);
-      rafRef.current = requestAnimationFrame(tick);
     };
-    rafRef.current = requestAnimationFrame(tick);
-  }, []);
-
-  useEffect(() => {
-    if (!dragRef.current) {
-      startSmoothGlide(valueUnix);
-    }
-  }, [valueUnix, startSmoothGlide]);
-
-  useEffect(() => {
+    host.addEventListener("wheel", wheel, { passive: false });
     return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      observer.disconnect();
+      host.removeEventListener("wheel", wheel);
     };
   }, []);
 
-  const shiftDaysExact = useCallback((baseUnix: number, deltaDays: number) => {
-    const p = toLocalParts(baseUnix);
-    return fromLocalParts({ ...p, d: p.d + deltaDays, sec: 0 });
-  }, []);
+  function showAdjuster(mode: "year" | "minute") {
+    const d = localDate(valueUnix);
+    setDraftNumber(mode === "year" ? String(d.getFullYear()) : String(d.getMinutes()).padStart(2, "0"));
+    setEditMode(editMode === mode ? null : mode);
+  }
 
-  const computeNextTimeStep = useCallback(
-    (baseUnix: number, dir: 1 | -1, stepMin: number, basePx: number) => {
-      const stepSec = stepMin * 60;
-      const tzOffsetSec = -new Date(baseUnix * 1000).getTimezoneOffset() * 60;
-      const localSec = Math.round(baseUnix + tzOffsetSec);
-      const rem = ((localSec % stepSec) + stepSec) % stepSec;
-
-      let deltaSec: number;
-      if (rem === 0) {
-        deltaSec = dir * stepSec;
-      } else if (dir > 0) {
-        deltaSec = stepSec - rem;
-      } else {
-        deltaSec = -rem;
-      }
-
-      const frac = Math.max(0.25, Math.abs(deltaSec) / stepSec);
-      const curP = toLocalParts(baseUnix);
-      const minOfDay = curP.h * 60 + curP.mi + curP.sec / 60;
-      const crossesMidnight =
-        dir > 0
-          ? minOfDay + Math.abs(deltaSec) / 60 >= 1440
-          : minOfDay - Math.abs(deltaSec) / 60 < 0;
-      const detent = crossesMidnight ? 1.85 : 1.0;
-
-      return {
-        nextUnix: baseUnix + deltaSec,
-        deltaSec,
-        requiredPx: Math.max(3.5, basePx * frac * detent),
-      };
-    },
-    []
-  );
-
-  const computeNextDateStep = useCallback(
-    (baseUnix: number, dir: 1 | -1, basePx: number) => {
-      const curP = toLocalParts(baseUnix);
-      const crossesMonth =
-        dir > 0 ? curP.d === daysInMonth(curP.y, curP.mo) : curP.d === 1;
-      const detent = crossesMonth ? 1.9 : 1.0;
-      const nextUnix = shiftDaysExact(baseUnix, dir);
-      return {
-        nextUnix,
-        deltaSec: nextUnix - baseUnix,
-        requiredPx: basePx * detent,
-      };
-    },
-    [shiftDaysExact]
-  );
-
-  const handleTrackPointerDown = (
-    track: "date" | "time",
-    e: React.PointerEvent<SVGRectElement>
-  ) => {
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    setActiveTrack(track);
-    visualUnixRef.current = valueUnix;
-    targetUnixRef.current = valueUnix;
-    setVisualUnix(valueUnix);
-    dragRef.current = {
-      track,
-      lastX: e.clientX,
-      accumPx: 0,
-      snappedUnix: valueUnix,
-    };
-  };
-
-  const handleTrackPointerMove = (e: React.PointerEvent<SVGRectElement>) => {
-    const st = dragRef.current;
-    if (!st) return;
-    const dx = e.clientX - st.lastX;
-    if (dx === 0) return;
-    st.lastX = e.clientX;
-
-    if (st.track === "date") {
-      setDatePhasePx((p) => (p + dx) % 6);
-    } else {
-      setTimePhasePx((p) => (p + dx) % 6);
-    }
-
-    st.accumPx += dx;
-    const fineMode = e.shiftKey || minuteStep <= 1;
-    const effStepMin = fineMode ? 1 : minuteStep;
-    const basePx = st.track === "date" ? 15 : fineMode ? 4.5 : 11;
-
-    let nextSnapped = st.snappedUnix;
-    let guard = 0;
-    while (Math.abs(st.accumPx) > 0.5 && guard < 64) {
-      guard += 1;
-      const dir = (st.accumPx >= 0 ? 1 : -1) as 1 | -1;
-      const info =
-        st.track === "date"
-          ? computeNextDateStep(nextSnapped, dir, basePx)
-          : computeNextTimeStep(nextSnapped, dir, effStepMin, basePx);
-
-      if (Math.abs(st.accumPx) < info.requiredPx) break;
-      st.accumPx -= dir * info.requiredPx;
-      nextSnapped = info.nextUnix;
-      if (
-        st.track === "time" &&
-        toLocalParts(nextSnapped).d !== toLocalParts(st.snappedUnix).d
-      ) {
-        setDatePhasePx((p) => (p + dir * 3) % 6);
-      }
-    }
-
-    if (nextSnapped !== st.snappedUnix) {
-      st.snappedUnix = nextSnapped;
-      onChangeUnix(nextSnapped);
-    }
-
-    let subOffsetSec = 0;
-    if (Math.abs(st.accumPx) > 0.05) {
-      const dir = (st.accumPx >= 0 ? 1 : -1) as 1 | -1;
-      const pending =
-        st.track === "date"
-          ? computeNextDateStep(st.snappedUnix, dir, basePx)
-          : computeNextTimeStep(st.snappedUnix, dir, effStepMin, basePx);
-      const frac = Math.min(0.96, Math.abs(st.accumPx) / pending.requiredPx);
-      subOffsetSec = frac * pending.deltaSec;
-    }
-
-    const continuousUnix = st.snappedUnix + subOffsetSec;
-    visualUnixRef.current = continuousUnix;
-    targetUnixRef.current = continuousUnix;
-    setVisualUnix(continuousUnix);
-    onPreviewUnix?.(Math.round(continuousUnix));
-  };
-
-  const handleTrackPointerUp = () => {
-    const st = dragRef.current;
-    if (!st) return;
-    const effStepMin = minuteStep <= 1 ? 1 : minuteStep;
-    const basePx = st.track === "date" ? 15 : minuteStep <= 1 ? 4.5 : 11;
-
-    let finalUnix = st.snappedUnix;
-    if (Math.abs(st.accumPx) > 0.5) {
-      const dir = (st.accumPx >= 0 ? 1 : -1) as 1 | -1;
-      const pending =
-        st.track === "date"
-          ? computeNextDateStep(st.snappedUnix, dir, basePx)
-          : computeNextTimeStep(st.snappedUnix, dir, effStepMin, basePx);
-      if (Math.abs(st.accumPx) >= pending.requiredPx * 0.55) {
-        finalUnix = pending.nextUnix;
-        onChangeUnix(finalUnix);
-      }
-    }
-
-    dragRef.current = null;
-    setActiveTrack(null);
-    onPreviewUnix?.(null);
-    startSmoothGlide(finalUnix);
-  };
-
-  const handleTrackWheel = (
-    track: "date" | "time",
-    e: React.WheelEvent<SVGRectElement>
-  ) => {
-    e.preventDefault();
-    const dir = (e.deltaY < 0 ? 1 : -1) as 1 | -1;
-    if (track === "date") {
-      setDatePhasePx((p) => (p + dir * 4) % 6);
-      onChangeUnix(shiftDaysExact(valueUnix, dir));
-    } else {
-      setTimePhasePx((p) => (p + dir * 4) % 6);
-      const effStep = e.shiftKey ? 1 : minuteStep;
-      const info = computeNextTimeStep(valueUnix, dir, effStep, 11);
-      onChangeUnix(info.nextUnix);
-    }
-  };
-
-  const readoutParts = useMemo(() => toLocalParts(valueUnix), [valueUnix]);
-  const visualParts = useMemo(() => toLocalParts(visualUnix), [visualUnix]);
-
-  const bezelX = 32;
-  const bezelW = Math.max(120, width - bezelX - 4);
-  const midX = bezelX + bezelW / 2;
-  const halfSpanPx = Math.max(54, bezelW / 2 - 10);
-
-  const { dateMarks, timeMarks, otherShadowX } = useMemo(() => {
-    const vp = visualParts;
-    const dimCur = daysInMonth(vp.y, vp.mo);
-    const monthProgress =
-      (vp.d - 1 + (vp.h + vp.mi / 60 + vp.sec / 3600) / 24) / Math.max(1, dimCur);
-
-    const centerDateReserve = 78;
-    const centerTimeReserve = anchorBadge ? 64 : 50;
-
-    const mCandidates: Array<{
-      key: string;
-      x: number;
-      text: string;
-      major: boolean;
-      targetUnix: number;
-    }> = [];
-
-    for (let k = -6; k <= 6; k++) {
-      const o = k - monthProgress;
-      if (Math.abs(o) < 0.08) continue;
-      const pos = (Math.sign(o) * Math.abs(o)) / (Math.abs(o) + 1.35);
-      const dObj = new Date(vp.y, vp.mo + k, 1);
-      const ny = dObj.getFullYear();
-      const nmo = dObj.getMonth();
-      const nd = Math.min(readoutParts.d, daysInMonth(ny, nmo));
-      mCandidates.push({
-        key: `m-${ny}-${nmo}`,
-        x: midX + pos * halfSpanPx,
-        text: isEn
-          ? nmo === 0
-            ? `${String(ny).slice(2)}/1`
-            : `M${nmo + 1}`
-          : nmo === 0
-            ? `${String(ny).slice(2)}年1月`
-            : `${nmo + 1}月`,
-        major: nmo === 0 || Math.abs(k) === 1,
-        targetUnix: fromLocalParts({
-          ...readoutParts,
-          y: ny,
-          mo: nmo,
-          d: nd,
-          sec: 0,
-        }),
-      });
-    }
-
-    const keptDate: typeof mCandidates = [];
-    for (const side of [-1, 1]) {
-      const sideList = mCandidates
-        .filter((c) => Math.sign(c.x - midX) === side)
-        .sort(
-          (a, b) =>
-            (b.major ? 1 : 0) - (a.major ? 1 : 0) ||
-            Math.abs(a.x - midX) - Math.abs(b.x - midX)
-        );
-      for (const c of sideList) {
-        const estW = c.text.length * 6.8 + 6;
-        if (
-          Math.abs(c.x - midX) < centerDateReserve + estW / 2 ||
-          c.x - estW / 2 < bezelX + 2 ||
-          c.x + estW / 2 > bezelX + bezelW - 2
-        ) {
-          continue;
-        }
-        if (
-          keptDate.some(
-            (k) => Math.abs(k.x - c.x) < (k.text.length * 6.8 + estW) / 2 + 7
-          )
-        ) {
-          continue;
-        }
-        keptDate.push(c);
-      }
-    }
-
-    const tCandidates: Array<{
-      key: string;
-      x: number;
-      text: string;
-      major: boolean;
-      targetUnix: number;
-    }> = [];
-
-    const tzOffsetSec = -new Date(visualUnix * 1000).getTimezoneOffset() * 60;
-    const absLocalHourBase = Math.floor((visualUnix + tzOffsetSec) / 3600);
-    for (let k = -8; k <= 8; k++) {
-      const absH = absLocalHourBase + k;
-      const hOfDay = ((absH % 24) + 24) % 24;
-      if (hOfDay === 0) continue;
-      const tMarkUnix = absH * 3600 - tzOffsetSec;
-      const oHours = (tMarkUnix - visualUnix) / 3600;
-      if (Math.abs(oHours) < 0.15) continue;
-      const pos = (Math.sign(oHours) * Math.abs(oHours)) / (Math.abs(oHours) + 4.5);
-      tCandidates.push({
-        key: `ah-${absH}`,
-        x: midX + pos * halfSpanPx,
-        text: isEn ? `${hOfDay}h` : `${hOfDay}时`,
-        major: hOfDay % 6 === 0,
-        targetUnix: tMarkUnix,
-      });
-    }
-
-    const absLocalDayBase = Math.floor((visualUnix + tzOffsetSec) / 86400);
-    for (let j = -3; j <= 4; j++) {
-      const absD = absLocalDayBase + j;
-      const tMidUnix = absD * 86400 - tzOffsetSec;
-      const oHours = (tMidUnix - visualUnix) / 3600;
-      if (Math.abs(oHours) < 0.15) continue;
-      const pos = (Math.sign(oHours) * Math.abs(oHours)) / (Math.abs(oHours) + 4.5);
-      const dp = toLocalParts(tMidUnix);
-      tCandidates.push({
-        key: `ad-${dp.y}-${dp.mo}-${dp.d}`,
-        x: midX + pos * halfSpanPx,
-        text: isEn
-          ? `${dp.mo + 1}/${dp.d}`
-          : dp.d === 1
-            ? `${dp.mo + 1}月1日`
-            : `${dp.d}日`,
-        major: true,
-        targetUnix: tMidUnix,
-      });
-    }
-
-    const keptTime: typeof tCandidates = [];
-    for (const side of [-1, 1]) {
-      const sideList = tCandidates
-        .filter((c) => Math.sign(c.x - midX) === side)
-        .sort(
-          (a, b) =>
-            (b.major ? 1 : 0) - (a.major ? 1 : 0) ||
-            Math.abs(a.x - midX) - Math.abs(b.x - midX)
-        );
-      for (const c of sideList) {
-        const estW = c.text.length * 6.8 + 6;
-        if (
-          Math.abs(c.x - midX) < centerTimeReserve + estW / 2 ||
-          c.x - estW / 2 < bezelX + 2 ||
-          c.x + estW / 2 > bezelX + bezelW - 2
-        ) {
-          continue;
-        }
-        if (
-          keptTime.some(
-            (k) => Math.abs(k.x - c.x) < (k.text.length * 6.8 + estW) / 2 + 7
-          )
-        ) {
-          continue;
-        }
-        keptTime.push(c);
-      }
-    }
-
-    const diffHours = (otherUnix - visualUnix) / 3600;
-    const shadowX =
-      Math.abs(diffHours) > 0.08
-        ? midX +
-          ((Math.sign(diffHours) * Math.abs(diffHours)) /
-            (Math.abs(diffHours) + 4.5)) *
-            halfSpanPx
-        : null;
-
-    return {
-      dateMarks: keptDate,
-      timeMarks: keptTime,
-      otherShadowX: shadowX,
-    };
-  }, [
-    visualParts,
-    visualUnix,
-    otherUnix,
-    readoutParts,
-    midX,
-    halfSpanPx,
-    bezelX,
-    bezelW,
-    anchorBadge,
-    isEn,
-  ]);
-
-  const uid = roleLabel === "起" ? "start" : "end";
-  const badgeText = isEn ? (roleLabel === "起" ? "FROM" : "TO") : roleLabel;
-
-  const openYearAdjuster = () => {
-    setDraftNumber(String(readoutParts.y));
-    setEditMode((m) => (m === "year" ? null : "year"));
-  };
-
-  const openMinuteAdjuster = () => {
-    setDraftNumber(String(readoutParts.mi).padStart(2, "0"));
-    setEditMode((m) => (m === "minute" ? null : "minute"));
-  };
-
-  const stepAdjuster = (delta: number) => {
+  function adjust(number: number, relative: boolean) {
+    const d = localDate(valueUnix);
     if (editMode === "year") {
-      const ny = Math.max(2020, Math.min(2035, readoutParts.y + delta));
-      const nd = Math.min(readoutParts.d, daysInMonth(ny, readoutParts.mo));
-      const next = fromLocalParts({ ...readoutParts, y: ny, d: nd, sec: 0 });
-      setDraftNumber(String(ny));
-      onChangeUnix(next);
-    } else if (editMode === "minute") {
-      const next = valueUnix + delta * 60;
-      const np = toLocalParts(next);
-      setDraftNumber(String(np.mi).padStart(2, "0"));
-      onChangeUnix(next);
+      const year = clamp(number + (relative ? d.getFullYear() : 0), 2020, 2035);
+      const lastDay = new Date(year, d.getMonth() + 1, 0).getDate();
+      d.setFullYear(year, d.getMonth(), Math.min(d.getDate(), lastDay));
+      d.setSeconds(0, 0);
+    } else if (relative) {
+      d.setTime(d.getTime() + number * 60000);
+    } else {
+      d.setMinutes(clamp(number, 0, 59), 0, 0);
     }
-  };
+    const result = localDate(motion.commit(d.getTime() / 1000));
+    setDraftNumber(editMode === "year" ? String(result.getFullYear()) : String(result.getMinutes()).padStart(2, "0"));
+  }
 
-  const commitDraftNumber = () => {
-    const v = Number(draftNumber.trim());
-    if (Number.isFinite(v)) {
-      if (editMode === "year") {
-        const ny = Math.max(2020, Math.min(2035, Math.round(v)));
-        const nd = Math.min(readoutParts.d, daysInMonth(ny, readoutParts.mo));
-        onChangeUnix(fromLocalParts({ ...readoutParts, y: ny, d: nd, sec: 0 }));
-      } else if (editMode === "minute") {
-        const nmi = Math.max(0, Math.min(59, Math.round(v)));
-        onChangeUnix(fromLocalParts({ ...readoutParts, mi: nmi, sec: 0 }));
-      }
-    }
+  function commitDraftNumber() {
+    const v = Number(draftNumber);
+    if (draftNumber.trim() && Number.isFinite(v)) adjust(Math.round(v), false);
     setEditMode(null);
-  };
+  }
 
-  const knurlPitch = 6;
-  const knurlCount = Math.ceil((bezelW + 24) / knurlPitch);
+  function renderSurface(track: Track) {
+    const upper = track === "date";
+    const y = upper ? 19.5 : 32.5;
+    const active = activeTrack === track;
+    const marks = rulerMarks(track, visualUnix, dayOrigin, projection, midX, halfWidth, upper ? 72 : timeReserve, isEn);
+    const shadow = (otherUnix - visualUnix) / halfSpan[track];
+    const shadowX = midX + projection.x(clamp(shadow, -1, 1));
+    return (
+      <g data-track={track}>
+        <rect x={midX - halfWidth} y={y} width={2 * halfWidth} height={12} fill={`url(#metal-${uid})`} />
+        <path
+          d={knurlPath(visualUnix, halfSpan[track], projection, midX)}
+          transform={`translate(0 ${y})`}
+          stroke={active ? COCKPIT.frontier : COCKPIT.muted}
+          strokeWidth={0.75}
+          opacity={active ? 0.56 : 0.38}
+        />
+        <rect x={midX - halfWidth} y={y} width={2 * halfWidth} height={12} fill={`url(#shade-${uid})`} />
+        {marks.map((mark) => {
+          const prominent = mark.rank >= 2;
+          const length = mark.minor ? 3 : mark.rank === 3 ? 11 : prominent ? 9 : 6;
+          const edge = upper ? y : y + 12;
+          const direction = upper ? 1 : -1;
+          const start = edge - direction * (mark.minor ? 0 : prominent ? 5 : 2.5);
+          return (
+            <g key={mark.unix} transform={`translate(${mark.x} 0)`}>
+              <path
+                d={`M0 ${start}V${edge + direction * length}`}
+                stroke={prominent ? COCKPIT.fg : "#B6C0D0"}
+                strokeWidth={prominent ? 1.25 : 0.9}
+                opacity={mark.minor ? 0.45 * mark.light : (0.23 + 0.77 * mark.light) * (prominent ? 1 : 0.75)}
+              />
+              {mark.label && (
+                <text
+                  x={mark.labelX - mark.x}
+                  y={upper ? 11.5 : 60}
+                  textAnchor="middle"
+                  fontSize={9.5}
+                  fontWeight={prominent ? 700 : 500}
+                  fill={mark.rank === 3 ? COCKPIT.fg : "#B6C0D0"}
+                  opacity={0.6 + 0.4 * mark.light}
+                  className="cursor-pointer"
+                  onClick={() => motion.selectMark(track, mark)}
+                >
+                  {mark.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+        {(upper || Math.abs(shadow) <= 1) && (
+          <path
+            d={`M${shadowX} ${y}v12`}
+            stroke={COCKPIT.fg}
+            strokeWidth={1.25}
+            strokeDasharray="2 2"
+            opacity={Math.abs(shadow) > 1 ? 0.35 : 0.6}
+          />
+        )}
+        <rect
+          x={bezelX}
+          y={upper ? 14 : 32}
+          width={bezelW}
+          height={18}
+          fill="transparent"
+          className="cursor-ew-resize"
+          style={{ touchAction: "none" }}
+          onPointerDown={(e) => motion.pointerDown(track, marks, e)}
+          onPointerMove={motion.pointerMove}
+          onPointerUp={motion.pointerUp}
+          onPointerCancel={motion.pointerUp}
+          onLostPointerCapture={motion.pointerUp}
+        />
+      </g>
+    );
+  }
 
   return (
-    <div ref={hostRef} className="relative w-full select-none" style={{ height: 58 }}>
-      <svg
-        width={width}
-        height={58}
-        viewBox={`0 0 ${width} 58`}
-        className="block w-full h-full overflow-visible"
-      >
+    <div ref={hostRef} className="relative w-full select-none font-sans tabular-nums" style={{ height: 64 }}>
+      <svg width={width} height={64} viewBox={`0 0 ${width} 64`} className="block w-full h-full overflow-visible">
         <defs>
-          <linearGradient id={`chamfer-fade-${uid}`} x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor="#000000" />
-            <stop offset="4.5%" stopColor="#FFFFFF" />
-            <stop offset="95.5%" stopColor="#FFFFFF" />
-            <stop offset="100%" stopColor="#000000" />
+          <linearGradient id={`metal-${uid}`} x2="0%" y2="100%">
+            <stop stopColor="#252D3B" />
+            <stop offset="18%" stopColor="#394354" />
+            <stop offset="55%" stopColor="#222A36" />
+            <stop offset="100%" stopColor={COCKPIT.canvasBg} />
           </linearGradient>
-          <mask id={`knurl-aperture-${uid}`}>
-            <rect
-              x={bezelX + 6}
-              y={18.8}
-              width={Math.max(20, bezelW - 12)}
-              height={20.4}
-              rx={2}
-              fill={`url(#chamfer-fade-${uid})`}
-            />
-          </mask>
-          <clipPath id={`track-top-clip-${uid}`}>
-            <rect x={bezelX + 6} y={18.8} width={Math.max(20, bezelW - 12)} height={10} />
-          </clipPath>
-          <clipPath id={`track-bot-clip-${uid}`}>
-            <rect x={bezelX + 6} y={29.2} width={Math.max(20, bezelW - 12)} height={10} />
-          </clipPath>
+          <linearGradient id={`shade-${uid}`}>
+            <stop stopColor={COCKPIT.canvasBg} stopOpacity={0.92} />
+            <stop offset="30%" stopColor={COCKPIT.canvasBg} stopOpacity={0.08} />
+            <stop offset="70%" stopColor={COCKPIT.canvasBg} stopOpacity={0.08} />
+            <stop offset="100%" stopColor={COCKPIT.canvasBg} stopOpacity={0.92} />
+          </linearGradient>
         </defs>
 
-        {/* Left Role Stamp */}
         <rect
-          x={1}
-          y={18}
-          width={26}
-          height={22}
-          rx={4}
+          x={1} y={20} width={bezelX - 6} height={24} rx={4}
           fill={roleLabel === "起" ? COCKPIT.panelBg : COCKPIT.frontierFill}
           stroke={roleLabel === "起" ? COCKPIT.axisLine : COCKPIT.frontier}
-          strokeWidth={1.1}
         />
         <text
-          x={14}
-          y={32.8}
-          textAnchor="middle"
-          fontSize={isEn ? 8.5 : 10.5}
-          fontWeight={800}
+          x={bezelX / 2 - 2} y={35.5} textAnchor="middle"
+          fontSize={isEn ? 8.5 : 10.5} fontWeight={800}
           fill={roleLabel === "起" ? COCKPIT.fg : COCKPIT.frontier}
         >
           {badgeText}
         </text>
 
-        {/* Top Month Ruler */}
-        <g>
-          {dateMarks.map((m) => (
-            <g
-              key={m.key}
-              className="cursor-pointer"
-              onClick={() => onChangeUnix(m.targetUnix)}
-            >
-              <line
-                x1={m.x}
-                y1={13.5}
-                x2={m.x}
-                y2={17.8}
-                stroke={m.major ? COCKPIT.axisLine : COCKPIT.gridMajor}
-                strokeWidth={m.major ? 1.1 : 0.85}
-              />
-              <text
-                x={m.x}
-                y={11}
-                textAnchor="middle"
-                fontSize={9.5}
-                fontWeight={m.major ? 700 : 500}
-                fill={m.major ? COCKPIT.fg : COCKPIT.muted}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {m.text}
-              </text>
-            </g>
-          ))}
-
-          {/* Center Date Readout */}
-          <g>
-            <rect
-              x={midX - 72}
-              y={0.5}
-              width={144}
-              height={15.5}
-              rx={3}
-              fill={COCKPIT.calloutBg}
-              stroke={activeTrack === "date" ? COCKPIT.frontier : COCKPIT.axisLine}
-              strokeWidth={activeTrack === "date" ? 1.3 : 0.9}
-            />
-            <g className="cursor-pointer" onClick={openYearAdjuster}>
-              <text
-                x={midX - 64}
-                y={11.5}
-                fontSize={10}
-                fontWeight={800}
-                fill={COCKPIT.frontier}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {readoutParts.y}
-                {isEn ? "▾" : "年▾"}
-              </text>
-              <line
-                x1={midX - 64}
-                y1={13.8}
-                x2={midX - 24}
-                y2={13.8}
-                stroke={COCKPIT.frontier}
-                strokeWidth={0.75}
-                strokeDasharray="1.5 1.5"
-              />
-            </g>
-            <text
-              x={midX + 18}
-              y={11.5}
-              textAnchor="middle"
-              fontSize={10}
-              fontWeight={700}
-              fill={COCKPIT.fg}
-              style={{ fontVariantNumeric: "tabular-nums" }}
-            >
-              {isEn
-                ? `${readoutParts.mo + 1}/${readoutParts.d} ${WEEKDAYS_EN[readoutParts.w]}`
-                : `${readoutParts.mo + 1}月${readoutParts.d}日 ${WEEKDAYS_ZH[readoutParts.w]}`}
-            </text>
-          </g>
+        {/* The whole assembly flexes at a stop. Its phases remain pinned to the limit. */}
+        <g transform={`translate(${-wallStrainPx} 0)`}>
+          <rect
+            x={bezelX} y={18.5} width={bezelW} height={27} rx={5}
+            fill={COCKPIT.panelBg} stroke={activeTrack ? COCKPIT.frontier : COCKPIT.axisLine}
+          />
+          {renderSurface("date")}
+          {renderSurface("time")}
+          <path d={`M${bezelX + 1} 32h${bezelW - 2}`} stroke={COCKPIT.canvasBg} pointerEvents="none" />
+          {[-1, 1].map((side) => {
+            const blocked = Math.sign(wallStrainPx) === side;
+            return (
+              <g key={side} transform={`translate(${midX + side * (bezelW / 2 - 6)} 0)`} pointerEvents="none">
+                <rect
+                  x={-3.5} y={20} width={7} height={24} rx={2}
+                  fill={COCKPIT.calloutBg} stroke={blocked ? COCKPIT.blocked : COCKPIT.gridMajor}
+                />
+                {[23, 26, 29, 35, 38, 41].map((gy) => (
+                  <path key={gy} d={`M-2 ${gy}h4`} stroke={blocked ? COCKPIT.blocked : COCKPIT.axisLine} />
+                ))}
+              </g>
+            );
+          })}
         </g>
 
-        {/* Unified Outer Knurled Fader Bezel */}
-        <rect
-          x={bezelX}
-          y={18}
-          width={bezelW}
-          height={22}
-          rx={5}
-          fill={COCKPIT.panelBg}
-          stroke={activeTrack ? COCKPIT.frontier : COCKPIT.axisLine}
-          strokeWidth={1.3}
-        />
-
-        {activeTrack === "date" && (
-          <rect
-            x={bezelX + 1}
-            y={18.6}
-            width={bezelW - 2}
-            height={10.2}
-            rx={3}
-            fill={COCKPIT.frontierFill}
-          />
-        )}
-        {activeTrack === "time" && (
-          <rect
-            x={bezelX + 1}
-            y={29.2}
-            width={bezelW - 2}
-            height={10.2}
-            rx={3}
-            fill={COCKPIT.frontierFill}
-          />
-        )}
-
-        {/* Pure Vector Diamond Cross-Knurling */}
-        <g mask={`url(#knurl-aperture-${uid})`} pointerEvents="none">
-          <g clipPath={`url(#track-top-clip-${uid})`}>
-            <g transform={`translate(${datePhasePx.toFixed(2)}, 0)`}>
-              {Array.from({ length: knurlCount }, (_, i) => {
-                const x0 = bezelX - 12 + i * knurlPitch;
-                return (
-                  <g key={`kd-${i}`}>
-                    <line
-                      x1={x0}
-                      y1={18.5}
-                      x2={x0 + 5.6}
-                      y2={29}
-                      stroke={activeTrack === "date" ? COCKPIT.frontier : COCKPIT.axisLine}
-                      strokeWidth={0.8}
-                      opacity={activeTrack === "date" ? 0.85 : 0.52}
-                    />
-                    <line
-                      x1={x0 + 5.6}
-                      y1={18.5}
-                      x2={x0}
-                      y2={29}
-                      stroke={activeTrack === "date" ? COCKPIT.frontier : COCKPIT.axisLine}
-                      strokeWidth={0.8}
-                      opacity={activeTrack === "date" ? 0.65 : 0.36}
-                    />
-                  </g>
-                );
-              })}
-            </g>
-          </g>
-
-          <g clipPath={`url(#track-bot-clip-${uid})`}>
-            <g transform={`translate(${timePhasePx.toFixed(2)}, 0)`}>
-              {Array.from({ length: knurlCount }, (_, i) => {
-                const x0 = bezelX - 12 + i * knurlPitch;
-                return (
-                  <g key={`kt-${i}`}>
-                    <line
-                      x1={x0}
-                      y1={29}
-                      x2={x0 + 5.6}
-                      y2={39.5}
-                      stroke={activeTrack === "time" ? COCKPIT.frontier : COCKPIT.axisLine}
-                      strokeWidth={0.8}
-                      opacity={activeTrack === "time" ? 0.85 : 0.52}
-                    />
-                    <line
-                      x1={x0 + 5.6}
-                      y1={29}
-                      x2={x0}
-                      y2={39.5}
-                      stroke={activeTrack === "time" ? COCKPIT.frontier : COCKPIT.axisLine}
-                      strokeWidth={0.8}
-                      opacity={activeTrack === "time" ? 0.65 : 0.36}
-                    />
-                  </g>
-                );
-              })}
-            </g>
-          </g>
-        </g>
-
-        {/* Machined End-Guard Rim Grooves */}
-        {[bezelX + 1.5, bezelX + bezelW - 6.5].map((rx, sideIdx) => (
-          <g key={`end-rim-${sideIdx}`} pointerEvents="none">
-            <rect
-              x={rx}
-              y={18.8}
-              width={5}
-              height={20.4}
-              rx={1.5}
-              fill={COCKPIT.panelBg}
-            />
-            {[21, 24, 27, 31, 34, 37].map((gy) => (
-              <line
-                key={gy}
-                x1={rx + 0.8}
-                y1={gy}
-                x2={rx + 4.2}
-                y2={gy}
-                stroke={COCKPIT.gridMajor}
-                strokeWidth={0.85}
-              />
-            ))}
-          </g>
-        ))}
-
-        {/* Inner Parallel Seam */}
-        <line
-          x1={bezelX + 1}
-          y1={29}
-          x2={bezelX + bezelW - 1}
-          y2={29}
-          stroke={COCKPIT.gridMajor}
-          strokeWidth={0.85}
-          pointerEvents="none"
-        />
-
-        {/* Opposite Fader Shadow Marker */}
-        {otherShadowX !== null &&
-          otherShadowX > bezelX + 8 &&
-          otherShadowX < bezelX + bezelW - 8 && (
-            <line
-              x1={otherShadowX}
-              y1={19}
-              x2={otherShadowX}
-              y2={39}
-              stroke={COCKPIT.muted}
-              strokeWidth={1.1}
-              strokeDasharray="2 2"
-              opacity={0.5}
-              pointerEvents="none"
-            />
-          )}
-
-        {/* Center Vernier Hairline */}
         <g pointerEvents="none">
-          <line
-            x1={midX}
-            y1={16.5}
-            x2={midX}
-            y2={41.5}
-            stroke={COCKPIT.frontier}
-            strokeWidth={1.4}
-          />
-          <polygon
-            points={`${midX - 2.6},18 ${midX + 2.6},18 ${midX},20.8`}
-            fill={COCKPIT.frontier}
-          />
-          <polygon
-            points={`${midX - 2.6},40 ${midX + 2.6},40 ${midX},37.2`}
-            fill={COCKPIT.frontier}
-          />
+          <path d={`M${midX} 16.5V47.5`} stroke={hairline} strokeWidth={1.5} />
+          <path d={`M${midX - 3} 18h6l-3 4z M${midX - 3} 46h6l-3 -4z`} fill={hairline} />
         </g>
 
-        {/* Interactive Drag & Wheel Surfaces */}
-        <rect
-          x={bezelX}
-          y={17.5}
-          width={bezelW}
-          height={11.5}
-          fill="transparent"
-          className="cursor-ew-resize"
-          style={{ touchAction: "none" }}
-          onPointerDown={(e) => handleTrackPointerDown("date", e)}
-          onPointerMove={handleTrackPointerMove}
-          onPointerUp={handleTrackPointerUp}
-          onPointerCancel={handleTrackPointerUp}
-          onWheel={(e) => handleTrackWheel("date", e)}
-        />
-        <rect
-          x={bezelX}
-          y={29}
-          width={bezelW}
-          height={11.5}
-          fill="transparent"
-          className="cursor-ew-resize"
-          style={{ touchAction: "none" }}
-          onPointerDown={(e) => handleTrackPointerDown("time", e)}
-          onPointerMove={handleTrackPointerMove}
-          onPointerUp={handleTrackPointerUp}
-          onPointerCancel={handleTrackPointerUp}
-          onWheel={(e) => handleTrackWheel("time", e)}
-        />
-
-        {/* Bottom Hour & Day Ruler */}
-        <g>
-          {timeMarks.map((m) => (
-            <g
-              key={m.key}
-              className="cursor-pointer"
-              onClick={() => onChangeUnix(m.targetUnix)}
-            >
-              <line
-                x1={m.x}
-                y1={40.2}
-                x2={m.x}
-                y2={44.2}
-                stroke={m.major ? COCKPIT.axisLine : COCKPIT.gridMajor}
-                strokeWidth={m.major ? 1.1 : 0.85}
-              />
-              <text
-                x={m.x}
-                y={54.5}
-                textAnchor="middle"
-                fontSize={9.5}
-                fontWeight={m.major ? 700 : 500}
-                fill={m.major ? COCKPIT.fg : COCKPIT.muted}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {m.text}
-              </text>
-            </g>
-          ))}
-
-          {/* Center Time Readout */}
-          <g>
-            <rect
-              x={midX - (anchorBadge ? 60 : 44)}
-              y={42}
-              width={anchorBadge ? 120 : 88}
-              height={15.5}
-              rx={3}
-              fill={COCKPIT.calloutBg}
-              stroke={activeTrack === "time" ? COCKPIT.frontier : COCKPIT.axisLine}
-              strokeWidth={activeTrack === "time" ? 1.3 : 0.9}
-            />
-            <text
-              x={midX - (anchorBadge ? 52 : 36)}
-              y={53}
-              fontSize={10}
-              fontWeight={700}
-              fill={COCKPIT.fg}
-              style={{ fontVariantNumeric: "tabular-nums" }}
-            >
-              {String(readoutParts.h).padStart(2, "0")}
-              {isEn ? ":" : "时"}
+        <g data-track="date">
+          <rect
+            x={midX - 72} y={0.5} width={144} height={16} rx={3}
+            fill={COCKPIT.calloutBg}
+            stroke={activeTrack === "date" || motion.pulse > 0 ? COCKPIT.frontier : COCKPIT.axisLine}
+          />
+          <rect x={midX - 72} y={0.5} width={144} height={16} rx={3} fill={COCKPIT.frontier} opacity={Math.max(0, motion.pulse) * 0.25} />
+          <g className="cursor-pointer" onClick={() => showAdjuster("year")}>
+            <text x={midX - 64} y={12} fontSize={10} fontWeight={800} fill={COCKPIT.frontier}>
+              {readout.getFullYear()}{isEn ? "▾" : "年▾"}
             </text>
-            <g className="cursor-pointer" onClick={openMinuteAdjuster}>
-              <text
-                x={midX - (anchorBadge ? 27 : 11)}
-                y={53}
-                fontSize={10}
-                fontWeight={800}
-                fill={COCKPIT.frontier}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {String(readoutParts.mi).padStart(2, "0")}
-                {isEn ? "▾" : "分▾"}
-              </text>
-              <line
-                x1={midX - (anchorBadge ? 27 : 11)}
-                y1={55.3}
-                x2={midX + (anchorBadge ? 2 : 18)}
-                y2={55.3}
-                stroke={COCKPIT.frontier}
-                strokeWidth={0.75}
-                strokeDasharray="1.5 1.5"
-              />
-            </g>
-            {anchorBadge && (
-              <text
-                x={midX + 32}
-                y={52.8}
-                textAnchor="middle"
-                fontSize={9}
-                fontWeight={700}
-                fill={COCKPIT.frontier}
-              >
-                · {anchorBadge}
-              </text>
-            )}
+            <path d={`M${midX - 64} 14h40`} stroke={COCKPIT.frontier} strokeWidth={0.75} strokeDasharray="1.5 1.5" />
           </g>
+          <text x={midX + 20} y={12} textAnchor="middle" fontSize={10} fontWeight={700} fill={COCKPIT.fg}>
+            {isEn
+              ? `${readout.getMonth() + 1}/${readout.getDate()} ${WEEKDAYS_EN[readout.getDay()]}`
+              : `${readout.getMonth() + 1}月${readout.getDate()}日 ${WEEKDAYS_ZH[readout.getDay()]}`}
+          </text>
+        </g>
+        <g data-track="time" transform={`translate(${midX - timeReserve} 47.5)`}>
+          <rect
+            width={timeReserve * 2} height={16} rx={3}
+            fill={COCKPIT.calloutBg}
+            stroke={activeTrack === "time" || motion.pulse < 0 ? COCKPIT.frontier : COCKPIT.axisLine}
+          />
+          <rect width={timeReserve * 2} height={16} rx={3} fill={COCKPIT.frontier} opacity={Math.max(0, -motion.pulse) * 0.25} />
+          <text x={anchorBadge ? 8 : 14} y={11} fontSize={10} fontWeight={700} fill={COCKPIT.fg}>
+            {String(readout.getHours()).padStart(2, "0")}{isEn ? ":" : "时"}
+          </text>
+          <g className="cursor-pointer" onClick={() => showAdjuster("minute")}>
+            <text x={anchorBadge ? 33 : 39} y={11} fontSize={10} fontWeight={800} fill={COCKPIT.frontier}>
+              {String(readout.getMinutes()).padStart(2, "0")}{isEn ? "▾" : "分▾"}
+            </text>
+            <path d={`M${anchorBadge ? 33 : 39} 13.5h29`} stroke={COCKPIT.frontier} strokeWidth={0.75} strokeDasharray="1.5 1.5" />
+          </g>
+          {anchorBadge && (
+            <text x={92} y={11} textAnchor="middle" fontSize={9} fontWeight={700} fill={COCKPIT.frontier}>
+              · {anchorBadge}
+            </text>
+          )}
         </g>
       </svg>
 
@@ -986,7 +666,7 @@ export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = ({
         <div
           className="absolute inset-x-0 z-20 flex items-center justify-center gap-1 px-2 rounded border"
           style={{
-            top: editMode === "year" ? 0 : 40,
+            top: editMode === "year" ? 0 : 46,
             height: 18,
             background: COCKPIT.calloutBg,
             borderColor: COCKPIT.frontier,
@@ -1000,7 +680,7 @@ export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = ({
             <button
               key={d}
               type="button"
-              onClick={() => stepAdjuster(d)}
+              onClick={() => adjust(d, true)}
               className="px-1.5 leading-none h-[14px] rounded text-[9.5px] font-bold font-mono cursor-pointer border"
               style={{
                 background: COCKPIT.panelBg,
@@ -1032,7 +712,7 @@ export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = ({
             <button
               key={d}
               type="button"
-              onClick={() => stepAdjuster(d)}
+              onClick={() => adjust(d, true)}
               className="px-1.5 leading-none h-[14px] rounded text-[9.5px] font-bold font-mono cursor-pointer border"
               style={{
                 background: COCKPIT.panelBg,

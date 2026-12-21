@@ -111,13 +111,22 @@ async fn main() {
         let st = shared.clone();
         workers.spawn(until_shutdown(shutdown.clone(), async move {
             let mut iv = tokio::time::interval(Duration::from_secs(4));
+            let mut last_save = std::time::Instant::now();
             loop {
                 iv.tick().await;
                 let mut g = st.write().await;
                 if g.shutting_down {
                     return;
                 }
-                g.prune_rates(now_unix());
+                let now = now_unix();
+                g.prune_rates(now);
+                g.refresh_budgets(now);
+                if last_save.elapsed() >= Duration::from_secs(60) {
+                    last_save = std::time::Instant::now();
+                    if let Err(e) = g.flush_traffic() {
+                        eprintln!("[quota-node] traffic ledger save failed: {e}");
+                    }
+                }
                 if let Err(e) = g.store.flush_wal() {
                     eprintln!("[quota-node] FATAL: persistence stopped: {e}");
                     std::process::exit(5);
@@ -253,13 +262,14 @@ async fn shutdown_and_flush(
         workers.shutdown().await;
     }
     compactions.wait_idle().await;
-    let flush = state.write().await.store.flush_wal();
+    let mut g = state.write().await;
+    let flush = g.store.flush_wal().and(g.flush_traffic());
     match (flush, compactions.check_cleanup()) {
         (Ok(_), cleanup) => cleanup,
         (Err(wal), Ok(())) => Err(wal),
         (Err(wal), Err(cleanup)) => Err(std::io::Error::new(
             wal.kind(),
-            format!("final WAL flush failed: {wal}\n{cleanup}"),
+            format!("final persistence flush failed: {wal}\n{cleanup}"),
         )),
     }
 }

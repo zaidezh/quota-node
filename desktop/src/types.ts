@@ -147,6 +147,8 @@ export type LinkTransport = "lan_udp" | "tcp_e2ee" | "wss" | "ssh_stdio";
 export type SyncProfile = "turbo" | "low_bw" | "eco";
 export type SyncTopic = "flights" | "debits" | "anchors" | "curves";
 
+export type BudgetTier = "normal" | "coalesce" | "throttled" | "hard_cap";
+
 export interface MeshLinkItem {
   id: string;
   peer_name: string;
@@ -169,7 +171,10 @@ export interface MeshLinkItem {
   rx_packets?: number;
   tx_wire_bytes?: number;
   rx_wire_bytes?: number;
+  monthly_actual_mb?: number;
   monthly_est_mb?: number;
+  budget_tier?: BudgetTier;
+  effective_coalesce_ms?: number;
   budget_throttled?: boolean;
   active_flights?: number;
   models?: string;
@@ -214,7 +219,10 @@ export interface ClusterEdgeItem {
   tx_packets: number;
   rx_packets: number;
   header_pct: number;
+  monthly_actual_mb?: number | null;
   monthly_est_mb: number;
+  budget_tier?: BudgetTier;
+  effective_coalesce_ms?: number | null;
   monthly_cap_mb: number;
   relay_forward: boolean;
 }

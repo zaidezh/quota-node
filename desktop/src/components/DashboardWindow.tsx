@@ -803,6 +803,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   roleLabel="起"
                   valueUnix={rangeFrom}
                   otherUnix={rangeTo}
+                  maxUnix={rangeTo - 300}
                   onChangeUnix={handleFaderFromChange}
                   onPreviewUnix={(p) => {
                     if (p !== null && axisMode !== "unified") setAxisMode("unified");
@@ -815,6 +816,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   roleLabel="止"
                   valueUnix={pinEndToNow ? nowUnix : rangeTo}
                   otherUnix={rangeFrom}
+                  minUnix={rangeFrom + 300}
                   onChangeUnix={handleFaderToChange}
                   onPreviewUnix={(p) => {
                     if (p !== null && axisMode !== "unified") setAxisMode("unified");

@@ -7,6 +7,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
+  BudgetTier,
   ClusterEdgeItem,
   FittedModelItem,
   LinkTransport,
@@ -17,6 +18,35 @@ import type {
   SyncTopic,
 } from "../types";
 import type { I18nDict } from "../i18n";
+
+const tiers: BudgetTier[] = ["normal", "coalesce", "throttled", "hard_cap"];
+
+function budgetTier(link: MeshLinkItem | ClusterEdgeItem): BudgetTier {
+  if (link.monthly_cap_mb <= 0) return "normal";
+  if (link.budget_tier) return link.budget_tier;
+  const pressure = Math.max(link.monthly_actual_mb ?? 0, link.monthly_est_mb ?? 0) / link.monthly_cap_mb;
+  return pressure >= 1 ? "hard_cap" : pressure >= 0.85 ? "throttled" : pressure >= 0.6 ? "coalesce" : "normal";
+}
+
+function BudgetBadge({ tier, t }: { tier: BudgetTier; t: I18nDict }) {
+  if (tier === "normal") return null;
+  const [label, color] = {
+    coalesce: [t.budgetCoalesce, "#75BDEB"],
+    throttled: [t.budgetThrottled, "#E6B84C"],
+    hard_cap: [t.budgetHardCap, "#FF897E"],
+  }[tier];
+  return (
+    <span
+      className="rounded-[3px] px-1.5 py-0.5 text-[10px] font-semibold leading-tight whitespace-nowrap"
+      style={{ color, backgroundColor: color + "18" }}
+    >
+      {label}
+    </span>
+  );
+}
+
+const fmtMb = (mb?: number | null) => mb == null ? "—" : `${mb.toFixed(1)} MB`;
+const fmtCap = (mb: number) => mb > 0 ? `${Number(mb.toFixed(2))} MB` : "∞";
 
 const ALL_ROLES: NodeRole[] = ["probe", "ui", "backup", "relay"];
 const ALL_TOPICS: SyncTopic[] = ["flights", "debits", "anchors", "curves"];
@@ -133,7 +163,10 @@ export const MeshTransferPage: React.FC<{
         tx_packets: txP,
         rx_packets: rxP,
         header_pct: tot > 0 ? Math.round((hdr / tot) * 1000) / 10 : 0,
+        monthly_actual_mb: lk.monthly_actual_mb,
         monthly_est_mb: lk.monthly_est_mb ?? 0,
+        budget_tier: lk.budget_tier,
+        effective_coalesce_ms: lk.effective_coalesce_ms,
         monthly_cap_mb: lk.monthly_cap_mb,
         relay_forward: lk.relay_forward,
       };
@@ -219,12 +252,16 @@ export const MeshTransferPage: React.FC<{
   const totalWireRatio = codec.total_wire_ratio ?? codec.compression_ratio ?? null;
   const avgPlain = codec.avg_plain_bytes ?? codec.avg_frame_bytes ?? null;
   const onlineCount = links.filter((l) => l.online).length;
-  const cappedEstMb = links
-    .filter((l) => l.monthly_cap_mb > 0)
-    .reduce((acc, l) => acc + (l.monthly_est_mb ?? 0), 0);
-  const cappedLimitMb = links
-    .filter((l) => l.monthly_cap_mb > 0)
-    .reduce((acc, l) => acc + l.monthly_cap_mb, 0);
+  const capped = links.filter((l) => l.monthly_cap_mb > 0);
+  const cappedActualMb = capped.every((l) => l.monthly_actual_mb != null)
+    ? capped.reduce((sum, l) => sum + (l.monthly_actual_mb ?? 0), 0)
+    : null;
+  const cappedEstMb = capped.reduce((sum, l) => sum + (l.monthly_est_mb ?? 0), 0);
+  const cappedLimitMb = capped.reduce((sum, l) => sum + l.monthly_cap_mb, 0);
+  const highestTier = capped.reduce<BudgetTier>((highest, link) => {
+    const tier = budgetTier(link);
+    return tiers.indexOf(tier) > tiers.indexOf(highest) ? tier : highest;
+  }, "normal");
   const totalPackets = (codec.packets_tx ?? 0) + (codec.packets_rx ?? 0);
   const totalFrames = codec.frames_tx + codec.frames_rx;
 
@@ -310,28 +347,31 @@ export const MeshTransferPage: React.FC<{
         </ArchPanel>
 
         <ArchPanel
-          glowColor={cappedLimitMb > 0 && cappedEstMb > cappedLimitMb * 0.85 ? "#E6B84C" : undefined}
+          glowColor={highestTier === "hard_cap" ? "#FF897E" : highestTier === "throttled" ? "#E6B84C" : undefined}
           bodyClassName="p-4"
         >
-          <div className="text-[11px] font-medium text-[#9AA3B2]">{t.monthlyBudget}</div>
-          <div className="mt-2 flex items-baseline gap-1.5 font-mono tabular-nums">
-            <span
-              className={`text-[32px] font-bold tracking-[-0.03em] leading-none ${
-                cappedLimitMb > 0 && cappedEstMb > cappedLimitMb * 0.85
-                  ? "text-[#E6B84C]"
-                  : "text-[#EDF0F5]"
-              }`}
-            >
-              {cappedEstMb.toFixed(1)}
-            </span>
-            <span className="text-[13px] font-medium text-[#687182]">
-              / {cappedLimitMb > 0 ? `${cappedLimitMb.toFixed(0)} MB` : "∞"}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium text-[#9AA3B2]">
+            <span title={t.headerInclusive}>{t.monthlyBudget}</span>
+            <BudgetBadge tier={highestTier} t={t} />
           </div>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-[#7D8799] tabular-nums">
-            <span>{t.headerInclusive}</span>
-            <span>{fmtBytes(codec.wire_bytes_tx + codec.wire_bytes_rx)}</span>
-          </div>
+          {capped.length ? (
+            <>
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-2">
+                <span className="font-mono text-[26px] font-bold tracking-tight text-[#EDF0F5] leading-none tabular-nums">
+                  {fmtMb(cappedActualMb)}
+                </span>
+                <span className="text-[11px] text-[#9AA3B2]">{t.actualMtd}</span>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-1 text-[11px] text-[#9AA3B2]">
+                <span>{t.projected}</span>
+                <span className="font-mono tabular-nums text-[#C6CEDD]">
+                  {fmtMb(cappedEstMb)} / {fmtCap(cappedLimitMb)}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div className="mt-4 text-[12px] text-[#9AA3B2]">{t.noBudgetLinks}</div>
+          )}
         </ArchPanel>
 
         <ArchPanel bodyClassName="p-4">
@@ -741,7 +781,7 @@ export const MeshTransferPage: React.FC<{
                 <th className="text-right font-medium px-3 py-2.5">{t.colRtt}</th>
                 <th className="text-right font-medium px-3 py-2.5">{t.colTxRx}</th>
                 <th className="text-right font-medium px-3 py-2.5">{t.colHdrPct}</th>
-                <th className="text-left font-medium px-3 py-2.5 min-w-[165px]">{t.colEstCap}</th>
+                <th className="text-left font-medium px-3 py-2.5 min-w-[220px]">{t.colEstCap}</th>
                 <th className="text-right font-medium px-4 py-2.5">{t.colAction}</th>
               </tr>
             </thead>
@@ -756,7 +796,8 @@ export const MeshTransferPage: React.FC<{
                 clusterEdges.map((edge) => {
                   const cap = edge.monthly_cap_mb;
                   const pct = cap > 0 ? Math.min(100, (edge.monthly_est_mb / cap) * 100) : 0;
-                  const warn = cap > 0 && edge.monthly_est_mb >= cap * 0.85;
+                  const tier = budgetTier(edge);
+                  const bar = tier === "hard_cap" ? "#FF897E" : tier === "throttled" ? "#E6B84C" : "#4EA8DE";
                   return (
                     <tr
                       key={edge.link_id}
@@ -797,27 +838,25 @@ export const MeshTransferPage: React.FC<{
                         {edge.header_pct.toFixed(0)}%
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className="flex items-center justify-between text-[11px] font-mono mb-1">
-                          <span className={warn ? "text-[#E6B84C] font-semibold" : "text-[#C6CEDD]"}>
-                            {edge.monthly_est_mb.toFixed(1)} MB
-                          </span>
-                          <span className="text-[#687182]">
-                            {cap > 0 ? `${cap.toFixed(0)} MB` : "∞"}
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-[#9AA3B2]">{t.actualMtd}</span>
+                          <BudgetBadge tier={tier} t={t} />
+                          <span className="font-mono text-[#EDF0F5] whitespace-nowrap">{fmtMb(edge.monthly_actual_mb)}</span>
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#9AA3B2]">
+                          <span>{t.projected}</span>
+                          <span className="font-mono whitespace-nowrap">
+                            <span className="text-[#C6CEDD]">{fmtMb(edge.monthly_est_mb)}</span> / {fmtCap(cap)}
                           </span>
                         </div>
-                        <div className="h-[4px] rounded-full bg-[#0E1014] overflow-hidden">
-                          <div
-                            className="h-full rounded-full transition-[width] duration-300"
-                            style={{
-                              width: `${cap > 0 ? Math.max(2, pct) : 14}%`,
-                              backgroundColor: warn
-                                ? "#E6B84C"
-                                : edge.online
-                                  ? "#4EA8DE"
-                                  : "#4E5668",
-                            }}
-                          />
-                        </div>
+                        {cap > 0 && (
+                          <div className="mt-1.5 h-[4px] rounded-full bg-[#0E1014] overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-[width] duration-300"
+                              style={{ width: `${pct}%`, backgroundColor: bar }}
+                            />
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-right">
                         {edge.is_local ? (

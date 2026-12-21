@@ -6,6 +6,7 @@ use crate::codec::{ColumnarDebitRecord, MeshEnvelope, PoolCode, StringInterner, 
 use crate::config::NodeConfig;
 use crate::fitting::{ConsensusFitter, OriginFitStats, UBP_PER_BP, UBP_PER_PCT};
 use crate::storage::{AnchorRecord, AppendOnlyStore, CurveRecord, WalEvent};
+use chrono::{DateTime, Datelike, Months, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -161,6 +162,147 @@ pub struct RemoteEdgeReport {
     pub updated_unix: f64,
 }
 
+pub(crate) const MB: f64 = 1_048_576.0;
+const RATE_WINDOW: f64 = 6.0 * 3600.0;
+const BURST: f64 = 8192.0;
+const SECONDS_PER_MONTH: f64 = 30.0 * 86400.0;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetTier {
+    #[default]
+    Normal,
+    Coalesce,
+    Throttled,
+    HardCap,
+}
+
+impl BudgetTier {
+    pub fn for_usage(actual: f64, projected: f64, cap: f64) -> Self {
+        if cap <= 0.0 {
+            return Self::Normal;
+        }
+        let pressure = actual.max(projected) / cap;
+        if pressure >= 1.0 {
+            Self::HardCap
+        } else if pressure >= 0.85 {
+            Self::Throttled
+        } else if pressure >= 0.60 {
+            Self::Coalesce
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MonthlyTraffic {
+    tx_wire_bytes: u64,
+    rx_wire_bytes: u64,
+    tx_header_bytes: u64,
+    rx_header_bytes: u64,
+    first_seen_unix: f64,
+    last_seen_unix: f64,
+    ema_bps: f64,
+    bucket: Option<ByteBucket>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct ByteBucket {
+    tokens: f64,
+    updated: f64,
+}
+
+impl MonthlyTraffic {
+    fn total(&self) -> f64 {
+        self.tx_wire_bytes as f64
+            + self.rx_wire_bytes as f64
+            + self.tx_header_bytes as f64
+            + self.rx_header_bytes as f64
+    }
+
+    // Continuous-time EMA: each packet contributes bytes / tau, decaying
+    // exponentially even during idle periods and across daemon restarts.
+    fn rate(&self, now: f64) -> f64 {
+        self.ema_bps * (-(now - self.last_seen_unix).max(0.0) / RATE_WINDOW).exp()
+    }
+
+    fn add(&mut self, now: f64, tx: bool, wire: u64, headers: u64) {
+        if self.total() == 0.0 {
+            self.first_seen_unix = now;
+        }
+        self.ema_bps = self.rate(now) + (wire as f64 + headers as f64) / RATE_WINDOW;
+        self.last_seen_unix = now;
+        let (bytes, overhead) = if tx {
+            (&mut self.tx_wire_bytes, &mut self.tx_header_bytes)
+        } else {
+            (&mut self.rx_wire_bytes, &mut self.rx_header_bytes)
+        };
+        *bytes = bytes.saturating_add(wire);
+        *overhead = overhead.saturating_add(headers);
+    }
+
+    fn update(self, stats: &mut LinkLiveStats, now: f64, end: f64) {
+        let total = self.total();
+        // Weight the MTD mean 3:1 over recent traffic. Six hours of
+        // minimum exposure keeps a handshake or a busy half hour bounded.
+        let mean = total / (now - self.first_seen_unix).max(RATE_WINDOW);
+        let bps = 0.75 * mean + 0.25 * self.rate(now);
+        stats.monthly_actual_mb = total / MB;
+        stats.monthly_est_mb = (total + bps * (end - now).max(0.0)) / MB;
+        stats.budget_tier = BudgetTier::for_usage(
+            stats.monthly_actual_mb,
+            stats.monthly_est_mb,
+            stats.monthly_cap_mb,
+        );
+        stats.budget_throttled = stats.budget_tier >= BudgetTier::Throttled;
+    }
+
+    fn balance(&self, now: f64, cap: f64) -> f64 {
+        self.bucket.map_or(BURST, |b| {
+            (b.tokens + (now - b.updated).max(0.0) * cap / SECONDS_PER_MONTH).min(BURST)
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct TrafficLedger {
+    month: String,
+    links: HashMap<String, MonthlyTraffic>,
+    #[serde(skip)]
+    start: f64,
+    #[serde(skip)]
+    end: f64,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+impl TrafficLedger {
+    fn roll(&mut self, now: f64) -> bool {
+        if now >= self.start && now < self.end {
+            return false;
+        }
+        let date = DateTime::<Utc>::from_timestamp(now as i64, 0)
+            .unwrap_or_default()
+            .date_naive();
+        let first = date.with_day(1).unwrap();
+        self.start = first.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as f64;
+        self.end = (first + Months::new(1))
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as f64;
+        let month = first.format("%Y-%m").to_string();
+        if self.month != month {
+            self.dirty |= !self.links.is_empty();
+            self.links.clear();
+            self.month = month;
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct LinkLiveStats {
     pub link_id: String,
@@ -181,7 +323,12 @@ pub struct LinkLiveStats {
     pub rx_header_bytes: u64,
     pub monthly_est_mb: f64,
     pub monthly_cap_mb: f64,
+    pub monthly_actual_mb: f64,
+    pub budget_tier: BudgetTier,
     pub budget_throttled: bool,
+    // Inbound session IDs are transient and must never accumulate on disk.
+    #[serde(skip)]
+    pub(crate) session_traffic: MonthlyTraffic,
     pub active_flights: usize,
     pub models: String,
     #[serde(skip)]
@@ -332,6 +479,7 @@ pub struct NodeState {
     pub series: VecDeque<Value>,
     pub cloud_bursts: VecDeque<CloudBurst>,
     pub codec_stats: CodecTelemetry,
+    traffic: TrafficLedger,
     pub link_stats: HashMap<String, LinkLiveStats>,
     pub remote_edges: HashMap<(String, String), RemoteEdgeReport>,
     pub probe_metrics: ProbeMetrics,
@@ -395,6 +543,7 @@ impl NodeState {
             series: VecDeque::with_capacity(8192),
             cloud_bursts: VecDeque::with_capacity(128),
             codec_stats: CodecTelemetry::default(),
+            traffic: TrafficLedger::default(),
             link_stats,
             remote_edges: HashMap::new(),
             probe_metrics: ProbeMetrics {
@@ -407,7 +556,113 @@ impl NodeState {
         }
     }
 
+    fn ledger_path(&self) -> std::path::PathBuf {
+        self.store.archive_dir.with_file_name("traffic_ledger.json")
+    }
+
+    pub fn flush_traffic(&mut self) -> std::io::Result<()> {
+        if !self.traffic.dirty {
+            return Ok(());
+        }
+        let path = self.ledger_path();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&self.traffic)?)?;
+        std::fs::rename(tmp, path)?;
+        self.traffic.dirty = false;
+        Ok(())
+    }
+
+    pub fn refresh_budgets(&mut self, now: f64) {
+        let rollover = self.traffic.roll(now);
+        for (id, stats) in &mut self.link_stats {
+            if rollover {
+                stats.session_traffic = MonthlyTraffic::default();
+            }
+            if let Some(link) = self.config.links.iter().find(|l| l.id == *id) {
+                stats.monthly_cap_mb = link.monthly_cap_mb;
+            }
+            self.traffic
+                .links
+                .get(id)
+                .copied()
+                .unwrap_or(stats.session_traffic)
+                .update(stats, now, self.traffic.end);
+        }
+    }
+
+    pub(crate) fn record_traffic(&mut self, id: &str, now: f64, tx: bool, wire: u64, headers: u64) {
+        if wire == 0 && headers == 0 {
+            return;
+        }
+        if now < self.traffic.start || now >= self.traffic.end {
+            self.refresh_budgets(now);
+        }
+        let Some(stats) = self.link_stats.get_mut(id) else {
+            return;
+        };
+        if self.config.links.iter().any(|l| l.id == id) {
+            let row = self.traffic.links.entry(id.to_owned()).or_default();
+            row.add(now, tx, wire, headers);
+            row.update(stats, now, self.traffic.end);
+            self.traffic.dirty = true;
+        } else {
+            stats.session_traffic.add(now, tx, wire, headers);
+            stats.session_traffic.update(stats, now, self.traffic.end);
+        }
+    }
+
+    pub(crate) fn available_tx(&self, id: &str, now: f64) -> f64 {
+        let Some(stats) = self.link_stats.get(id) else {
+            return f64::INFINITY;
+        };
+        let cap = stats.monthly_cap_mb * MB;
+        if cap <= 0.0 {
+            return f64::INFINITY;
+        }
+        let remaining = (cap - stats.monthly_actual_mb * MB).max(0.0);
+        if stats.budget_tier != BudgetTier::HardCap {
+            return remaining;
+        }
+        let balance = self
+            .traffic
+            .links
+            .get(id)
+            .map_or(BURST, |row| row.balance(now, cap));
+        remaining.min(balance)
+    }
+
+    // One bucket per configured link, shared across reconnects and saved
+    // alongside the counters so restarting cannot mint another 8 KiB.
+    pub(crate) fn allow_tx(&mut self, id: &str, now: f64, bytes: u64) -> bool {
+        if now < self.traffic.start || now >= self.traffic.end {
+            self.refresh_budgets(now);
+        }
+        let available = self.available_tx(id, now);
+        if available < bytes as f64 {
+            return false;
+        }
+        if self
+            .link_stats
+            .get(id)
+            .is_some_and(|s| s.budget_tier == BudgetTier::HardCap)
+        {
+            let row = self.traffic.links.entry(id.to_owned()).or_default();
+            row.bucket = Some(ByteBucket {
+                tokens: available - bytes as f64,
+                updated: row.bucket.map_or(now, |b| b.updated.max(now)),
+            });
+            self.traffic.dirty = true;
+        }
+        true
+    }
+
     pub fn recover(&mut self) -> std::io::Result<()> {
+        match std::fs::read(self.ledger_path()) {
+            Ok(data) => self.traffic = serde_json::from_slice(&data)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.refresh_budgets(self.boot_unix);
         let ordered_events = self.store.replay_all_ordered(&mut self.interner)?.events;
         self.incarnation = self.store.next_incarnation()?;
         let (id, new) = self.interner.intern_node(&self.config.node_id)?;
@@ -1438,7 +1693,7 @@ impl NodeState {
                 json!({
                     "peer_id": ls.peer_name,
                     "addr": ls.endpoint,
-                    "online": ls.online && age < 90.0,
+                    "online": ls.online && age < 150.0,
                     "age_sec": (age * 10.0).round() / 10.0,
                     "mode": ls.profile,
                     "rx_packets": ls.rx_packets,
@@ -1642,13 +1897,16 @@ impl NodeState {
                     "relay_forward": lk.relay_forward,
                     "monthly_cap_mb": lk.monthly_cap_mb,
                     "coalesce_ms": lk.coalesce_ms,
-                    "online": st.map(|s| s.online && age < 90.0).unwrap_or(false),
+                    "online": st.map(|s| s.online && age < 150.0).unwrap_or(false),
                     "rtt_ms": st.and_then(|s| s.rtt_ms),
                     "age_sec": (age * 10.0).round() / 10.0,
                     "tx_packets": st.map(|s| s.tx_packets).unwrap_or(0),
                     "rx_packets": st.map(|s| s.rx_packets).unwrap_or(0),
                     "tx_wire_bytes": st.map(|s| s.tx_wire_bytes).unwrap_or(0),
                     "rx_wire_bytes": st.map(|s| s.rx_wire_bytes).unwrap_or(0),
+                    "monthly_actual_mb": st.map(|s| s.monthly_actual_mb).unwrap_or_default(),
+                    "budget_tier": st.map(|s| s.budget_tier).unwrap_or_default(),
+                    "effective_coalesce_ms": crate::mesh::effective_coalesce_ms(lk, st.map(|s| s.budget_tier).unwrap_or_default()),
                     "monthly_est_mb": st.map(|s| (s.monthly_est_mb * 100.0).round() / 100.0).unwrap_or(0.0),
                     "budget_throttled": st.map(|s| s.budget_throttled).unwrap_or(false),
                     "active_flights": st.map(|s| s.active_flights).unwrap_or(0),
@@ -1689,13 +1947,16 @@ impl NodeState {
                 "is_local": true,
                 "transport": lk.transport,
                 "profile": lk.profile,
-                "online": st.map(|s| s.online && age < 120.0).unwrap_or(false),
+                "online": st.map(|s| s.online && age < 150.0).unwrap_or(false),
                 "rtt_ms": st.and_then(|s| s.rtt_ms),
                 "tx_bytes": tx_b,
                 "rx_bytes": rx_b,
                 "tx_packets": tx_p,
                 "rx_packets": rx_p,
                 "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                "monthly_actual_mb": st.map(|s| s.monthly_actual_mb).unwrap_or_default(),
+                "budget_tier": st.map(|s| s.budget_tier).unwrap_or_default(),
+                "effective_coalesce_ms": crate::mesh::effective_coalesce_ms(lk, st.map(|s| s.budget_tier).unwrap_or_default()),
                 "monthly_est_mb": st.map(|s| (s.monthly_est_mb * 100.0).round() / 100.0).unwrap_or(0.0),
                 "monthly_cap_mb": lk.monthly_cap_mb,
                 "relay_forward": lk.relay_forward,
@@ -1714,7 +1975,7 @@ impl NodeState {
             } else {
                 9999.0
             };
-            if age >= 120.0 {
+            if age >= 150.0 {
                 continue;
             }
             let hdr_est = (u128::from(st.tx_packets) + u128::from(st.rx_packets)) * 52;
@@ -1731,13 +1992,16 @@ impl NodeState {
                 "is_local": true,
                 "transport": if st.transport.is_empty() { "tcp_e2ee" } else { st.transport.as_str() },
                 "profile": if st.profile.is_empty() { "turbo" } else { st.profile.as_str() },
-                "online": st.online && age < 120.0,
+                "online": st.online && age < 150.0,
                 "rtt_ms": st.rtt_ms,
                 "tx_bytes": st.tx_wire_bytes,
                 "rx_bytes": st.rx_wire_bytes,
                 "tx_packets": st.tx_packets,
                 "rx_packets": st.rx_packets,
                 "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                "monthly_actual_mb": st.monthly_actual_mb,
+                "budget_tier": st.budget_tier,
+                "effective_coalesce_ms": 0,
                 "monthly_est_mb": (st.monthly_est_mb * 100.0).round() / 100.0,
                 "monthly_cap_mb": st.monthly_cap_mb,
                 "relay_forward": false,
@@ -1772,6 +2036,10 @@ impl NodeState {
                 "tx_packets": edge.tx_packets,
                 "rx_packets": edge.rx_packets,
                 "header_pct": (hdr_pct * 10.0).round() / 10.0,
+                // QWIRE v2 only carries projected usage and cap for remote edges.
+                "monthly_actual_mb": null,
+                "budget_tier": BudgetTier::for_usage(0.0, edge.monthly_est_mb, edge.monthly_cap_mb),
+                "effective_coalesce_ms": null,
                 "monthly_est_mb": (edge.monthly_est_mb * 100.0).round() / 100.0,
                 "monthly_cap_mb": edge.monthly_cap_mb,
                 "relay_forward": true,
@@ -1847,5 +2115,151 @@ impl NodeState {
             },
             "probe": self.probe_metrics,
         })
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::config::LinkConfig;
+    use crate::regression::TestDir;
+    use chrono::TimeZone;
+
+    fn boot(dir: &TestDir, now: f64, cap: f64) -> NodeState {
+        let cfg = NodeConfig {
+            links: vec![
+                LinkConfig {
+                    id: "a".into(),
+                    monthly_cap_mb: cap,
+                    ..Default::default()
+                },
+                LinkConfig {
+                    id: "b".into(),
+                    monthly_cap_mb: 0.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let store = AppendOnlyStore::open(&dir.0, now, true).unwrap();
+        let mut st = NodeState::new(cfg, store, now);
+        st.recover().unwrap();
+        st
+    }
+
+    #[test]
+    fn p5_ledger_conserves_bytes_across_restart_and_utc_leap_month() {
+        let dir = TestDir::new();
+        let now = Utc
+            .with_ymd_and_hms(2024, 2, 29, 23, 59, 0)
+            .unwrap()
+            .timestamp() as f64;
+        let mut st = boot(&dir, now, 50.0);
+        let path = dir.0.join("traffic_ledger.json");
+        st.flush_traffic().unwrap();
+        assert!(!path.exists());
+        st.record_traffic("a", now, true, 120, 52);
+        st.record_traffic("a", now, false, 320, 64);
+        st.record_traffic("b", now, true, 300, 52);
+        assert!(!path.exists());
+        let before = st.link_stats["a"].monthly_est_mb;
+        st.flush_traffic().unwrap();
+        assert!(!st.traffic.dirty);
+        drop(st);
+        let mut st = boot(&dir, now, 50.0);
+        assert_eq!(st.traffic.month, "2024-02");
+        let row = &st.traffic.links["a"];
+        assert_eq!(
+            (
+                row.tx_wire_bytes,
+                row.rx_wire_bytes,
+                row.tx_header_bytes,
+                row.rx_header_bytes
+            ),
+            (120, 320, 52, 64)
+        );
+        assert_eq!(row.first_seen_unix, now);
+        assert_eq!(st.link_stats["a"].monthly_est_mb, before);
+        assert_eq!(st.link_stats["b"].monthly_actual_mb * MB, 352.0);
+        st.record_traffic("a", now + 1.0, false, 100, 52);
+        assert_eq!(st.link_stats["a"].monthly_actual_mb * MB, 708.0);
+        st.refresh_budgets(now + 60.0);
+        assert_eq!(st.traffic.month, "2024-03");
+        assert!(st.traffic.links.is_empty());
+        assert_eq!(st.link_stats["a"].monthly_est_mb, 0.0);
+        assert_eq!(st.link_stats["b"].monthly_actual_mb, 0.0);
+        st.record_traffic("b", now + 61.0, false, 10, 64);
+        st.flush_traffic().unwrap();
+        drop(st);
+        let st = boot(&dir, now + 62.0, 50.0);
+        assert_eq!(st.link_stats["a"].monthly_actual_mb, 0.0);
+        assert_eq!(st.link_stats["b"].monthly_actual_mb * MB, 74.0);
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_flushes_dirty_ledger_without_waiting_for_timer() {
+        let dir = TestDir::new();
+        let mut st = boot(&dir, 1000.0, 50.0);
+        st.record_traffic("a", 1000.0, true, 512, 52);
+        let state = tokio::sync::RwLock::new(st);
+        let (stop, _rx) = tokio::sync::watch::channel(false);
+        crate::shutdown_and_flush(&state, stop, tokio::task::JoinSet::new())
+            .await
+            .unwrap();
+        drop(state);
+        let st = boot(&dir, 1001.0, 50.0);
+        assert_eq!(st.link_stats["a"].monthly_actual_mb * MB, 564.0);
+    }
+
+    #[test]
+    fn p4_unlimited_never_throttles_and_cold_start_decays_while_idle() {
+        let dir = TestDir::new();
+        let mut st = boot(&dir, 1000.0, 50.0);
+        st.record_traffic("b", 1000.0, true, u64::MAX, u64::MAX);
+        st.record_traffic("b", 1000.0, false, u64::MAX, u64::MAX);
+        assert!(st.link_stats["b"].monthly_est_mb.is_finite());
+        assert_eq!(st.link_stats["b"].budget_tier, BudgetTier::Normal);
+        assert!(!st.link_stats["b"].budget_throttled);
+        assert!(st.allow_tx("b", 1000.0, u64::MAX));
+        st.record_traffic("a", 1000.0, true, 2048, 52);
+        st.refresh_budgets(1060.0);
+        assert!(st.link_stats["a"].monthly_est_mb < 1.0);
+        st.record_traffic("a", 2800.0, false, 90_000, 52);
+        let peak = st.link_stats["a"].monthly_est_mb;
+        assert!(peak < 30.0);
+        st.flush_traffic().unwrap();
+        st.refresh_budgets(86400.0);
+        let idle = &st.link_stats["a"];
+        assert!(idle.monthly_actual_mb < idle.monthly_est_mb && idle.monthly_est_mb < peak);
+        assert!(!st.traffic.dirty);
+    }
+
+    #[test]
+    fn hard_cap_spends_only_burst_plus_refill_even_after_restart() {
+        let dir = TestDir::new();
+        let mut st = boot(&dir, 1000.0, 50.0);
+        st.record_traffic("a", 1000.0, false, MB as u64, 0);
+        let data = st.build_node_telemetry_json(1000.0);
+        for field in ["links", "cluster_edges"] {
+            let link = &data[field][0];
+            assert_eq!(link["monthly_actual_mb"], 1.0);
+            assert_eq!(link["budget_tier"], "hard_cap");
+            assert_eq!(link["effective_coalesce_ms"], 10000);
+        }
+        assert_eq!(data["links"][0]["budget_throttled"], true);
+        assert!(!st.allow_tx("a", 1000.0, 8193));
+        assert!(st.allow_tx("a", 1000.0, 8192));
+        st.record_traffic("a", 1000.0, true, 8140, 52);
+        assert!(!st.allow_tx("a", 1000.0, 1));
+        st.flush_traffic().unwrap();
+        drop(st);
+        let mut st = boot(&dir, 1001.0, 50.0);
+        assert!(!st.allow_tx("a", 1001.0, 21));
+        assert!(st.allow_tx("a", 1001.0, 20));
+        assert!(!st.allow_tx("a", 1001.0, 1));
+        assert!(st.allow_tx("a", 2000.0, 8192));
+        assert!(!st.allow_tx("a", 2000.0, 1));
+        st.record_traffic("a", 2000.0, false, 49 * MB as u64, 0);
+        assert!(!st.allow_tx("a", 3000.0, 1));
     }
 }
