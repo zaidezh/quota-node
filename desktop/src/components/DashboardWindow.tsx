@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Clock,
@@ -8,8 +8,10 @@ import {
   Maximize2,
   Minimize2,
   Network,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
+  X,
 } from "lucide-react";
 import type {
   AccountCardData,
@@ -22,7 +24,6 @@ import type {
   UserConfig,
 } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
-import { formatModelAliasesText, parseModelAliasesText } from "../modelAliases";
 import { updateTelemetry } from "../telemetryState";
 import {
   QuotaChart,
@@ -237,16 +238,92 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [openaiName, setOpenaiName] = useState(config.openaiName);
   const [googleName, setGoogleName] = useState(config.googleName);
   const [claudeName, setClaudeName] = useState(config.claudeName ?? "");
-  const [aliasesDraft, setAliasesDraft] = useState(() =>
-    formatModelAliasesText(config.modelAliases)
+  const [aliasMapDraft, setAliasMapDraft] = useState<Record<string, string>>(
+    () => ({ ...(config.modelAliases ?? {}) })
   );
+  const [newAliasKey, setNewAliasKey] = useState("");
+  const [newAliasVal, setNewAliasVal] = useState("");
 
   useEffect(() => {
     setOpenaiName(config.openaiName);
     setGoogleName(config.googleName);
     setClaudeName(config.claudeName ?? "");
-    setAliasesDraft(formatModelAliasesText(config.modelAliases));
+    setAliasMapDraft({ ...(config.modelAliases ?? {}) });
   }, [config.openaiName, config.googleName, config.claudeName, config.modelAliases]);
+
+  // Dynamically discover every observed model across fitting, active flights, history & saved aliases
+  const detectedModels = useMemo(() => {
+    type Entry = { model: string; pool: "GPT" | "GEM" | "CLD" | "CUSTOM"; autoShort: string };
+    const map = new Map<string, Entry>();
+    const inferPool = (rawPool?: string, model?: string): Entry["pool"] => {
+      const p = (rawPool ?? "").toLowerCase();
+      if (p.includes("codex") || p.includes("gpt") || p.includes("openai")) return "GPT";
+      if (p.includes("claude") || p.includes("cld")) return "CLD";
+      if (p.includes("gem") || p.includes("agy")) return "GEM";
+      const m = (model ?? "").toLowerCase();
+      if (m.includes("claude") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) return "CLD";
+      if (m.includes("gpt") || m.includes("astra") || m.includes("sol") || m.includes("terra") || m.startsWith("o3") || m.startsWith("o4")) return "GPT";
+      if (m.includes("gem") || m.includes("neon") || m.includes("carbon") || m.includes("hydrogen") || m.includes("helium") || m.includes("flash")) return "GEM";
+      return "CUSTOM";
+    };
+    const upsert = (model: string, rawPool?: string, autoShort?: string) => {
+      const key = model.trim();
+      if (!key) return;
+      const prev = map.get(key);
+      const pool = prev && prev.pool !== "CUSTOM" ? prev.pool : inferPool(rawPool, key);
+      const bestShort =
+        (autoShort && autoShort.trim()) ||
+        prev?.autoShort ||
+        shortModel(key);
+      map.set(key, { model: key, pool, autoShort: bestShort });
+    };
+    for (const f of nodeTelemetry?.fitting?.models ?? []) {
+      upsert(f.model, f.pool, f.short_name);
+    }
+    for (const acc of snapshot.accounts) {
+      for (const p of acc.pools) {
+        for (const m of p.activeModels ?? []) {
+          upsert(m.model, p.shortTag, m.shortName);
+        }
+      }
+    }
+    for (const fl of snapshot.activeFlights) {
+      upsert(fl.model, fl.channel);
+    }
+    for (const ev of history?.bucketEvents ?? []) {
+      upsert(ev.model, ev.pool);
+    }
+    for (const key of Object.keys(aliasMapDraft)) {
+      upsert(key);
+    }
+    const order: Record<Entry["pool"], number> = { GPT: 0, GEM: 1, CLD: 2, CUSTOM: 3 };
+    return Array.from(map.values()).sort(
+      (a, b) => order[a.pool] - order[b.pool] || a.model.localeCompare(b.model)
+    );
+  }, [nodeTelemetry?.fitting?.models, snapshot.accounts, snapshot.activeFlights, history?.bucketEvents, aliasMapDraft]);
+
+  const handleSaveSettings = () => {
+    const cleanedAliases: Record<string, string> = {};
+    for (const [k, v] of Object.entries(aliasMapDraft)) {
+      const kt = k.trim();
+      const vt = v.trim();
+      if (kt && vt) cleanedAliases[kt] = vt;
+    }
+    const extraK = newAliasKey.trim();
+    const extraV = newAliasVal.trim();
+    if (extraK && extraV) {
+      cleanedAliases[extraK] = extraV;
+      setNewAliasKey("");
+      setNewAliasVal("");
+    }
+    onUpdateConfig({
+      ...config,
+      openaiName: openaiName.trim() || "OpenAI Pro",
+      googleName: googleName.trim() || "Google Ultra",
+      claudeName: claudeName.trim(),
+      modelAliases: cleanedAliases,
+    });
+  };
 
   const loadHistory = useCallback(async (h: number) => {
     const seq = ++historyReqSeq.current;
@@ -505,92 +582,225 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         </div>
       </header>
 
-      {/* Collapsible Taskbar Preferences Strip */}
+      {/* Spacious Collapsible Preferences Panel */}
       {showSettings && (
-        <div className="shrink-0 px-5 py-2.5 border-b border-white/[0.06] bg-[#12151B] flex items-center gap-4 flex-wrap text-[12px]">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[#7D8799]">{t.placement}</span>
-            {(
-              [
-                ["right", t.placeRight],
-                ["left_start", t.placeLeftStart],
-                ["left_edge", t.placeLeftEdge],
-              ] as const
-            ).map(([val, label]) => (
+        <div className="shrink-0 max-h-[58vh] overflow-y-auto px-5 py-4 border-b border-white/[0.08] bg-[#131720] space-y-4 text-[12px] shadow-[0_12px_28px_rgba(0,0,0,0.45)]">
+          {/* Row 1: Taskbar layout, placement, refresh & material */}
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-5 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[#8D97A8]">{lang === "en" ? "Mode" : "模式"}</span>
+                {(
+                  [
+                    ["detailed", t.detailed],
+                    ["compact", t.compact],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => onUpdateConfig({ ...config, mode: val })}
+                    className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
+                      config.mode === val
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
+                        : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-[#8D97A8]">{t.placement}</span>
+                {(
+                  [
+                    ["right", t.placeRight],
+                    ["left_start", t.placeLeftStart],
+                    ["left_edge", t.placeLeftEdge],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => onUpdateConfig({ ...config, placement: val })}
+                    className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
+                      config.placement === val
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
+                        : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 font-mono">
+                <span className="text-[#8D97A8] font-sans">{t.refreshTick}</span>
+                {[1, 2, 5, 10].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => onUpdateConfig({ ...config, refreshSec: sec })}
+                    className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
+                      config.refreshSec === sec
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
+                        : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
               <button
-                key={val}
                 type="button"
-                onClick={() => onUpdateConfig({ ...config, placement: val })}
-                className={`px-2 py-0.5 rounded-[4px] border cursor-pointer ${
-                  config.placement === val
-                    ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40"
-                    : "bg-[#1D2129] text-[#9AA3B2] border-white/[0.07]"
-                }`}
+                onClick={handleSaveSettings}
+                className="px-4 py-1.5 text-[12px] font-semibold bg-[#E6B84C] hover:bg-[#EEC665] text-[#0E1014] rounded-[4px] cursor-pointer transition-colors"
               >
-                {label}
+                {t.save}
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setShowSettings(false)}
+                className="p-1.5 rounded-[4px] border border-white/[0.08] bg-[#1B202A] text-[#9AA3B2] hover:text-[#EDF0F5] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 font-mono">
-            <span className="text-[#7D8799] font-sans">{t.refreshTick}</span>
-            {[1, 2, 5, 10].map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => onUpdateConfig({ ...config, refreshSec: sec })}
-                className={`px-2 py-0.5 rounded-[4px] border cursor-pointer ${
-                  config.refreshSec === sec
-                    ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40"
-                    : "bg-[#1D2129] text-[#9AA3B2] border-white/[0.07]"
-                }`}
-              >
-                {sec}s
-              </button>
-            ))}
+          {/* Row 2: Subscription Names */}
+          <div className="pt-3 border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="flex items-center gap-2 bg-[#0E1014] border border-white/[0.08] rounded-[5px] px-3 py-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#4EA8DE] shrink-0" />
+              <span className="text-[11px] text-[#8D97A8] shrink-0">OpenAI</span>
+              <input
+                value={openaiName}
+                onChange={(e) => setOpenaiName(e.target.value)}
+                placeholder="OpenAI Pro"
+                className="flex-1 min-w-0 bg-transparent text-[12.5px] text-[#EDF0F5] outline-none"
+              />
+            </label>
+            <label className="flex items-center gap-2 bg-[#0E1014] border border-white/[0.08] rounded-[5px] px-3 py-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#3DD598] shrink-0" />
+              <span className="text-[11px] text-[#8D97A8] shrink-0">Google</span>
+              <input
+                value={googleName}
+                onChange={(e) => setGoogleName(e.target.value)}
+                placeholder="Google Ultra"
+                className="flex-1 min-w-0 bg-transparent text-[12.5px] text-[#EDF0F5] outline-none"
+              />
+            </label>
+            <label className="flex items-center gap-2 bg-[#0E1014] border border-white/[0.08] rounded-[5px] px-3 py-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#E58E52] shrink-0" />
+              <span className="text-[11px] text-[#8D97A8] shrink-0">Claude</span>
+              <input
+                value={claudeName}
+                onChange={(e) => setClaudeName(e.target.value)}
+                placeholder={lang === "en" ? "Follow Google" : "留空跟随 Google"}
+                className="flex-1 min-w-0 bg-transparent text-[12.5px] text-[#EDF0F5] outline-none"
+              />
+            </label>
           </div>
 
-          <div className="flex items-center gap-1.5 ml-auto">
-            <input
-              value={openaiName}
-              onChange={(e) => setOpenaiName(e.target.value)}
-              placeholder="OpenAI"
-              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
-            />
-            <input
-              value={googleName}
-              onChange={(e) => setGoogleName(e.target.value)}
-              placeholder="Google"
-              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
-            />
-            <input
-              value={claudeName}
-              onChange={(e) => setClaudeName(e.target.value)}
-              placeholder="Claude (auto)"
-              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
-            />
-            <input
-              value={aliasesDraft}
-              onChange={(e) => setAliasesDraft(e.target.value)}
-              placeholder={lang === "en" ? "carbon=C, neon=N" : "模型代号: carbon=C, neon=N"}
-              title={lang === "en" ? "Custom model aliases (key=alias, comma-separated)" : "自定义模型代号（原名或关键词=代号，逗号分隔）"}
-              className="w-48 px-2 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
-            />
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateConfig({
-                  ...config,
-                  openaiName: openaiName.trim() || "OpenAI Pro",
-                  googleName: googleName.trim() || "Google Ultra",
-                  claudeName: claudeName.trim(),
-                  modelAliases: parseModelAliasesText(aliasesDraft),
-                })
-              }
-              className="px-2.5 py-1 text-[11.5px] font-semibold bg-[#E6B84C] text-[#0E1014] rounded-[4px] cursor-pointer"
-            >
-              {t.save}
-            </button>
+          {/* Row 3: Per-Model Auto-Detected Alias Grid */}
+          <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11.5px] font-medium text-[#9AA3B2]">
+                {lang === "en" ? "Model Aliases" : "模型代号"}
+                <span className="ml-2 font-mono text-[11px] text-[#687182]">
+                  {detectedModels.length}
+                </span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={newAliasKey}
+                  onChange={(e) => setNewAliasKey(e.target.value)}
+                  placeholder={lang === "en" ? "model / keyword" : "新增模型名或关键词"}
+                  className="w-40 px-2.5 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none focus:border-[#E6B84C]/60"
+                />
+                <span className="text-[#687182] font-mono">→</span>
+                <input
+                  value={newAliasVal}
+                  onChange={(e) => setNewAliasVal(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && newAliasKey.trim() && newAliasVal.trim()) {
+                      setAliasMapDraft((prev) => ({
+                        ...prev,
+                        [newAliasKey.trim()]: newAliasVal.trim(),
+                      }));
+                      setNewAliasKey("");
+                      setNewAliasVal("");
+                    }
+                  }}
+                  placeholder={lang === "en" ? "alias" : "代号"}
+                  className="w-20 px-2 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none focus:border-[#E6B84C]/60"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const k = newAliasKey.trim();
+                    const v = newAliasVal.trim();
+                    if (!k || !v) return;
+                    setAliasMapDraft((prev) => ({ ...prev, [k]: v }));
+                    setNewAliasKey("");
+                    setNewAliasVal("");
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] rounded-[4px] border border-white/[0.10] bg-[#1B202A] text-[#EDF0F5] hover:border-[#E6B84C]/50 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  {lang === "en" ? "Add" : "添加"}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {detectedModels.map((item) => {
+                const dotColor =
+                  item.pool === "GPT"
+                    ? "#4EA8DE"
+                    : item.pool === "GEM"
+                      ? "#3DD598"
+                      : item.pool === "CLD"
+                        ? "#E58E52"
+                        : "#A896F5";
+                const val = aliasMapDraft[item.model] ?? "";
+                return (
+                  <div
+                    key={item.model}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[5px] bg-[#0E1014] border border-white/[0.08] focus-within:border-[#E6B84C]/55"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                      <span
+                        className="text-[11.5px] font-mono text-[#D7DCE6] truncate"
+                        title={item.model}
+                      >
+                        {item.model}
+                      </span>
+                    </div>
+                    <input
+                      value={val}
+                      onChange={(e) => {
+                        const nextV = e.target.value;
+                        setAliasMapDraft((prev) => ({
+                          ...prev,
+                          [item.model]: nextV,
+                        }));
+                      }}
+                      placeholder={item.autoShort}
+                      className="w-20 shrink-0 px-2 py-0.5 text-[11.5px] font-mono text-right bg-[#161A22] border border-white/[0.08] rounded-[4px] text-[#E6B84C] placeholder:text-[#687182] outline-none focus:border-[#E6B84C]/60"
+                    />
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}
