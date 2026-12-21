@@ -153,7 +153,7 @@ impl Default for NodeConfig {
             legacy_udp_bind: String::new(),
             mesh_ws_bind: String::new(),
             cluster_psk: generate_random_psk(),
-            anchor_lease_sec: 120.0,
+            anchor_lease_sec: 135.0,
             data_dir,
             default_proxy: "system".to_string(),
             peer_sync_mode: "low_bw".to_string(),

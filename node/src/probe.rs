@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio::sync::{mpsc, RwLock};
+use tokio::time::Instant;
 
 const FORBIDDEN_FILES: &[&str] = &[
     "auth.json",
@@ -536,6 +537,103 @@ fn stream_tails(
     cursors
 }
 
+// Keep every idle interval below even the previous 120s peer lease.
+const MIN_IDLE_PROBE_SEC: f64 = 108.0;
+
+fn idle_probe_interval_sec(node_id: &str) -> f64 {
+    let offset = blake3::hash(node_id.as_bytes()).as_bytes()[0] % 11;
+    MIN_IDLE_PROBE_SEC + offset as f64
+}
+
+const AGY_POOLS: &[PoolCode] = &[PoolCode::Gemini, PoolCode::Claude];
+const CODEX_POOLS: &[PoolCode] = &[PoolCode::Codex];
+
+fn local_codex_remaining(st: &NodeState, now: f64, idle_iv: f64) -> Option<f64> {
+    let gauge = &st.pools[PoolCode::Codex as usize];
+    let age = now - gauge.last_anchor_ts;
+    (gauge.last_anchor_origin == st.config.node_id
+        && (-MAX_FUTURE_SKEW_SEC..idle_iv).contains(&age))
+    .then(|| (idle_iv - age).clamp(0.0, idle_iv))
+}
+
+// A command is covered only until the first of its pools loses its lease.
+fn peer_lease_remaining(st: &NodeState, pools: &[PoolCode], now: f64) -> Option<f64> {
+    let mut remaining = f64::INFINITY;
+    for &pool in pools {
+        let age = now - st.pools[pool as usize].last_anchor_ts;
+        if age < -MAX_FUTURE_SKEW_SEC || !st.has_fresh_anchor_lease(pool, now) {
+            return None;
+        }
+        remaining = remaining.min(st.config.anchor_lease_sec - age);
+    }
+    Some(remaining.max(0.5))
+}
+
+struct ProbeSchedule {
+    idle_iv: f64,
+    last_agy: Option<Instant>,
+    next_agy: Instant,
+    next_codex: Instant,
+}
+
+impl ProbeSchedule {
+    fn new(node_id: &str, has_peers: bool, now_mono: Instant) -> Self {
+        let idle_iv = idle_probe_interval_sec(node_id);
+        let stagger = if has_peers {
+            idle_iv - MIN_IDLE_PROBE_SEC
+        } else {
+            0.0
+        };
+        let first = now_mono + Duration::from_secs_f64(0.6 + stagger);
+        Self {
+            idle_iv,
+            last_agy: None,
+            next_agy: first,
+            next_codex: first,
+        }
+    }
+
+    fn take_due(
+        &mut self,
+        st: &NodeState,
+        now_mono: Instant,
+        now: f64,
+        has_active_agy: bool,
+        forced: bool,
+    ) -> (bool, bool) {
+        let agy_iv = Duration::from_secs_f64(if has_active_agy { 25.0 } else { self.idle_iv });
+        if let Some(last) = self.last_agy {
+            self.next_agy = last + agy_iv;
+        }
+        // Only translate wall-clock freshness into a bounded delay when due.
+        if !forced && now_mono >= self.next_codex {
+            if let Some(remaining) = local_codex_remaining(st, now, self.idle_iv) {
+                self.next_codex = now_mono + Duration::from_secs_f64(remaining);
+            }
+        }
+        let lease_retry = |pools: &[PoolCode]| {
+            if forced {
+                return None;
+            }
+            peer_lease_remaining(st, pools, now)
+                .map(|sec| now_mono + Duration::from_secs_f64(sec.min(self.idle_iv) + 0.5))
+        };
+        let agy = forced || now_mono >= self.next_agy;
+        let codex = forced || now_mono >= self.next_codex;
+        if agy {
+            let retry = lease_retry(AGY_POOLS);
+            // Activity changes must not overwrite a pending lease check.
+            self.last_agy = retry.is_none().then_some(now_mono);
+            self.next_agy = retry.unwrap_or(now_mono + agy_iv);
+        }
+        if codex {
+            self.next_codex = lease_retry(CODEX_POOLS)
+                .unwrap_or_else(|| now_mono + Duration::from_secs_f64(self.idle_iv));
+        }
+        (agy, codex)
+    }
+}
+
 async fn probe_worker(
     state: Arc<RwLock<NodeState>>,
     mut force_rx: mpsc::Receiver<()>,
@@ -548,7 +646,7 @@ async fn probe_worker(
 ) {
     let (fs_tx, mut fs_rx) = mpsc::channel(256);
     let loss = Arc::new(Rescan::default());
-    let mut next_sweep = tokio::time::Instant::now();
+    let mut next_sweep = Instant::now();
     let mut sweep_count: u64 = 0;
     let mut official = tokio::task::JoinSet::new();
     let mut watcher = make_watcher(fs_tx.clone(), loss.clone());
@@ -557,7 +655,7 @@ async fn probe_worker(
     let mut active_files = Vec::new();
     let mut enabled_since = state.read().await.boot_unix;
     let mut applied = None;
-    let mut last_official_probe = now_unix();
+    let mut schedule = None;
     let mut reconcile = tokio::time::interval(Duration::from_secs(2));
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -565,6 +663,7 @@ async fn probe_worker(
         let enabled = state.read().await.config.has_role(NodeRole::Probe);
         let initial_scan_done = applied == Some(generation);
         if !initial_scan_done {
+            schedule = None;
             if applied.is_some() {
                 enabled_since = now_unix();
             }
@@ -584,12 +683,12 @@ async fn probe_worker(
         let mut discovered = Vec::new();
         if enabled {
             let lost = loss.rescan_needed.swap(false, Ordering::AcqRel);
-            let sweep = lost || !initial_scan_done || tokio::time::Instant::now() >= next_sweep;
+            let sweep = lost || !initial_scan_done || Instant::now() >= next_sweep;
             if sweep {
                 if initial_scan_done && !lost {
                     sweep_count += 1;
                 }
-                next_sweep = tokio::time::Instant::now() + sweep_period;
+                next_sweep = Instant::now() + sweep_period;
             }
             // A cold replacement can preserve both length and modification time.
             let force_full_reconcile = lost
@@ -651,20 +750,20 @@ async fn probe_worker(
                 }
             }
         }
-        state.write().await.probe_metrics.watched_dirs = roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        let schedule = {
+            let mut st = state.write().await;
+            st.probe_metrics.watched_dirs = roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            schedule.get_or_insert_with(|| {
+                let has_peers = st.config.links.iter().any(|l| l.enabled);
+                ProbeSchedule::new(&st.config.node_id, has_peers, Instant::now())
+            })
+        };
         if !initial_scan_done {
             applied = Some(generation);
             ready.send_replace(generation);
-            if enabled {
-                let st = state.clone();
-                official.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    run_official_anchor_probe(st, false, generation).await;
-                });
-            }
         }
         loop {
             let mut rescan = false;
@@ -672,6 +771,7 @@ async fn probe_worker(
             let mut notification_count = 0;
             let mut forced_refresh = false;
             if dirty_paths.is_empty() {
+                let next_probe = schedule.next_agy.min(schedule.next_codex);
                 tokio::select! {
                     result = config_rx.changed() => {
                         if result.is_err() { return; }
@@ -681,6 +781,7 @@ async fn probe_worker(
                     _ = loss.wake.notified(), if enabled => break,
                     _ = tokio::time::sleep_until(next_sweep), if enabled => break,
                     _ = reconcile.tick(), if enabled => rescan = true,
+                    _ = tokio::time::sleep_until(next_probe), if enabled => {}
                     Some(p) = fs_rx.recv() => {
                         dirty_paths.push(p);
                         while let Ok(p) = fs_rx.try_recv() { dirty_paths.push(p); }
@@ -806,28 +907,32 @@ async fn probe_worker(
             }
 
             active_files = next_active_files;
-            {
+            let has_active_agy = new_flights
+                .iter()
+                .any(|flight| flight.pool != PoolCode::Codex);
+            let (agy_due, codex_due) = {
                 let mut st = state.write().await;
                 st.probe_metrics.kernel_fs_events += notification_count;
                 st.probe_metrics.bytes_tailed += bytes_read_batch;
+                let now = now_unix();
                 if st.config.has_role(NodeRole::Probe) && *config_rx.borrow() == generation {
-                    st.update_local_flights(now_unix(), new_flights);
+                    st.update_local_flights(now, new_flights);
                 }
-            }
-
-            // Trigger official anchor probe on forced refresh or adaptive interval (subject to Anchor Lease dedup!)
-            let probe_iv = if !active_files.is_empty() {
-                25.0
-            } else {
-                120.0
+                schedule.take_due(&st, Instant::now(), now, has_active_agy, forced_refresh)
             };
-            let now_u = now_unix();
-            if forced_refresh || (now_u - last_official_probe >= probe_iv) {
-                last_official_probe = now_u;
-                let st_clone = state.clone();
-                official.spawn(async move {
-                    run_official_anchor_probe(st_clone, forced_refresh, generation).await;
-                });
+            if agy_due {
+                official.spawn(run_agy_anchor_probe(
+                    state.clone(),
+                    forced_refresh,
+                    generation,
+                ));
+            }
+            if codex_due {
+                official.spawn(run_codex_anchor_probe(
+                    state.clone(),
+                    forced_refresh,
+                    generation,
+                ));
             }
             if rescan {
                 break;
@@ -1181,13 +1286,6 @@ fn parse_agy_lines(
     }
 }
 
-async fn run_official_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
-    tokio::join!(
-        run_agy_anchor_probe(state.clone(), forced, generation),
-        run_codex_anchor_probe(state, forced, generation),
-    );
-}
-
 fn probe_enabled(st: &NodeState, generation: u64) -> bool {
     !st.shutting_down && st.config_generation == generation && st.config.has_role(NodeRole::Probe)
 }
@@ -1206,27 +1304,24 @@ async fn official_probe_binary(
         return None;
     }
     let now = now_unix();
-    if !forced
-        && pools
-            .iter()
-            .all(|&pool| st.has_fresh_anchor_lease(pool, now))
-    {
+    if !forced && peer_lease_remaining(&st, pools, now).is_some() {
         st.probe_metrics.official_probes_skipped_by_lease += 1;
         st.codec_stats.anchor_leases_saved += 1;
+        return None;
+    }
+    // Recheck under the lock in case a rollout arrived since scheduling.
+    if !forced
+        && pools == CODEX_POOLS
+        && local_codex_remaining(&st, now, idle_probe_interval_sec(&st.config.node_id)).is_some()
+    {
         return None;
     }
     Some(exe)
 }
 
 async fn run_codex_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
-    let Some(exe) = official_probe_binary(
-        &state,
-        find_codex_binary(),
-        &[PoolCode::Codex],
-        forced,
-        generation,
-    )
-    .await
+    let Some(exe) =
+        official_probe_binary(&state, find_codex_binary(), CODEX_POOLS, forced, generation).await
     else {
         return;
     };
@@ -1417,14 +1512,8 @@ async fn apply_codex_official_result(
 }
 
 async fn run_agy_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
-    let Some(exe) = official_probe_binary(
-        &state,
-        find_agy_binary(),
-        &[PoolCode::Gemini, PoolCode::Claude],
-        forced,
-        generation,
-    )
-    .await
+    let Some(exe) =
+        official_probe_binary(&state, find_agy_binary(), AGY_POOLS, forced, generation).await
     else {
         return;
     };
@@ -2262,6 +2351,191 @@ mod tests {
         let st = state.read().await;
         assert!(st.persisted_anchors.is_empty());
         assert_eq!(st.probe_metrics.official_probes_run, 0);
+    }
+
+    #[test]
+    fn idle_probe_intervals_are_stable_staggered_and_below_legacy_leases() {
+        let mut intervals = HashSet::new();
+        for n in 0..64 {
+            let id = format!("node-{n}");
+            let iv = idle_probe_interval_sec(&id);
+            assert_eq!(iv, idle_probe_interval_sec(&id));
+            assert!((108.0..=118.0).contains(&iv) && iv < 120.0);
+            intervals.insert(iv as u64);
+        }
+        assert!(intervals.len() > 1);
+    }
+
+    #[test]
+    fn only_nodes_with_peers_stagger_the_first_probe() {
+        let now = Instant::now();
+        let first = now + Duration::from_millis(600);
+        for n in 0..16 {
+            let id = format!("node-{n}");
+            let solo = ProbeSchedule::new(&id, false, now);
+            assert_eq!((solo.next_agy, solo.next_codex), (first, first));
+            let mesh = ProbeSchedule::new(&id, true, now);
+            let staggered = first + Duration::from_secs_f64(mesh.idle_iv - MIN_IDLE_PROBE_SEC);
+            assert_eq!((mesh.next_agy, mesh.next_codex), (staggered, staggered));
+        }
+    }
+
+    #[test]
+    fn agy_activity_only_accelerates_agy() {
+        let dir = crate::regression::TestDir::new();
+        let st = dir.boot();
+        let mut schedule = ProbeSchedule::new("node", true, Instant::now());
+        let idle = schedule.idle_iv;
+        let start = schedule.next_agy;
+        let early = start - Duration::from_millis(100);
+        assert_eq!(
+            schedule.take_due(&st, early, 999.9, false, false),
+            (false, false)
+        );
+        let at = |dt| start + Duration::from_secs_f64(dt);
+        let mut due = |dt, active| schedule.take_due(&st, at(dt), 1000.0 + dt, active, false);
+        assert_eq!(due(0.0, false), (true, true));
+        assert_eq!(due(25.0, false), (false, false));
+        for dt in [25.0, 50.0, 75.0, 100.0] {
+            assert_eq!(due(dt, true), (true, false));
+        }
+        assert_eq!(due(idle, true), (false, true));
+        assert_eq!(due(125.0, false), (false, false));
+        assert_eq!(due(100.0 + idle, false), (true, false));
+    }
+
+    #[test]
+    fn codex_fallback_resumes_at_local_anchor_expiry() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let start = Instant::now();
+        let mut schedule = ProbeSchedule::new("node", false, start);
+        let idle = schedule.idle_iv;
+        schedule.take_due(&st, start + Duration::from_secs(20), 1020.0, false, false);
+        let anchor = 1021.0;
+        let gauge = &mut st.pools[PoolCode::Codex as usize];
+        gauge.last_anchor_origin = st.config.node_id.clone();
+        gauge.last_anchor_ts = anchor;
+        let at = |now| start + Duration::from_secs_f64(now - 1000.0);
+        let mut due = |now, forced| schedule.take_due(&st, at(now), now, false, forced);
+        assert_eq!(due(1020.0 + idle, false), (true, false));
+        assert_eq!(due(anchor + idle, false), (false, true));
+        assert_eq!(due(anchor + idle + 1.0, true), (true, true));
+    }
+
+    #[test]
+    fn wall_clock_rollback_cannot_stall_probes() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut schedule = ProbeSchedule::new("node", false, Instant::now());
+        let first = schedule.next_codex;
+        assert_eq!(
+            schedule.take_due(&st, first, 1000.0, false, false),
+            (true, true)
+        );
+        let gauge = &mut st.pools[PoolCode::Codex as usize];
+        gauge.last_anchor_origin = st.config.node_id.clone();
+        gauge.last_anchor_ts = 1000.0 + MAX_FUTURE_SKEW_SEC;
+        let idle = schedule.idle_iv;
+        assert_eq!(local_codex_remaining(&st, 1000.0, idle), Some(idle));
+        assert_eq!(local_codex_remaining(&st, 999.9, idle), None);
+        let next = first + Duration::from_secs_f64(idle);
+        assert_eq!(
+            schedule.take_due(&st, next, 900.0, false, false),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn peer_lease_checks_resume_at_the_first_expiry_per_command() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut schedule = ProbeSchedule::new("node", true, Instant::now());
+        let first = schedule.next_agy;
+        for (pool, remaining) in [
+            (PoolCode::Gemini, 30.0),
+            (PoolCode::Claude, 5.0),
+            (PoolCode::Codex, 10.0),
+        ] {
+            let gauge = &mut st.pools[pool as usize];
+            gauge.last_anchor_origin = "peer".into();
+            gauge.last_anchor_ts = 1000.0 - st.config.anchor_lease_sec + remaining;
+        }
+        let at = |dt| first + Duration::from_secs_f64(dt);
+        let mut due = |dt, active| schedule.take_due(&st, at(dt), 1000.0 + dt, active, false);
+        assert_eq!(due(0.0, false), (true, true));
+        assert_eq!(due(5.0, true), (false, false));
+        assert_eq!(due(5.5, true), (true, false));
+        assert_eq!(due(10.0, false), (false, false));
+        assert_eq!(due(10.5, false), (false, true));
+
+        let next = schedule.next_codex;
+        st.config.anchor_lease_sec = 900.0;
+        schedule.take_due(&st, next, 1010.5 + schedule.idle_iv, false, false);
+        assert_eq!(
+            schedule.next_codex,
+            next + Duration::from_secs_f64(schedule.idle_iv + 0.5)
+        );
+    }
+
+    #[tokio::test]
+    async fn future_local_and_peer_anchors_do_not_suppress_codex_fallback() {
+        let dir = crate::regression::TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let present = Some(std::env::current_exe().unwrap());
+        for origin in ["local", "peer"] {
+            {
+                let mut st = state.write().await;
+                let gauge = &mut st.pools[PoolCode::Codex as usize];
+                gauge.last_anchor_origin = origin.into();
+                gauge.last_anchor_ts = now_unix() + 3600.0;
+            }
+            assert!(
+                official_probe_binary(&state, present.clone(), CODEX_POOLS, false, 1)
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_rollout_suppresses_only_fresh_unforced_codex_probes() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let now = now_unix();
+        let line = serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "type": "event_msg",
+            "payload": {"type": "token_count", "rate_limits": {"secondary": {"used_percent": 20}}}
+        });
+        parse_codex_lines(
+            &[line.to_string()],
+            &mut TailCursor::default(),
+            now,
+            now - 1.0,
+            &mut st,
+        );
+        let idle = idle_probe_interval_sec(&st.config.node_id);
+        let state = RwLock::new(st);
+        let present = Some(std::env::current_exe().unwrap());
+        let codex = [PoolCode::Codex];
+        assert!(
+            official_probe_binary(&state, present.clone(), &codex, false, 1)
+                .await
+                .is_none()
+        );
+        assert!(
+            official_probe_binary(&state, present.clone(), &codex, true, 1)
+                .await
+                .is_some()
+        );
+        state.write().await.pools[PoolCode::Codex as usize].last_anchor_ts = now - idle;
+        assert!(official_probe_binary(&state, present, &codex, false, 1)
+            .await
+            .is_some());
+        let st = state.read().await;
+        assert_eq!(st.probe_metrics.official_probes_skipped_by_lease, 0);
+        assert_eq!(st.codec_stats.anchor_leases_saved, 0);
     }
 
     #[tokio::test]
