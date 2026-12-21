@@ -278,12 +278,37 @@ struct Rescan {
     wake: Notify,
 }
 
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "steps"
+            | "browser_evidence"
+            | "scratch"
+            | ".user_uploaded"
+            | "node_modules"
+            | "target"
+            | ".git"
+    )
+}
+
+fn is_noisy_event_path(path: &std::path::Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(is_ignored_dir_name)
+    })
+}
+
 impl Rescan {
     fn dispatch(&self, tx: &mpsc::Sender<PathBuf>, result: notify::Result<Event>) {
         let lost = match result {
             Ok(ev) if ev.need_rescan() => true,
             Ok(ev) if ev.kind.is_access() => false,
-            Ok(ev) => ev.paths.into_iter().any(|p| tx.try_send(p).is_err()),
+            Ok(ev) => ev
+                .paths
+                .into_iter()
+                .filter(|p| !is_noisy_event_path(p))
+                .any(|p| tx.try_send(p).is_err()),
             Err(_) => true,
         };
         if lost && !self.rescan_needed.swap(true, Ordering::AcqRel) {
@@ -368,6 +393,7 @@ async fn probe_worker(
             }
             let current = discover_roots();
             roots.retain(|root| current.contains(root));
+            let mut roots_to_scan = Vec::new();
             for root in current {
                 let known = roots.contains(&root);
                 if known && !sweep {
@@ -378,23 +404,39 @@ async fn probe_worker(
                     && watcher
                         .as_mut()
                         .is_some_and(|w| w.watch(&root, RecursiveMode::Recursive).is_ok());
-                for (path, codex) in session_files(&root) {
-                    if initial_scan_done {
-                        // Equal length and prefix do not rule out file replacement.
-                        // Reconcile the open handle's identity on every sweep.
-                        discovered.push(path);
-                    } else {
-                        let mut cur = TailCursor::default();
-                        if File::open(&path)
-                            .and_then(|mut f| cur.position(&mut f, false, codex))
-                            .is_ok()
-                        {
-                            cursors.insert(path, cur);
-                        }
-                    }
-                }
+                roots_to_scan.push(root.clone());
                 if watched {
                     roots.push(root);
+                }
+            }
+            if !roots_to_scan.is_empty() {
+                // Offload blocking directory scans & baseline file-handle inspections off Tokio async workers!
+                let mut moved_cursors = std::mem::take(&mut cursors);
+                let scan_res = tokio::task::spawn_blocking(move || {
+                    let mut found = Vec::new();
+                    for root in roots_to_scan {
+                        for (path, codex) in session_files(&root) {
+                            if initial_scan_done {
+                                // Equal length and prefix do not rule out file replacement.
+                                // Reconcile the open handle's identity on every sweep.
+                                found.push(path);
+                            } else {
+                                let mut cur = TailCursor::default();
+                                if File::open(&path)
+                                    .and_then(|mut f| cur.position(&mut f, false, codex))
+                                    .is_ok()
+                                {
+                                    moved_cursors.insert(path, cur);
+                                }
+                            }
+                        }
+                    }
+                    (moved_cursors, found)
+                })
+                .await;
+                if let Ok((updated_cursors, found)) = scan_res {
+                    cursors = updated_cursors;
+                    discovered.extend(found);
                 }
             }
         }
@@ -473,45 +515,71 @@ async fn probe_worker(
 
             let mut new_flights = Vec::new();
             let mut next_active_files = Vec::new();
-            let mut bytes_read_batch = 0u64;
 
-            let mut buf = Vec::new();
-            for path in candidate_files {
-                let Some(fname) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
-                    continue;
-                };
-                if is_forbidden(&fname) {
-                    continue;
-                }
-                let is_codex = fname.starts_with("rollout-") && fname.ends_with(".jsonl");
-                let Ok(mut file) = File::open(&path) else {
-                    continue;
-                };
-                let cur = cursors.entry(path.clone()).or_default();
-                let Ok(mut remaining) = cur.position(&mut file, true, is_codex) else {
-                    continue;
-                };
-                while remaining > 0 {
-                    buf.resize(64 * 1024, 0);
-                    let limit = remaining.min(buf.len() as u64) as usize;
-                    let Ok(n) = file.read(&mut buf[..limit]) else {
-                        break;
+            // Offload blocking File::open / GetFileInformationByHandle / chunk reads off Tokio worker threads!
+            let moved_cursors = std::mem::take(&mut cursors);
+            let read_res = tokio::task::spawn_blocking(move || {
+                let mut cursors = moved_cursors;
+                let mut buf = Vec::new();
+                let mut bytes_read_batch = 0u64;
+                let mut read_items: Vec<(PathBuf, String, bool, Vec<Vec<String>>, u64)> = Vec::new();
+                for path in candidate_files {
+                    let Some(fname) = path.file_name().map(|s| s.to_string_lossy().to_string()) else {
+                        continue;
                     };
-                    if n == 0 {
-                        break;
+                    if is_forbidden(&fname) {
+                        continue;
                     }
-                    bytes_read_batch += n as u64;
-                    cur.offset += n as u64;
-                    remaining -= n as u64;
-                    let lines = extract_complete_lines(&buf[..n], &mut cur.lines);
-                    if !lines.is_empty() || cur.lines.dropped > 0 {
-                        let mut st = state.write().await;
-                        if !st.config.has_role(NodeRole::Probe) || *config_rx.borrow() != generation
-                        {
+                    let is_codex = fname.starts_with("rollout-") && fname.ends_with(".jsonl");
+                    let Ok(mut file) = File::open(&path) else {
+                        continue;
+                    };
+                    let cur = cursors.entry(path.clone()).or_default();
+                    let Ok(mut remaining) = cur.position(&mut file, true, is_codex) else {
+                        continue;
+                    };
+                    let mut chunks = Vec::new();
+                    let mut dropped = 0u64;
+                    while remaining > 0 {
+                        buf.resize(64 * 1024, 0);
+                        let limit = remaining.min(buf.len() as u64) as usize;
+                        let Ok(n) = file.read(&mut buf[..limit]) else {
+                            break;
+                        };
+                        if n == 0 {
                             break;
                         }
-                        st.probe_metrics.oversized_lines_dropped +=
-                            std::mem::take(&mut cur.lines.dropped);
+                        bytes_read_batch += n as u64;
+                        cur.offset += n as u64;
+                        remaining -= n as u64;
+                        let lines = extract_complete_lines(&buf[..n], &mut cur.lines);
+                        dropped += std::mem::take(&mut cur.lines.dropped);
+                        if !lines.is_empty() {
+                            chunks.push(lines);
+                        }
+                    }
+                    read_items.push((path, fname, is_codex, chunks, dropped));
+                }
+                (cursors, read_items, bytes_read_batch)
+            })
+            .await;
+
+            let Ok((updated_cursors, read_items, bytes_read_batch)) = read_res else {
+                continue;
+            };
+            cursors = updated_cursors;
+
+            for (path, fname, is_codex, chunks, dropped) in read_items {
+                let Some(cur) = cursors.get_mut(&path) else {
+                    continue;
+                };
+                if !chunks.is_empty() || dropped > 0 {
+                    let mut st = state.write().await;
+                    if !st.config.has_role(NodeRole::Probe) || *config_rx.borrow() != generation {
+                        break;
+                    }
+                    st.probe_metrics.oversized_lines_dropped += dropped;
+                    for lines in chunks {
                         let now_u = parse_clock();
                         if is_codex {
                             parse_codex_lines(&lines, cur, now_u, enabled_since, &mut st);
@@ -600,6 +668,31 @@ async fn probe_worker(
 
 fn session_files(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
     let mut files = Vec::new();
+    // Fast path for Antigravity brain root: transcripts ONLY live at <brain>/<cid>/.system_generated/logs/transcript.jsonl.
+    // Avoids walking hundreds of thousands of tool-output step directories!
+    if root.file_name().and_then(|s| s.to_str()) == Some("brain") {
+        let Ok(entries) = fs::read_dir(root) else {
+            return files;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let tr = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if tr.is_file() {
+                files.push((tr, false));
+            }
+        }
+        return files;
+    }
+
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -609,15 +702,17 @@ fn session_files(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             if kind.is_dir() {
-                dirs.push(entry.path());
+                if !is_ignored_dir_name(&name) {
+                    dirs.push(entry.path());
+                }
                 continue;
             }
             if !kind.is_file() {
                 continue;
             }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
             let codex = name.starts_with("rollout-") && name.ends_with(".jsonl");
             if !is_forbidden(&name) && (codex || name == "transcript.jsonl") {
                 files.push((entry.path(), codex));

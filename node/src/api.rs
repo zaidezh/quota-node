@@ -611,26 +611,40 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
     use tokio::net::windows::named_pipe::ServerOptions;
     let mut shutdown = ctx.shutdown.clone();
     let mut sessions = tokio::task::JoinSet::new();
-    let mut first = true;
-    loop {
+    let mut next_server = {
         let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(first);
-        first = false;
-        let server = match opts.create(&endpoint) {
-            Ok(s) => s,
+        opts.first_pipe_instance(true);
+        match opts.create(&endpoint) {
+            Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
-                tokio::select! {
-                    _ = shutdown.wait_for(|&stop| stop) => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                }
-                continue;
+                None
             }
+        }
+    };
+    loop {
+        let server = match next_server.take() {
+            Some(s) => s,
+            None => match ServerOptions::new().create(&endpoint) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
+                    tokio::select! {
+                        _ = shutdown.wait_for(|&stop| stop) => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+            },
         };
         tokio::select! {
             _ = shutdown.wait_for(|&stop| stop) => break,
-            result = server.connect() => if result.is_ok() {
-                sessions.spawn(handle_ipc_stream(server, ctx.clone()));
+            result = server.connect() => {
+                // Immediately create the next listening pipe instance BEFORE handling this client (zero ERROR_PIPE_BUSY window!)
+                next_server = ServerOptions::new().create(&endpoint).ok();
+                if result.is_ok() {
+                    sessions.spawn(handle_ipc_stream(server, ctx.clone()));
+                }
             }
         }
         while sessions.try_join_next().is_some() {}

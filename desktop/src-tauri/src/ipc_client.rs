@@ -76,13 +76,13 @@ async fn connect() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, S
     let ep = default_ipc_endpoint();
     // Retry briefly on ERROR_PIPE_BUSY (231) when multiple concurrent ticks connect simultaneously
     let mut last_err = String::new();
-    for attempt in 0..6 {
+    for attempt in 0..12 {
         match ClientOptions::new().open(&ep) {
             Ok(client) => return Ok(client),
             Err(e) => {
                 last_err = e.to_string();
-                if e.raw_os_error() == Some(231) && attempt < 5 {
-                    tokio::time::sleep(Duration::from_millis(12 * (attempt + 1) as u64)).await;
+                if e.raw_os_error() == Some(231) && attempt < 11 {
+                    tokio::time::sleep(Duration::from_millis(10 * (attempt + 1) as u64)).await;
                     continue;
                 }
                 break;
