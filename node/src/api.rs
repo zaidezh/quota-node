@@ -42,6 +42,12 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub fn build_mesh_ws_router(ctx: ApiCtx) -> Router {
+    Router::new()
+        .route("/mesh/ws", get(ws_mesh_handler))
+        .with_state(ctx)
+}
+
 pub fn build_router(ctx: ApiCtx) -> Router {
     Router::new()
         // Telemetry & refresh endpoints consumed by the desktop UI
@@ -390,6 +396,61 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
         return;
     };
     let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
+    // Push current authoritative pool anchors immediately on peer connect so newly joined LAN UI nodes populate instantly!
+    let init_anchors: Vec<crate::codec::MeshEnvelope> = {
+        let mut g = ctx.state.write().await;
+        let oid = g.local_id;
+        let inc = g.incarnation;
+        let self_name = g.config.node_id.clone();
+        let mut out = Vec::new();
+        for pool in [
+            crate::codec::PoolCode::Codex,
+            crate::codec::PoolCode::Gemini,
+            crate::codec::PoolCode::Claude,
+        ] {
+            let p = &g.pools[pool as usize];
+            let Some(rem) = p.last_anchor_rem_pct.or(p.rem_pct) else {
+                continue;
+            };
+            let ts = if p.last_anchor_ts > 0.0 {
+                p.last_anchor_ts
+            } else {
+                now_unix()
+            };
+            let w5 = p
+                .window_5h_pct
+                .map(|v| (v * crate::fitting::UBP_PER_PCT as f64).round() as i64)
+                .unwrap_or(-1);
+            let cr = p.credits.map(|v| (v * 100.0).round() as i64).unwrap_or(-1);
+            let reset_ts_sec = p.reset_ts_sec;
+            let seq = g.next_seq();
+            out.push(crate::codec::MeshEnvelope {
+                origin_id: oid,
+                origin_name: self_name.clone(),
+                incarnation: inc,
+                seq,
+                ttl: 2,
+                ts_ds: (ts * 10.0).round() as i64,
+                payload: WirePayload::AnchorResidual {
+                    pool,
+                    server_rem_ubp: (rem * crate::fitting::UBP_PER_PCT as f64).round() as i64,
+                    window_5h_ubp: w5,
+                    reset_ts_sec,
+                    credits_x100: cr,
+                },
+            });
+        }
+        out
+    };
+    if !init_anchors.is_empty() {
+        let psk = ctx.state.read().await.config.cluster_psk.clone();
+        let cipher = E2eeCipher::from_psk(&psk);
+        for pkt in cipher.seal_link_batches(&mut tx_delta, &init_anchors) {
+            if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
     loop {
         tokio::select! {
             msg = ws_rx.next() => {

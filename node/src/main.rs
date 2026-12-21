@@ -9,7 +9,7 @@ mod regression;
 mod state;
 mod storage;
 
-use crate::api::{build_router, serve_ipc, ApiCtx};
+use crate::api::{build_mesh_ws_router, build_router, serve_ipc, ApiCtx};
 use crate::config::{default_config_path, load_or_create_config};
 use crate::mesh::{bridge_stdio, run_mesh_supervisor};
 use crate::probe::run_probe_loop;
@@ -144,6 +144,7 @@ async fn main() {
 
     // Local OS-Native Zero-Port IPC Server (Windows Named Pipe / Unix Domain Socket)
     let api_bind = cfg.api_bind.clone();
+    let mesh_ws_bind = cfg.mesh_ws_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
     let ctx = ApiCtx {
         state: shared.clone(),
@@ -172,6 +173,19 @@ async fn main() {
         },
         cfg.data_dir
     );
+
+    if !mesh_ws_bind.is_empty() && mesh_ws_bind != api_bind {
+        let ws_app = build_mesh_ws_router(ctx.clone());
+        match tokio::net::TcpListener::bind(&mesh_ws_bind).await {
+            Ok(listener) => {
+                eprintln!("[quota-node] direct E2EE mesh WS listening on {mesh_ws_bind}");
+                workers.spawn(serve_http(listener, ws_app, shutdown.clone()));
+            }
+            Err(e) => {
+                eprintln!("[quota-node] WARN: failed to bind mesh_ws_bind {mesh_ws_bind}: {e}");
+            }
+        }
+    }
 
     if !api_bind.is_empty() {
         let app = build_router(ctx);
