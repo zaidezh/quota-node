@@ -15,7 +15,7 @@ use crate::mesh::{bridge_stdio, run_mesh_supervisor};
 use crate::probe::run_probe_loop;
 use crate::state::NodeState;
 use crate::storage::AppendOnlyStore;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,19 +29,34 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn validate_binds(api: &str, mesh: &str) -> Result<(), &'static str> {
-    let (api, mesh) = (api.trim(), mesh.trim());
-    if !api.is_empty()
-        && !mesh.is_empty()
-        && (api == mesh
-            || matches!((api.parse::<SocketAddr>(), mesh.parse::<SocketAddr>()),
-                (Ok(a), Ok(b)) if a == b))
-    {
-        return Err(
-            "api_bind and mesh_ws_bind must use distinct addresses to isolate HTTP API routes",
-        );
+fn resolve_bind(name: &str, bind: &str) -> Result<Vec<SocketAddr>, String> {
+    if bind.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let addresses: Vec<_> = bind
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {name}: {e}"))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(format!("{name} resolved to no addresses"));
+    }
+    Ok(addresses)
+}
+
+fn validate_binds(api: &str, mesh: &str) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), String> {
+    let (api, mesh) = (api.trim(), mesh.trim());
+    let conflict =
+        "api_bind and mesh_ws_bind must use distinct addresses to isolate HTTP API routes";
+    if !api.is_empty() && api == mesh {
+        return Err(conflict.into());
+    }
+    let api = resolve_bind("api_bind", api)?;
+    let mesh = resolve_bind("mesh_ws_bind", mesh)?;
+    if api.iter().any(|addr| mesh.contains(addr)) {
+        return Err(conflict.into());
+    }
+    // Bind the checked addresses directly so a second lookup cannot change them.
+    Ok((api, mesh))
 }
 
 #[cfg(test)]
@@ -53,6 +68,17 @@ fn reject_conflicting_listener_addresses() {
     assert!(validate_binds("[::1]:3174", "[::1]:3175").is_ok());
     assert!(validate_binds("", "  ").is_ok());
     assert!(validate_binds("[::1]:3174", " ").is_ok());
+}
+
+#[test]
+fn reject_listener_aliases_and_unresolvable_binds() {
+    let loopback = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 3174)).to_string();
+    assert!(validate_binds("localhost:3174", &loopback)
+        .unwrap_err()
+        .contains("distinct"));
+    assert!(validate_binds("localhost:3175", &loopback).is_ok());
+    assert!(validate_binds("invalid", "").is_err());
+    assert!(validate_binds("", "invalid").is_err());
 }
 
 #[tokio::main]
@@ -115,10 +141,11 @@ async fn main() {
     }
     cfg.api_bind = cfg.api_bind.trim().to_owned();
     cfg.mesh_ws_bind = cfg.mesh_ws_bind.trim().to_owned();
-    if let Err(e) = validate_binds(&cfg.api_bind, &cfg.mesh_ws_bind) {
-        eprintln!("[quota-node] FATAL: {e}");
-        std::process::exit(2);
-    }
+    let (api_addrs, mesh_addrs) =
+        validate_binds(&cfg.api_bind, &cfg.mesh_ws_bind).unwrap_or_else(|e| {
+            eprintln!("[quota-node] FATAL: {e}");
+            std::process::exit(2);
+        });
     let now_u = now_unix();
     let store = AppendOnlyStore::open(&cfg.data_path(), now_u, true).unwrap_or_else(|e| {
         eprintln!("[quota-node] FATAL: cannot open or lock data directory: {e}");
@@ -218,7 +245,7 @@ async fn main() {
 
     if !mesh_ws_bind.is_empty() {
         let ws_app = build_mesh_ws_router(ctx.clone());
-        match tokio::net::TcpListener::bind(&mesh_ws_bind).await {
+        match tokio::net::TcpListener::bind(mesh_addrs.as_slice()).await {
             Ok(listener) => {
                 eprintln!("[quota-node] direct E2EE mesh WS listening on {mesh_ws_bind}");
                 workers.spawn(serve_http(listener, ws_app, shutdown.clone()));
@@ -231,7 +258,7 @@ async fn main() {
 
     if !api_bind.is_empty() {
         let app = build_router(ctx);
-        let listener = tokio::net::TcpListener::bind(&api_bind)
+        let listener = tokio::net::TcpListener::bind(api_addrs.as_slice())
             .await
             .unwrap_or_else(|e| panic!("failed to bind {api_bind}: {e}"));
         workers.spawn(serve_http(listener, app, shutdown));

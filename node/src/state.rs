@@ -372,6 +372,8 @@ pub struct ProbeMetrics {
 #[derive(Clone, Debug, Default)]
 pub struct OriginDedupState {
     windows: VecDeque<(u32, SeqWindow)>,
+    // Unlike debits, an unseen but older anchor must never replace a newer reading.
+    anchor_versions: [Option<(u32, u64)>; 3],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -381,6 +383,10 @@ struct SeqWindow {
 }
 
 impl OriginDedupState {
+    fn stale_anchor(&self, pool: PoolCode, version: (u32, u64)) -> bool {
+        self.anchor_versions[pool as usize].is_some_and(|last| version <= last)
+    }
+
     /// Returns true if `(incarnation, seq)` is fresh (restart-safe + tolerant to 128-packet reordering!)
     pub fn check_and_mark(&mut self, incarnation: u32, seq: u64) -> bool {
         if seq == 0 {
@@ -684,6 +690,16 @@ impl NodeState {
         true
     }
 
+    fn restore_remote_version(&mut self, origin: String, (inc, seq): (u32, u64)) {
+        self.observe_remote_incarnation(&origin, inc);
+        if seq > 0 {
+            self.dedup_table
+                .entry(origin)
+                .or_default()
+                .check_and_mark(inc, seq);
+        }
+    }
+
     pub fn recover(&mut self) -> std::io::Result<()> {
         match std::fs::read(self.ledger_path()) {
             Ok(data) => self.traffic = serde_json::from_slice(&data)?,
@@ -702,31 +718,26 @@ impl NodeState {
             let archived = matches!(ev, WalEvent::Archived(_));
             match ev {
                 WalEvent::Curve(c) => {
-                    let (inc, seq) = c.stats.debit_seq_frontier;
-                    self.observe_remote_incarnation(&c.origin, inc);
-                    if seq > 0 {
-                        self.dedup_table
-                            .entry(c.origin.clone())
-                            .or_default()
-                            .check_and_mark(inc, seq);
-                    }
+                    self.restore_remote_version(c.origin.clone(), c.stats.debit_seq_frontier);
                     self.fitter
                         .get_or_create(&c.model, c.pool)
                         .merge_origin_crdt(&c.origin, c.stats);
                 }
                 WalEvent::Anchor(a) => {
+                    if let Some(version) = a
+                        .source_version
+                        .filter(|_| a.origin_node != self.config.node_id)
+                    {
+                        self.restore_remote_version(a.origin_node.clone(), version);
+                    }
                     self.record_anchor(a, false, false);
                 }
                 WalEvent::Debit(d) | WalEvent::Archived(d) => {
-                    if let Some((inc, seq)) = d.source_version {
+                    if let Some(version) = d.source_version {
                         if let Some(origin) =
                             self.interner.node_name(d.origin_id).map(str::to_owned)
                         {
-                            self.observe_remote_incarnation(&origin, inc);
-                            self.dedup_table
-                                .entry(origin)
-                                .or_default()
-                                .check_and_mark(inc, seq);
+                            self.restore_remote_version(origin, version);
                         }
                     }
                     self.observe_debit(&d);
@@ -982,6 +993,20 @@ impl NodeState {
         }
         if anchor.ts_sec < self.pools[idx].last_anchor_ts {
             return;
+        }
+        // Rebuild the same per-pool floor in WAL ordinal order on recovery.
+        if let Some(version) = anchor
+            .source_version
+            .filter(|_| anchor.origin_node != self.config.node_id)
+        {
+            let origin = self
+                .dedup_table
+                .entry(anchor.origin_node.clone())
+                .or_default();
+            if origin.stale_anchor(anchor.pool, version) {
+                return;
+            }
+            origin.anchor_versions[idx] = Some(version);
         }
         // The display/lease watermark advances on every accepted reading. Keep a
         // separate causal boundary so unchanged polls cannot consume observations.
@@ -1276,12 +1301,10 @@ impl NodeState {
             self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }
-        let fresh = self
-            .dedup_table
-            .entry(env.origin_name.clone())
-            .or_default()
-            .check_and_mark(env.incarnation, env.seq);
-        if !fresh {
+        let origin = self.dedup_table.entry(env.origin_name.clone()).or_default();
+        let stale_anchor = matches!(env.payload, WirePayload::AnchorResidual { pool, .. }
+            if origin.stale_anchor(pool, version));
+        if stale_anchor || !origin.check_and_mark(env.incarnation, env.seq) {
             self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }
@@ -1389,7 +1412,7 @@ impl NodeState {
                 };
                 self.record_anchor(
                     AnchorRecord {
-                        source_version: None,
+                        source_version: Some(version),
                         event_ordinal: 0,
                         ts_sec: env.ts_ds as f64 / 10.0,
                         pool: *pool,

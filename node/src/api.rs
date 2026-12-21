@@ -396,7 +396,7 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     };
     let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
     // Replay original versions so the receiver's normal deduplication applies.
-    let init_anchors: Vec<_> = ctx
+    let mut init_anchors: Vec<_> = ctx
         .state
         .read()
         .await
@@ -405,6 +405,8 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
         .flatten()
         .cloned()
         .collect();
+    // Sending a high sequence first can age another pool out of the dedup window.
+    init_anchors.sort_unstable_by_key(|env| (env.origin_id, env.incarnation, env.seq));
     if !init_anchors.is_empty()
         && write_inbound_ws_batch(
             &ctx.state,

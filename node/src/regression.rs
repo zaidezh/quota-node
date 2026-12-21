@@ -143,6 +143,62 @@ async fn reconnect_anchor_with_new_sequence_preserves_same_decisecond_debit() {
 }
 
 #[tokio::test]
+async fn remote_anchor_versions_protect_same_decisecond_debit_across_restart() {
+    let anchor = |pool, seq, server_rem_ubp| {
+        envelope(
+            seq,
+            WirePayload::AnchorResidual {
+                pool,
+                server_rem_ubp,
+                window_5h_ubp: -1,
+                reset_ts_sec: 0,
+                credits_x100: -1,
+            },
+        )
+    };
+    let pool = PoolCode::Codex;
+    let original = anchor(pool, 10, 8_000_000);
+    let older = anchor(pool, 5, 8_200_000);
+    for compact_first in [false, true] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        assert!(st.ingest_remote_envelope(&original, 1000.0));
+        st.record_local_debit(1000.0, pool, "gpt-5", 100_000, 10.0, 700);
+        assert_eq!(st.pools[0].rem_pct, Some(79.905));
+        if compact_first {
+            compact(st).await;
+        } else {
+            st.store.flush_wal().unwrap();
+            drop(st);
+        }
+        let mut st = dir.boot();
+        assert_eq!(st.pools[0].rem_pct, Some(79.905));
+        let mut prior_incarnation = anchor(pool, 100, 8_200_000);
+        prior_incarnation.incarnation -= 1;
+        for replay in [&older, &original, &prior_incarnation] {
+            assert!(!st.ingest_remote_envelope(replay, 1001.0));
+            assert_eq!(st.pools[0].rem_pct, Some(79.905));
+        }
+        assert_eq!(st.persisted_anchors.len(), 1);
+        assert_eq!(st.persisted_anchors[0].source_version, Some((3, 10)));
+        assert!(!st.ingest_remote_envelope(&remote_debit(10), 1001.0));
+        assert!(st.ingest_remote_envelope(&anchor(PoolCode::Gemini, 6, 7_000_000), 1001.0));
+        // An intervening origin must neither inherit nor replace the first origin's floor.
+        let mut other = anchor(pool, 1, 8_000_000);
+        other.origin_name = "other".into();
+        assert!(st.ingest_remote_envelope(&other, 1001.0));
+        assert!(!st.ingest_remote_envelope(&older, 1001.0));
+        assert_eq!(st.pools[0].rem_pct, Some(79.905));
+        assert!(st.ingest_remote_envelope(&anchor(pool, 11, 7_900_000), 1001.0));
+        assert_eq!(st.pools[0].rem_pct, Some(79.0));
+        let mut restarted = anchor(pool, 1, 7_800_000);
+        restarted.incarnation += 1;
+        assert!(st.ingest_remote_envelope(&restarted, 1001.0));
+        assert_eq!(st.pools[0].rem_pct, Some(78.0));
+    }
+}
+
+#[tokio::test]
 async fn identical_anchor_compact_restart_preserves_exact_balance_and_fitter() {
     let dir = TestDir::new();
     let mut st = dir.boot();
@@ -500,8 +556,12 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     use tokio_tungstenite::{connect_async, tungstenite::Message};
     let dir = TestDir::new();
     let mut node = dir.boot();
+    // Pool order would put Gemini outside the receiver's 128-sequence window.
+    node.seq_counter = 99;
+    node.record_anchor(reading(PoolCode::Gemini, 999.0, 70.0), true, true);
+    node.seq_counter = 499;
     node.record_anchor(reading(PoolCode::Codex, 1000.0, 80.0), true, true);
-    let original = node.outbound_queue.pop_front().unwrap();
+    let originals = std::mem::take(&mut node.outbound_queue);
     let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
     let state = Arc::new(RwLock::new(node));
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
@@ -554,22 +614,22 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
             let bytes = ws.next().await.unwrap().unwrap().into_data();
             *received.get_mut(name).unwrap() += bytes.len() as u64;
             let frames = cipher.open_any(&bytes).unwrap();
-            let anchor = rx.decode_envelope(&frames[0]).unwrap();
-            assert!(matches!(anchor.payload, WirePayload::AnchorResidual { .. }));
+            let receiver_dir = TestDir::new();
+            let mut receiver = receiver_dir.boot_as(name);
+            assert_eq!(frames.len(), 2);
+            for (frame, original) in frames.iter().zip(&originals) {
+                let anchor = rx.decode_envelope(frame).unwrap();
+                assert!(receiver.ingest_remote_envelope(&anchor, 1000.0));
+                assert_eq!(anchor.origin_name, original.origin_name);
+                assert_eq!(anchor.incarnation, original.incarnation);
+                assert_eq!(anchor.seq, original.seq);
+                assert_eq!(anchor.ts_ds, original.ts_ds);
+            }
             assert_eq!(
-                (
-                    &anchor.origin_name,
-                    anchor.incarnation,
-                    anchor.seq,
-                    anchor.ts_ds
-                ),
-                (
-                    &original.origin_name,
-                    original.incarnation,
-                    original.seq,
-                    original.ts_ds
-                )
+                receiver.pools[PoolCode::Gemini as usize].rem_pct,
+                Some(70.0)
             );
+            assert_eq!(receiver.pools[PoolCode::Codex as usize].rem_pct, Some(80.0));
 
             let mut hb = envelope(
                 1,

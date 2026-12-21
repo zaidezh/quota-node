@@ -719,7 +719,7 @@ async fn probe_worker(
                         let pool = PoolCode::from_channel_and_model("agy", &cur.model);
                         let g = state.read().await;
                         new_flights.push(ActiveFlight {
-                            flight_id: format!("local:agy:{}", path.to_string_lossy()),
+                            flight_id: agy_flight_id(&path),
                             origin_node: g.config.node_id.clone(),
                             incarnation: g.incarnation,
                             is_local: true,
@@ -1146,9 +1146,25 @@ async fn apply_official_result(state: &RwLock<NodeState>, generation: u64, root:
     }
 }
 
+fn agy_flight_id(path: &std::path::Path) -> String {
+    let hash = blake3::hash(path.as_os_str().as_encoded_bytes());
+    format!("local:agy:{}", &hash.to_hex()[..16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_flight_ids_are_stable_distinct_and_path_free() {
+        let transcript = |session: &str| PathBuf::from(session).join("transcript.jsonl");
+        let id = agy_flight_id(&transcript("first"));
+        assert_eq!(id, agy_flight_id(&transcript("first")));
+        assert_ne!(id, agy_flight_id(&transcript("second")));
+        let suffix = id.strip_prefix("local:agy:").unwrap();
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[tokio::test]
     async fn missed_file_and_nested_file_are_reconciled_exactly_once() {

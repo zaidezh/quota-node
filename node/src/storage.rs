@@ -57,7 +57,8 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnchorRecord {
-    /// Original local broadcast version. Older records have no safe replay identity.
+    /// Original (incarnation, sequence) for local broadcasts and remote anchors.
+    /// Legacy records without a version have no safe replay identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_version: Option<(u32, u64)>,
     pub event_ordinal: u64,
@@ -1272,7 +1273,7 @@ mod tests {
 
             let o3 = store.alloc_ordinal();
             let a2 = AnchorRecord {
-                source_version: None,
+                source_version: Some((u32::MAX, u64::MAX)),
                 event_ordinal: o3,
                 ts_sec: 1797791000.0,
                 pool: PoolCode::Codex,
@@ -1329,16 +1330,21 @@ mod tests {
             vec![1, 2, 3, 4],
             "Exact interleaved ordinal order must be preserved"
         );
+        let mut expected_anchors = anchors.iter();
         let mut bal = 0.0f64;
         for ev in evs {
             match ev {
                 WalEvent::Curve(_) => unreachable!(),
-                WalEvent::Anchor(a) => bal = a.rem_pct,
+                WalEvent::Anchor(a) => {
+                    assert_eq!(Some(&a), expected_anchors.next());
+                    bal = a.rem_pct;
+                }
                 WalEvent::Archived(d) | WalEvent::Debit(d) => {
                     bal -= d.actual_ubp as f64 / 100_000.0
                 }
             }
         }
+        assert!(expected_anchors.next().is_none());
         assert!(
             (bal - 78.97).abs() < 1e-6,
             "Expected exact 78.97%, got {bal}"
