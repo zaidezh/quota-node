@@ -14,6 +14,7 @@ const DEFAULT_CONFIG: UserConfig = {
   peerSyncMode: "low_bw",
   openaiName: "OpenAI Pro",
   googleName: "Google Ultra",
+  claudeName: "",
 };
 
 const EMPTY_SNAPSHOT: TelemetrySnapshot = {

@@ -186,11 +186,13 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
   const [showSettings, setShowSettings] = useState(false);
   const [draftOpenai, setDraftOpenai] = useState(config.openaiName);
   const [draftGoogle, setDraftGoogle] = useState(config.googleName);
+  const [draftClaude, setDraftClaude] = useState(config.claudeName ?? "");
 
   useEffect(() => {
     setDraftOpenai(config.openaiName);
     setDraftGoogle(config.googleName);
-  }, [config.openaiName, config.googleName]);
+    setDraftClaude(config.claudeName ?? "");
+  }, [config.openaiName, config.googleName, config.claudeName]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -426,13 +428,13 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
               </div>
             )}
 
-            <div className="flex items-center gap-2 pt-0.5">
+            <div className="flex items-center gap-1.5 pt-0.5">
               <input
                 type="text"
                 value={draftOpenai}
                 onChange={(e) => setDraftOpenai(e.target.value)}
                 onBlur={() => patchConfig({ openaiName: draftOpenai })}
-                placeholder="OpenAI 订阅名"
+                placeholder="OpenAI 名称"
                 className="flex-1 min-w-0 px-2 py-1 rounded-[3px] bg-[#0D1016] border border-white/[0.14] text-[#F2F5FA] outline-none focus:border-[#3B82F6]"
               />
               <input
@@ -440,15 +442,27 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
                 value={draftGoogle}
                 onChange={(e) => setDraftGoogle(e.target.value)}
                 onBlur={() => patchConfig({ googleName: draftGoogle })}
-                placeholder="Google 订阅名"
+                placeholder="Google 名称"
+                className="flex-1 min-w-0 px-2 py-1 rounded-[3px] bg-[#0D1016] border border-white/[0.14] text-[#F2F5FA] outline-none focus:border-[#3B82F6]"
+              />
+              <input
+                type="text"
+                value={draftClaude}
+                onChange={(e) => setDraftClaude(e.target.value)}
+                onBlur={() => patchConfig({ claudeName: draftClaude })}
+                placeholder="Claude (留空随Google)"
                 className="flex-1 min-w-0 px-2 py-1 rounded-[3px] bg-[#0D1016] border border-white/[0.14] text-[#F2F5FA] outline-none focus:border-[#3B82F6]"
               />
               <button
                 type="button"
                 onClick={() =>
-                  patchConfig({ openaiName: draftOpenai, googleName: draftGoogle })
+                  patchConfig({
+                    openaiName: draftOpenai,
+                    googleName: draftGoogle,
+                    claudeName: draftClaude,
+                  })
                 }
-                className="px-2.5 py-1 rounded-[3px] bg-white/[0.08] hover:bg-white/[0.15] text-white border border-white/[0.14] cursor-pointer"
+                className="px-2.5 py-1 rounded-[3px] bg-white/[0.08] hover:bg-white/[0.15] text-white border border-white/[0.14] cursor-pointer shrink-0"
               >
                 {t.save}
               </button>

@@ -15,6 +15,7 @@ export interface UserConfig {
   lang?: AppLang;
   openaiName: string;
   googleName: string;
+  claudeName?: string;
 }
 
 export interface ModelFlightCount {

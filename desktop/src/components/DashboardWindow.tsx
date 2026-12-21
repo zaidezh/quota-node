@@ -104,7 +104,7 @@ const KpiPoolCard: React.FC<{
             style={{ backgroundColor: isBurning ? "#E6B84C" : accent }}
           />
           <span className="text-[12.5px] font-semibold text-[#EDF0F5] truncate">
-            {account.name}
+            {pool.id === "google-claude" ? pool.label : account.name}
           </span>
           <span className="text-[11px] font-mono text-[#7D8799] shrink-0">{pool.shortTag}</span>
         </div>
@@ -212,11 +212,13 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 
   const [openaiName, setOpenaiName] = useState(config.openaiName);
   const [googleName, setGoogleName] = useState(config.googleName);
+  const [claudeName, setClaudeName] = useState(config.claudeName ?? "");
 
   useEffect(() => {
     setOpenaiName(config.openaiName);
     setGoogleName(config.googleName);
-  }, [config.openaiName, config.googleName]);
+    setClaudeName(config.claudeName ?? "");
+  }, [config.openaiName, config.googleName, config.claudeName]);
 
   const loadHistory = useCallback(async (h: number) => {
     const seq = ++historyReqSeq.current;
@@ -501,12 +503,20 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
             <input
               value={openaiName}
               onChange={(e) => setOpenaiName(e.target.value)}
-              className="w-28 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+              placeholder="OpenAI"
+              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
             />
             <input
               value={googleName}
               onChange={(e) => setGoogleName(e.target.value)}
-              className="w-28 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+              placeholder="Google"
+              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+            />
+            <input
+              value={claudeName}
+              onChange={(e) => setClaudeName(e.target.value)}
+              placeholder="Claude (auto)"
+              className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
             />
             <button
               type="button"
@@ -515,6 +525,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   ...config,
                   openaiName: openaiName.trim() || "OpenAI Pro",
                   googleName: googleName.trim() || "Google Ultra",
+                  claudeName: claudeName.trim(),
                 })
               }
               className="px-2.5 py-1 text-[11.5px] font-semibold bg-[#E6B84C] text-[#0E1014] rounded-[4px] cursor-pointer"

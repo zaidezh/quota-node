@@ -95,12 +95,13 @@ const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
   );
 };
 
-function shortPoolTitle(displayTitle: string, poolId: string): string {
-  const lower = displayTitle.trim().toLowerCase();
-  if (lower.startsWith("openai") || poolId === "codex") return "GPT";
-  if (lower.startsWith("google") || poolId === "gemini") return "Gemini";
-  if (lower.startsWith("claude") || poolId === "claude") return "Claude";
-  const first = displayTitle.trim().split(/\s+/)[0] || displayTitle;
+function shortPoolTitle(displayTitle: string): string {
+  const trimmed = displayTitle.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "openai pro" || lower === "openai") return "GPT";
+  if (lower === "google ultra" || lower === "google") return "Gemini";
+  if (lower === "claude") return "Claude";
+  const first = trimmed.split(/\s+/)[0] || trimmed;
   return first.length > 7 ? first.slice(0, 7) : first;
 }
 
@@ -117,7 +118,7 @@ const PoolCompactTwoRowCell: React.FC<{
   const remoteVal = pool.rateRemote ?? 0;
   const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
   const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
-  const title = shortPoolTitle(displayTitle, pool.id);
+  const title = shortPoolTitle(displayTitle);
   const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
 
   return (

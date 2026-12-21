@@ -22,6 +22,9 @@ pub struct UserConfig {
     /// Customizable subscription display names
     pub openai_name: String,
     pub google_name: String,
+    /// Optional custom name for the Google-billed Claude pool (empty = follow custom google_name, or "Claude" when default)
+    #[serde(default)]
+    pub claude_name: String,
 }
 
 fn default_peer_sync_mode() -> String {
@@ -43,11 +46,24 @@ impl Default for UserConfig {
             lang: "zh".to_string(),
             openai_name: "OpenAI Pro".to_string(),
             google_name: "Google Ultra".to_string(),
+            claude_name: String::new(),
         }
     }
 }
 
 impl UserConfig {
+    pub fn effective_claude_name(&self) -> String {
+        let custom = self.claude_name.trim();
+        if !custom.is_empty() {
+            return custom.to_string();
+        }
+        let g = self.google_name.trim();
+        if !g.is_empty() && g != "Google Ultra" {
+            return g.to_string();
+        }
+        "Claude".to_string()
+    }
+
     pub fn sanitize(&mut self) {
         if self.mode != "compact" {
             self.mode = "detailed".to_string();
@@ -74,6 +90,7 @@ impl UserConfig {
         if self.google_name.trim().is_empty() {
             self.google_name = "Google Ultra".to_string();
         }
+        self.claude_name = self.claude_name.trim().to_string();
     }
 
     pub fn preferred_bar_width(&self) -> f64 {
@@ -109,5 +126,22 @@ pub fn save_config(cfg: &UserConfig) {
     let p = config_path();
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = fs::write(p, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_claude_name_follows_custom_google_unless_overridden() {
+        let mut cfg = UserConfig::default();
+        assert_eq!(cfg.effective_claude_name(), "Claude");
+
+        cfg.google_name = "哈基米".to_string();
+        assert_eq!(cfg.effective_claude_name(), "哈基米");
+
+        cfg.claude_name = "曼波".to_string();
+        assert_eq!(cfg.effective_claude_name(), "曼波");
     }
 }

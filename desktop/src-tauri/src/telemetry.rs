@@ -610,7 +610,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             },
             QuotaPoolData {
                 id: "google-claude".to_string(),
-                label: "Claude".to_string(),
+                label: cfg.effective_claude_name(),
                 short_tag: "CLD".to_string(),
                 bg_base: "#342922".to_string(),
                 bg_fill: "#6B4A20".to_string(),
