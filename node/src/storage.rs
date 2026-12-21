@@ -18,6 +18,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::Notify;
 
 const WAL_MAGIC: &[u8; 4] = b"QWL3";
 const MAX_WAL_RECORD_BYTES: usize = 4 * 1024 * 1024;
@@ -156,10 +161,21 @@ impl Drop for StagedFile {
 }
 impl StagedFile {
     fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        Self::write_checked(path, bytes, || Ok(()))
+    }
+    fn write_checked(
+        path: &Path,
+        bytes: &[u8],
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
         let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+        check()?;
         let mut file = File::create_new(&tmp)?;
         let staged = Self(tmp);
-        let result = file.write_all(bytes).and_then(|_| file.sync_all());
+        let result = check()
+            .and_then(|_| file.write_all(bytes))
+            .and_then(|_| check())
+            .and_then(|_| file.sync_all());
         drop(file);
         result?;
         Ok(staged)
@@ -285,13 +301,18 @@ impl AppendOnlyStore {
             .strip_prefix(WAL_MAGIC)
             .ok_or_else(|| invalid("invalid replacement WAL magic"))?;
         let mut dict = StringInterner::new();
+        let mut ordered = BTreeMap::new();
         while !remaining.is_empty() {
             let (body, used) = checked_frame(remaining, false)?
                 .ok_or_else(|| invalid("incomplete replacement WAL"))?;
-            parse_body(body, None, &mut dict)
-                .ok_or_else(|| invalid("invalid replacement WAL body"))?;
+            if let Some(event) = parse_body(body, None, &mut dict)
+                .ok_or_else(|| invalid("invalid replacement WAL body"))?
+            {
+                insert_event(&mut ordered, event)?;
+            }
             remaining = &remaining[used..];
         }
+        next_ordinal(&ordered)?;
         let staged = StagedFile::write(&self.wal_path, bytes)?;
         fs::rename(&staged.0, &self.wal_path)?;
         // The destination has changed even if directory durability is uncertain.
@@ -630,13 +651,7 @@ impl AppendOnlyStore {
                 }
             }
         }
-        self.next_ordinal = ordered
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| invalid("ordinal overflow"))?;
+        self.next_ordinal = next_ordinal(&ordered)?;
         self.metrics.wal_repaired_tail_bytes = (buf.len() - pos) as u64;
         if let Some(v) = legacy {
             let backup = self.wal_path.with_extension(format!("qlog.v{v}.bak"));
@@ -678,6 +693,16 @@ impl AppendOnlyStore {
         m.archive_total_raw_est_bytes += info.raw_json_est_bytes;
         m.archive_blocks.push(info);
     }
+}
+
+fn next_ordinal(events: &BTreeMap<u64, WalEvent>) -> io::Result<u64> {
+    events
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| invalid("ordinal overflow"))
 }
 
 fn insert_event(events: &mut BTreeMap<u64, WalEvent>, event: WalEvent) -> io::Result<()> {
@@ -896,6 +921,70 @@ fn block_info(
     })
 }
 
+/// Admission and shutdown are serialized by the NodeState write lock.
+/// The guard follows blocking work even when its async caller is dropped.
+#[derive(Default)]
+pub struct CompactionTracker {
+    active: AtomicUsize,
+    cancel: AtomicBool,
+    idle: Notify,
+    #[cfg(test)]
+    pub before_readback: std::sync::OnceLock<(Notify, std::sync::Barrier)>,
+}
+
+pub struct CompactionGuard(Arc<CompactionTracker>);
+
+impl CompactionTracker {
+    pub fn start(self: &Arc<Self>) -> CompactionGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        CompactionGuard(self.clone())
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "archive staging cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn wait_idle(&self) {
+        // One shutdown waiter. notify_one retains a permit across the load/await gap.
+        while self.active.load(Ordering::Acquire) != 0 {
+            self.idle.notified().await;
+        }
+    }
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_one();
+        }
+    }
+}
+
+impl CompactionGuard {
+    pub fn stage_archive_blocks(
+        self,
+        day_tag: &str,
+        records: &[ColumnarDebitRecord],
+        dir: &Path,
+    ) -> io::Result<(StagedArchive, Self)> {
+        let prepared = AppendOnlyStore::prepare_archive_block(day_tag, records, &self.0)?;
+        let staged = prepared.stage(dir, &self.0)?;
+        // Tuple fields drop in order. Cleanup precedes the idle signal even if
+        // the request disappears between staging and acquiring the commit lock.
+        Ok((staged, self))
+    }
+}
+
 pub struct StagedArchive {
     pub max_archived_ord: u64,
     pub first_ord: u64,
@@ -903,13 +992,23 @@ pub struct StagedArchive {
 }
 
 impl PreparedArchiveBlock {
-    pub fn stage(self, dir: &Path) -> io::Result<StagedArchive> {
+    fn stage(self, dir: &Path, tracker: &CompactionTracker) -> io::Result<StagedArchive> {
         let mut chunks = Vec::new();
         for (info, bytes, records) in self.chunks {
-            let tmp = StagedFile::write(&dir.join(&info.file_name), &bytes)?;
-            if decompress_columnar_debits(&fs::read(&tmp.0)?)? != records {
+            let tmp =
+                StagedFile::write_checked(&dir.join(&info.file_name), &bytes, || tracker.check())?;
+            #[cfg(test)]
+            if let Some((started, release)) = tracker.before_readback.get() {
+                started.notify_one();
+                release.wait();
+            }
+            tracker.check()?;
+            let bytes = fs::read(&tmp.0)?;
+            tracker.check()?;
+            if decompress_columnar_debits(&bytes)? != records {
                 return Err(invalid("archive read-back mismatch"));
             }
+            tracker.check()?;
             chunks.push((info, tmp));
         }
         Ok(StagedArchive {
@@ -927,10 +1026,12 @@ pub struct PreparedArchiveBlock {
 }
 
 impl AppendOnlyStore {
-    pub fn prepare_archive_block(
+    fn prepare_archive_block(
         day_tag: &str,
         records: &[ColumnarDebitRecord],
+        tracker: &CompactionTracker,
     ) -> io::Result<PreparedArchiveBlock> {
+        tracker.check()?;
         if records.is_empty()
             || records
                 .windows(2)
@@ -940,7 +1041,9 @@ impl AppendOnlyStore {
         }
         let mut chunks = Vec::new();
         for chunk in records.chunks(MAX_ARCHIVE_BLOCK_RECORDS) {
+            tracker.check()?;
             let compressed = compress_columnar_debits(chunk, 15)?;
+            tracker.check()?;
             let name = format!("{day_tag}-{}.qblk.zst", chunk.last().unwrap().event_ordinal);
             chunks.push((
                 block_info(name, day_tag.to_owned(), chunk, compressed.len())?,
@@ -997,7 +1100,9 @@ impl AppendOnlyStore {
         interner: &StringInterner,
         anchors: &[AnchorRecord],
     ) -> std::io::Result<Vec<ArchiveBlockInfo>> {
-        let prepared = Self::prepare_archive_block(day_tag, records)?.stage(&self.archive_dir)?;
+        let tracker = CompactionTracker::default();
+        let prepared = Self::prepare_archive_block(day_tag, records, &tracker)?
+            .stage(&self.archive_dir, &tracker)?;
         self.commit_prepared_block(prepared, interner, anchors, &[])
     }
 }
@@ -1293,10 +1398,12 @@ mod tests {
         st.store.stage_debit(&debit(1));
         st.store.flush_wal().unwrap();
         let before = fs::read(&st.store.wal_path).unwrap();
-        let mut prepared = AppendOnlyStore::prepare_archive_block("bad", &[debit(1)]).unwrap();
+        let tracker = CompactionTracker::default();
+        let mut prepared =
+            AppendOnlyStore::prepare_archive_block("bad", &[debit(1)], &tracker).unwrap();
         // Valid Zstd, wrong contents: checking decompression alone is insufficient.
         prepared.chunks[0].1 = compress_columnar_debits(&[debit(2)], 1).unwrap();
-        assert!(prepared.stage(&st.store.archive_dir).is_err());
+        assert!(prepared.stage(&st.store.archive_dir, &tracker).is_err());
         assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
         assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
     }
@@ -1309,7 +1416,8 @@ mod tests {
             .map(debit)
             .collect();
         assert!(compress_columnar_debits(&records, 1).is_err());
-        let prepared = AppendOnlyStore::prepare_archive_block("batch", &records).unwrap();
+        let tracker = CompactionTracker::default();
+        let prepared = AppendOnlyStore::prepare_archive_block("batch", &records, &tracker).unwrap();
         let newer = debit(records.len() as u64 + 1);
         for d in records.iter().chain([&newer]) {
             st.store.stage_debit(d);
@@ -1317,7 +1425,7 @@ mod tests {
         let infos = st
             .store
             .commit_prepared_block(
-                prepared.stage(&st.store.archive_dir).unwrap(),
+                prepared.stage(&st.store.archive_dir, &tracker).unwrap(),
                 &st.interner,
                 &[],
                 std::slice::from_ref(&newer),
@@ -1542,6 +1650,19 @@ mod tests {
         assert!(AppendOnlyStore::try_frame_record(&mut Vec::new(), &[]).is_err());
         assert!(st.store.replace_wal(&before[..before.len() - 1]).is_err());
         assert!(st.store.replace_wal(&wal(3, vec![vec![255]])).is_err());
+        for ordinals in [vec![0], vec![1, 1], vec![u64::MAX]] {
+            let mut bodies = vec![
+                AppendOnlyStore::encode_dict_body(true, 1, "origin"),
+                AppendOnlyStore::encode_dict_body(false, 1, "model"),
+            ];
+            for ord in ordinals {
+                bodies.push(AppendOnlyStore::encode_debit_body(&debit(ord)));
+            }
+            let bytes = wal(3, bodies);
+            assert!(st.store.replace_wal(&bytes).is_err());
+            assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
+            rejected(bytes);
+        }
         assert_eq!(fs::read(&st.store.wal_path).unwrap(), before);
     }
 

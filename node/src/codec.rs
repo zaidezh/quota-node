@@ -161,6 +161,8 @@ pub enum WirePayload {
         sum_dt_ds: u64,
         kappa_ubp_per_ktok: i64,
         kappa_weight: u64,
+        #[serde(default)]
+        calibration_provisional: bool,
     },
     Heartbeat {
         active_flights: u16,
@@ -537,8 +539,20 @@ impl WireDeltaState {
         out.push(env.ttl);
         let dseq = i64::try_from(i128::from(env.seq) - i128::from(self.last_seq))
             .map_err(|_| "sequence delta overflow")?;
-        let dts = env
-            .ts_ds
+        // Calibration frontiers start at zero. Reserve negative QWIRE v2
+        // curve timestamps for provisional values. Older peers still decode
+        // the steps but rank the calibration below any real frontier.
+        let wire_ts = match &env.payload {
+            WirePayload::CurveCrdt { .. } if env.ts_ds < 0 => {
+                return Err("negative calibration frontier")
+            }
+            WirePayload::CurveCrdt {
+                calibration_provisional: true,
+                ..
+            } => !env.ts_ds,
+            _ => env.ts_ds,
+        };
+        let dts = wire_ts
             .checked_sub(self.last_ts_ds)
             .ok_or("timestamp overflow")?;
         write_svarint(&mut out, dseq);
@@ -673,7 +687,7 @@ impl WireDeltaState {
             }
         }
         self.last_seq = env.seq;
-        self.last_ts_ds = env.ts_ds;
+        self.last_ts_ds = wire_ts;
         Ok(out)
     }
 
@@ -781,6 +795,7 @@ impl WireDeltaState {
                 }
             }
             5 => {
+                let calibration_provisional = ts_ds < 0;
                 let pool = PoolCode::from_u8(*data.get(pos)?).ok()?;
                 pos += 1;
                 let model_id = u16::try_from(read_uvarint(data, &mut pos)?).ok()?;
@@ -801,6 +816,7 @@ impl WireDeltaState {
                     sum_dt_ds,
                     kappa_ubp_per_ktok,
                     kappa_weight,
+                    calibration_provisional,
                 }
             }
             6 => {
@@ -866,7 +882,19 @@ impl WireDeltaState {
             map.insert(*id, name.clone());
         }
         self.last_seq = seq;
+        // Delta state always follows the encoded timestamp, including its tag.
         self.last_ts_ds = ts_ds;
+        let ts_ds = if matches!(
+            payload,
+            WirePayload::CurveCrdt {
+                calibration_provisional: true,
+                ..
+            }
+        ) {
+            !ts_ds
+        } else {
+            ts_ds
+        };
         Some(MeshEnvelope {
             origin_id,
             origin_name: self.resolve_peer_node(origin_id),
@@ -1589,6 +1617,46 @@ mod tests {
                 bytes[6] = 65;
                 assert!(rx.decode_envelope(&bytes).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn provisional_curve_preserves_v2_layout_and_following_delta() {
+        let mut tx = WireDeltaState::default();
+        let mut rx = WireDeltaState::default();
+        for (seq, ts, provisional) in [(1, 0, true), (2, 10600, true), (3, 10600, false)] {
+            let mut env = crate::regression::envelope(
+                seq,
+                WirePayload::CurveCrdt {
+                    model_id: 1,
+                    model_name: "gpt-5".into(),
+                    pool: PoolCode::Codex,
+                    step_count: 1,
+                    sum_prefill_ubp: 700,
+                    sum_decode_ubp_per_s: 30,
+                    sum_dt_ds: 100,
+                    kappa_ubp_per_ktok: 132,
+                    kappa_weight: 2,
+                    calibration_provisional: provisional,
+                },
+            );
+            env.ts_ds = ts;
+            let previous = tx.last_ts_ds;
+            let bytes = tx.encode_envelope(&env).unwrap();
+            // Read the original v2 fields independently of the new decoder.
+            let mut pos = 1;
+            assert_eq!(read_uvarint(&bytes, &mut pos), Some(env.origin_id.into()));
+            assert_eq!(read_uvarint(&bytes, &mut pos), Some(env.incarnation.into()));
+            pos += 1; // TTL
+            assert_eq!(read_svarint(&bytes, &mut pos), Some(1));
+            let raw = previous + read_svarint(&bytes, &mut pos).unwrap();
+            assert_eq!(raw, if provisional { -ts - 1 } else { ts });
+            assert_eq!(&bytes[pos..], &[0, 1, 1, 0xf8, 10, 60, 100, 0x88, 2, 2]);
+            let decoded = rx.decode_envelope(&bytes).unwrap();
+            assert_eq!(decoded.ts_ds, ts);
+            assert!(
+                matches!(decoded.payload, WirePayload::CurveCrdt {calibration_provisional, ..} if calibration_provisional == provisional)
+            );
         }
     }
 

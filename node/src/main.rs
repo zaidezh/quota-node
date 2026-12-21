@@ -218,11 +218,13 @@ async fn shutdown_and_flush(
     shutdown_tx: watch::Sender<bool>,
     mut workers: JoinSet<()>,
 ) -> std::io::Result<()> {
-    {
+    let compactions = {
         let mut g = state.write().await;
         g.shutting_down = true;
+        g.compactions.cancel();
         shutdown_tx.send_replace(true);
-    }
+        g.compactions.clone()
+    };
     let drain = async {
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
@@ -234,8 +236,9 @@ async fn shutdown_and_flush(
         .await
         .is_err()
     {
-        workers.abort_all();
+        workers.shutdown().await;
     }
+    compactions.wait_idle().await;
     state.write().await.store.flush_wal()?;
     Ok(())
 }

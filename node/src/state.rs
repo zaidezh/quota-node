@@ -56,6 +56,41 @@ impl Default for PoolGauge {
     }
 }
 
+#[derive(Default)]
+struct PendingBalance {
+    by_time: BTreeMap<i64, i128>,
+    total: i128,
+}
+
+impl PendingBalance {
+    fn debit(&mut self, gauge: &mut PoolGauge, ts_ds: i64, amount: i64) {
+        // Equal-time events are applied in WAL ordinal order.
+        if gauge.last_anchor_rem_pct.is_some() && (ts_ds as f64 / 10.0) < gauge.last_anchor_ts {
+            return;
+        }
+        *self.by_time.entry(ts_ds).or_default() += i128::from(amount);
+        self.total += i128::from(amount);
+        if let Some(base) = gauge.last_anchor_rem_pct {
+            gauge.rem_pct = Some(self.remaining(base));
+        }
+    }
+
+    fn anchor(&mut self, anchor: &AnchorRecord) -> f64 {
+        while self
+            .by_time
+            .first_key_value()
+            .is_some_and(|(&ts, _)| ts as f64 / 10.0 <= anchor.ts_sec)
+        {
+            self.total -= self.by_time.pop_first().unwrap().1;
+        }
+        self.remaining(anchor.rem_pct)
+    }
+
+    fn remaining(&self, base: f64) -> f64 {
+        (base - self.total as f64 / UBP_PER_PCT as f64).clamp(0.0, 100.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DebitRow {
     pub ts: String,
@@ -254,10 +289,13 @@ struct PoolBucket {
 
 pub struct NodeState {
     pub shutting_down: bool,
+    pub compactions: Arc<crate::storage::CompactionTracker>,
     pub config_generation: u64,
     pub local_id: u16,
     last_flight_state_version: HashMap<String, (u32, u64)>,
     rolling: [BTreeMap<i64, PoolBucket>; 3],
+    // Keep unacknowledged amounts independent of history and rate retention.
+    pending_balance: [PendingBalance; 3],
     pub config: NodeConfig,
     pub interner: StringInterner,
     pub fitter: ConsensusFitter,
@@ -319,10 +357,12 @@ impl NodeState {
             fitter: ConsensusFitter::default(),
             store,
             shutting_down: false,
+            compactions: Arc::default(),
             config_generation: 1,
             local_id,
             last_flight_state_version: HashMap::new(),
             rolling: Default::default(),
+            pending_balance: Default::default(),
             incarnation: 0,
             seq_counter: 0,
             dedup_table: HashMap::new(),
@@ -367,6 +407,7 @@ impl NodeState {
             match ev {
                 WalEvent::Curve(c) => {
                     let (inc, seq) = c.stats.debit_seq_frontier;
+                    self.observe_remote_incarnation(&c.origin, inc);
                     if seq > 0 {
                         self.dedup_table
                             .entry(c.origin.clone())
@@ -382,9 +423,12 @@ impl NodeState {
                 }
                 WalEvent::Debit(d) | WalEvent::Archived(d) => {
                     if let Some((inc, seq)) = d.source_version {
-                        if let Some(origin) = self.interner.node_name(d.origin_id) {
+                        if let Some(origin) =
+                            self.interner.node_name(d.origin_id).map(str::to_owned)
+                        {
+                            self.observe_remote_incarnation(&origin, inc);
                             self.dedup_table
-                                .entry(origin.to_owned())
+                                .entry(origin)
                                 .or_default()
                                 .check_and_mark(inc, seq);
                         }
@@ -578,9 +622,7 @@ impl NodeState {
             .add(is_local, actual_ubp);
         let delta_bp = actual_ubp as f64 / UBP_PER_BP as f64;
         let g = &mut self.pools[pool as usize];
-        if let Some(rem) = g.rem_pct.as_mut() {
-            *rem = (*rem - delta_bp * 0.01).clamp(0.0, 100.0);
-        }
+        self.pending_balance[pool as usize].debit(g, ts, actual_ubp);
         let ts_iso = chrono::DateTime::from_timestamp(t as i64, 0)
             .map(|d| d.to_rfc3339())
             .unwrap_or_default();
@@ -667,15 +709,10 @@ impl NodeState {
                     &model_ktok,
                     delta_server_ubp,
                     anchor_ts_ds,
+                    &self.config.node_id,
+                    anchor.origin_node != self.config.node_id,
                 );
                 for model in calibrated {
-                    if let Some(profile) = self.fitter.profiles.get_mut(&model) {
-                        if let Some(local) = profile.by_origin.get_mut(&self.config.node_id) {
-                            local.kappa_ubp_per_ktok = profile.kappa_ubp_per_ktok;
-                            local.kappa_weight = profile.kappa_weight;
-                            local.calibrated_until_ts_ds = anchor_ts_ds;
-                        }
-                    }
                     if persist {
                         self.broadcast_curve(&model);
                     }
@@ -695,7 +732,7 @@ impl NodeState {
         }
 
         let g = &mut self.pools[idx];
-        g.rem_pct = Some(anchor.rem_pct);
+        g.rem_pct = Some(self.pending_balance[idx].anchor(&anchor));
         if anchor.server_rem_int.is_some() {
             g.server_rem_int = anchor.server_rem_int;
         }
@@ -786,6 +823,7 @@ impl NodeState {
             sum_dt_ds: stats.sum_dt_ds,
             kappa_ubp_per_ktok: stats.kappa_ubp_per_ktok,
             kappa_weight: stats.kappa_weight,
+            calibration_provisional: stats.calibration_provisional,
         };
         // CurveCrdt's existing envelope timestamp is the end of the
         // calibrated window, preserved verbatim by relays.
@@ -870,6 +908,31 @@ impl NodeState {
         }
     }
 
+    // Durable records establish an incarnation floor, not a flight sequence.
+    fn observe_remote_incarnation(&mut self, origin: &str, incarnation: u32) {
+        if self
+            .last_flight_state_version
+            .get(origin)
+            .is_some_and(|&(inc, _)| inc >= incarnation)
+        {
+            return;
+        }
+        self.remote_flights.remove(origin);
+        for link in self.link_stats.values_mut() {
+            if link
+                .flight_source
+                .as_ref()
+                .is_some_and(|(source, inc)| source == origin && *inc < incarnation)
+            {
+                link.models.clear();
+                link.active_flights = 0;
+                link.flight_source = None;
+            }
+        }
+        self.last_flight_state_version
+            .insert(origin.to_owned(), (incarnation, 0));
+    }
+
     /// Ingest an incoming mesh envelope (loop-free, restart-safe via incarnation+128-seq sliding window,
     /// using per-peer resolved origin_name & model_name so fresh nodes NEVER collide on id=1 or dynamic model IDs!).
     pub fn ingest_remote_envelope(&mut self, env: &MeshEnvelope, now_u: f64) -> bool {
@@ -882,7 +945,7 @@ impl NodeState {
         if env.origin_name == self.config.node_id
             || env.origin_name.starts_with("unknown-peer-node-")
         {
-            self.codec_stats.dedup_dropped += 1;
+            self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }
         let flight_update = matches!(
@@ -895,7 +958,7 @@ impl NodeState {
             .get(&env.origin_name)
             .copied();
         if flight_update && previous.is_some_and(|last| version <= last) {
-            self.codec_stats.dedup_dropped += 1;
+            self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }
         let fresh = self
@@ -904,25 +967,10 @@ impl NodeState {
             .or_default()
             .check_and_mark(env.incarnation, env.seq);
         if !fresh {
-            self.codec_stats.dedup_dropped += 1;
+            self.codec_stats.dedup_dropped = self.codec_stats.dedup_dropped.saturating_add(1);
             return false;
         }
-        // Any accepted message can announce a restart. A debit's seq is
-        // independent of flight ordering within the new incarnation.
-        if previous.is_none_or(|(inc, _)| env.incarnation > inc) {
-            self.remote_flights.remove(&env.origin_name);
-            for link in self.link_stats.values_mut() {
-                if link.flight_source.as_ref().is_some_and(|(origin, inc)| {
-                    origin == &env.origin_name && *inc < env.incarnation
-                }) {
-                    link.models.clear();
-                    link.active_flights = 0;
-                    link.flight_source = None;
-                }
-            }
-            self.last_flight_state_version
-                .insert(env.origin_name.clone(), (env.incarnation, 0));
-        }
+        self.observe_remote_incarnation(&env.origin_name, env.incarnation);
         if flight_update {
             self.last_flight_state_version
                 .insert(env.origin_name.clone(), version);
@@ -1057,6 +1105,7 @@ impl NodeState {
                 sum_decode_ubp_per_s,
                 sum_dt_ds,
                 kappa_weight,
+                calibration_provisional,
                 kappa_ubp_per_ktok,
                 ..
             } => {
@@ -1065,6 +1114,7 @@ impl NodeState {
                     calibration_version: (env.incarnation, env.seq),
                     calibrated_until_ts_ds: env.ts_ds,
                     kappa_weight: *kappa_weight,
+                    calibration_provisional: *calibration_provisional,
                     kappa_ubp_per_ktok: *kappa_ubp_per_ktok,
                     step_count: *step_count,
                     sum_prefill_ubp: *sum_prefill_ubp,
@@ -1667,8 +1717,8 @@ impl NodeState {
                 "plain_bytes_rx": self.codec_stats.plain_bytes_rx,
                 "wire_bytes_tx": self.codec_stats.wire_bytes_tx,
                 "wire_bytes_rx": self.codec_stats.wire_bytes_rx,
-                "json_equiv_bytes": total_json,
-                "header_est_bytes": total_hdr,
+                "json_equiv_bytes": u64::try_from(total_json).unwrap_or(u64::MAX),
+                "header_est_bytes": u64::try_from(total_hdr).unwrap_or(u64::MAX),
                 "payload_compression_ratio": payload_ratio,
                 "compression_ratio": wire_ratio,
                 "total_wire_ratio": total_ratio,

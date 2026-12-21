@@ -16,9 +16,12 @@ impl TestDir {
         Self(p)
     }
     pub fn boot(&self) -> NodeState {
+        self.boot_as("local")
+    }
+    fn boot_as(&self, id: &str) -> NodeState {
         let config = NodeConfig {
-            node_id: "local".into(),
-            display_name: "local".into(),
+            node_id: id.into(),
+            display_name: id.into(),
             ..Default::default()
         };
         let mut node = NodeState::new(
@@ -242,6 +245,7 @@ async fn received_curve_survives_compaction_and_restart() {
         sum_dt_ds: 1000,
         kappa_ubp_per_ktok: 95,
         kappa_weight: 1,
+        calibration_provisional: false,
     };
     st.ingest_remote_envelope(&envelope(1, curve), 1000.0);
     st.record_local_debit(1001.0, PoolCode::Codex, "remote-model", 1800, 10.9, 700);
@@ -279,6 +283,7 @@ fn remote_curve(seq: u64, n: u64, kappa: i64, weight: u64) -> MeshEnvelope {
             sum_dt_ds: n * 100,
             kappa_ubp_per_ktok: kappa,
             kappa_weight: weight,
+            calibration_provisional: false,
         },
     )
 }
@@ -601,42 +606,235 @@ async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
     );
     anchor.ts_ds = 10_600;
     let messages = [debit, curve, anchor];
-    for order in [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ] {
-        let dir = TestDir::new();
-        let mut st = dir.boot();
-        let profile = |s: &NodeState| {
-            let p = &s.fitter.profiles["gpt-5"];
+    let profile = |s: &NodeState| {
+        let p = &s.fitter.profiles["gpt-5"];
+        (
+            p.kappa_ubp_per_ktok,
+            p.kappa_weight,
+            p.calibrated_until_ts_ds,
+            p.calibration_provisional,
+        )
+    };
+    for prior in [None, Some((132, 2)), Some((150, 8))] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            assert_eq!(profile(&st), (95, 1, 0, false));
+            if let Some((kappa, weight)) = prior {
+                let mut previous = remote_curve(1, 1, kappa, weight);
+                previous.origin_name = "prior".into();
+                assert!(st.ingest_remote_envelope(&previous, 1000.0));
+                assert_eq!(profile(&st), (kappa, weight, 10000, false));
+            }
+            st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+            for i in order {
+                assert!(st.ingest_remote_envelope(&messages[i], 1060.0));
+                if prior == Some((132, 2)) && order == [0, 2, 1] && i == 2 {
+                    assert_eq!(profile(&st), (156, 3, 10600, true));
+                }
+            }
+            let verify = |st: &NodeState| {
+                assert_eq!(profile(st), (132, 2, 10600, false), "{prior:?} {order:?}");
+                assert_eq!(st.pools[0].rem_pct, Some(79.8), "{prior:?} {order:?}");
+                assert_eq!(st.debits.len(), 1);
+                assert_eq!(st.fitter.profiles["gpt-5"].residual_samples, 1);
+            };
+            verify(&st);
+            compact(st).await;
+            let mut st = dir.boot();
+            verify(&st);
+            let mut old = remote_curve(4, 2, 200, 9);
+            old.ts_ds = 10500;
+            assert!(st.ingest_remote_envelope(&old, 1070.0));
+            verify(&st);
+            let mut next = remote_curve(5, 3, 120, 1);
+            next.ts_ds = 11000;
+            assert!(st.ingest_remote_envelope(&next, 1100.0));
+            assert_eq!(profile(&st), (120, 1, 11000, false));
+        }
+    }
+}
+
+#[tokio::test]
+async fn provisional_calibration_survives_wire_and_replay_until_authority_arrives() {
+    use crate::codec::WireDeltaState;
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+    let mut anchor = reading(pool, 1060.0, 79.8);
+    anchor.origin_node = "remote".into();
+    st.record_anchor(anchor.clone(), false, true);
+    let curve = st.outbound_queue.back().unwrap();
+    let mut rx = WireDeltaState::default();
+    let mut decoded = WireDeltaState::default()
+        .encode_link(std::slice::from_ref(curve))
+        .iter()
+        .map(|frame| rx.decode_envelope(frame).unwrap())
+        .last()
+        .unwrap();
+    assert!(matches!(
+        decoded.payload,
+        WirePayload::CurveCrdt {
+            calibration_provisional: true,
+            ..
+        }
+    ));
+    decoded.origin_name = "other".into();
+    assert!(st.ingest_remote_envelope(&decoded, 1060.0));
+    compact(st).await;
+    let mut st = dir.boot();
+    let p = &st.fitter.profiles["gpt-5"];
+    assert!(p.calibration_provisional && p.by_origin["other"].calibration_provisional);
+    assert_eq!(
+        (
+            p.kappa_ubp_per_ktok,
+            p.kappa_weight,
+            p.calibrated_until_ts_ds
+        ),
+        (132, 2, 10600)
+    );
+    let mut curve = remote_curve(2, 1, 100, 1);
+    curve.ts_ds = 10600;
+    assert!(st.ingest_remote_envelope(&curve, 1060.0));
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!(
+        (
+            p.kappa_ubp_per_ktok,
+            p.kappa_weight,
+            p.calibration_provisional
+        ),
+        (100, 1, false)
+    );
+    st.record_local_debit(1070.0, pool, "gpt-5", 100_000, 10.0, 700);
+    anchor.ts_sec = 1120.0;
+    anchor.rem_pct = 79.6;
+    st.record_anchor(anchor, false, true);
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!(
+        (p.calibrated_until_ts_ds, p.calibration_provisional),
+        (11200, true)
+    );
+    let before = st.fitter.clone();
+    compact(st).await;
+    assert_eq!(dir.boot().fitter, before);
+}
+
+#[tokio::test]
+async fn two_calibrated_peers_exchange_authoritative_curves_and_anchors() {
+    let a = TestDir::new();
+    let b = TestDir::new();
+    let prepare = |dir: &TestDir, id: &str, weight| {
+        let mut st = dir.boot_as(id);
+        let pool = PoolCode::Codex;
+        let mut base = reading(pool, 1000.0, 80.0);
+        base.origin_node = id.into();
+        st.record_anchor(base.clone(), false, true);
+        assert!(st.ingest_remote_envelope(&remote_curve(1, 1, 132, weight), 1000.0));
+        st.record_local_debit(1010.0, pool, "gpt-5", 100_000, 10.0, 700);
+        base.ts_sec = 1060.0;
+        base.rem_pct = 79.8;
+        st.record_anchor(base, true, true);
+        st
+    };
+    let mut left = prepare(&a, "left", 2);
+    let mut right = prepare(&b, "right", 6);
+    for e in &right.outbound_queue {
+        assert!(left.ingest_remote_envelope(e, 1060.0));
+    }
+    for e in left.outbound_queue.iter().rev() {
+        assert!(right.ingest_remote_envelope(e, 1060.0));
+    }
+    let verify = |st: &NodeState| {
+        let p = &st.fitter.profiles["gpt-5"];
+        assert_eq!(
             (
                 p.kappa_ubp_per_ktok,
                 p.kappa_weight,
                 p.calibrated_until_ts_ds,
-            )
-        };
-        assert_eq!(profile(&st), (95, 1, 0));
-        st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+                p.calibration_provisional
+            ),
+            (156, 7, 10600, false)
+        );
+        assert_eq!(st.pools[0].rem_pct, Some(79.8));
+        assert_eq!(st.debits.len(), 2);
+    };
+    verify(&left);
+    verify(&right);
+    compact(left).await;
+    compact(right).await;
+    verify(&a.boot_as("left"));
+    verify(&b.boot_as("right"));
+}
+
+#[test]
+fn equal_frontier_authorities_choose_weight_then_kappa_across_origins() {
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
         for i in order {
-            assert!(st.ingest_remote_envelope(&messages[i], 1060.0));
+            let (origin, kappa, weight) =
+                [("first", 155, 3), ("second", 152, 3), ("third", 175, 2)][i];
+            let mut e = remote_curve(1, 1, kappa, weight);
+            e.origin_name = origin.into();
+            assert!(st.ingest_remote_envelope(&e, 1000.0));
         }
-        assert_eq!(profile(&st), (132, 2, 10600), "{order:?}");
-        assert_eq!(st.debits.len(), 1);
+        let p = &st.fitter.profiles["gpt-5"];
+        assert_eq!((p.kappa_ubp_per_ktok, p.kappa_weight), (155, 3));
+    }
+}
+
+#[tokio::test]
+async fn later_debits_survive_delayed_anchor_and_history_eviction() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    let mut later = remote_debit(1);
+    later.ts_ds = 10700;
+    assert!(st.ingest_remote_envelope(&later, 1070.0));
+    for seq in 2..=6002 {
+        assert!(st.ingest_remote_envelope(&remote_debit(seq), 1070.0));
+    }
+    st.prune_rates(100_000.0);
+    st.record_anchor(reading(pool, 1060.0, 80.0), false, true);
+    assert_eq!(st.pools[0].rem_pct, Some(79.99));
+    compact(st).await;
+    let mut st = dir.boot();
+    assert_eq!(st.pools[0].rem_pct, Some(79.99));
+    st.record_anchor(reading(pool, 1070.0, 79.0), false, true);
+    assert_eq!(st.pools[0].rem_pct, Some(79.0));
+}
+
+#[tokio::test]
+async fn replay_restores_incarnation_floor_from_debits_and_curves() {
+    for curve in [false, true] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let mut durable = if curve {
+            remote_curve(10, 1, 132, 2)
+        } else {
+            remote_debit(10)
+        };
+        durable.incarnation = 11;
+        assert!(st.ingest_remote_envelope(&durable, 1000.0));
+        let mut older = remote_debit(11);
+        older.incarnation = 9;
+        assert!(st.ingest_remote_envelope(&older, 1000.0));
         compact(st).await;
         let mut st = dir.boot();
-        assert_eq!(profile(&st), (132, 2, 10600));
-        let mut old = remote_curve(4, 2, 200, 9);
-        old.ts_ds = 10500;
-        assert!(st.ingest_remote_envelope(&old, 1070.0));
-        assert_eq!(profile(&st), (132, 2, 10600));
-        let mut next = remote_curve(5, 3, 120, 1);
-        next.ts_ds = 11000;
-        assert!(st.ingest_remote_envelope(&next, 1100.0));
-        assert_eq!(profile(&st), (120, 1, 11000));
+        let mut snapshot = active_snapshot();
+        assert!(!st.ingest_remote_envelope(&snapshot, 1001.0));
+        snapshot.incarnation = 11;
+        assert!(st.ingest_remote_envelope(&snapshot, 1001.0));
+        assert_eq!(st.remote_flights["remote"][0].incarnation, 11);
     }
 }
 
@@ -703,6 +901,64 @@ fn stale_snapshots_cannot_evict_current_debit_window() {
     }
     assert!(!d.check_and_mark(6, 3));
     assert!(!d.check_and_mark(10, 1));
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_archive_cleanup_even_after_request_cancellation() {
+    for detach in [false, true] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        assert!(st.ingest_remote_envelope(&remote_debit(1), 1000.0));
+        let tracker = st.compactions.clone();
+        let (started, release) = tracker
+            .before_readback
+            .get_or_init(|| (tokio::sync::Notify::new(), std::sync::Barrier::new(2)));
+        let state = Arc::new(RwLock::new(st));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let ctx = ApiCtx {
+            state: state.clone(),
+            shutdown,
+            config_path: PathBuf::new(),
+            config_generation: tokio::sync::watch::channel(1).0,
+            probe_ready: tokio::sync::watch::channel(1).1,
+            force_tx: mpsc::channel(1).0,
+            relay_tx: broadcast::channel(1).0,
+        };
+        let mut request = tokio::spawn(post_compact_archive(State(ctx)));
+        started.notified().await;
+        if detach {
+            request.abort();
+            assert!((&mut request).await.unwrap_err().is_cancelled());
+        }
+        // Buffer a write after the snapshot so final flush is observable.
+        let mut g = state.write().await;
+        let archive = g.store.archive_dir.clone();
+        let accepted = g.ingest_remote_envelope(&remote_debit(2), 1001.0);
+        drop(g);
+        {
+            let shutdown = crate::shutdown_and_flush(&state, stop, tokio::task::JoinSet::new());
+            tokio::pin!(shutdown);
+            let waiting = futures_util::poll!(&mut shutdown).is_pending();
+            let buffered = state.read().await.store.metrics.wal_records_buffered;
+            let staged = fs::read_dir(&archive).unwrap().count();
+            release.wait();
+            assert!(waiting && accepted && buffered > 0);
+            assert_eq!(staged, 1);
+            shutdown.await.unwrap();
+        }
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 0);
+        assert_eq!(state.read().await.store.metrics.wal_records_buffered, 0);
+        if !detach {
+            let result = request.await.unwrap().0;
+            assert!(result["error"]
+                .as_str()
+                .unwrap()
+                .contains("archive staging cancelled"));
+        }
+        // No archive was published and both admitted records are durable.
+        drop(state);
+        assert_eq!(dir.boot().uncompacted_debits.len(), 2);
+    }
 }
 
 #[tokio::test]

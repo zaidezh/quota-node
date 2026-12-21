@@ -30,37 +30,54 @@ pub struct OriginFitStats {
     #[serde(default)]
     pub calibrated_until_ts_ds: i64,
     #[serde(default)]
+    pub calibration_provisional: bool,
+    #[serde(default)]
     pub calibration_version: (u32, u64),
     #[serde(default)]
     pub kappa_ubp_per_ktok: i64,
 }
 
 impl OriginFitStats {
-    fn calibration(&self) -> (i64, u64, (u32, u64), i64) {
+    // Authority is more important than weight at the same frontier.
+    fn calibration(&self) -> (i64, bool, u64, i64) {
         (
             self.calibrated_until_ts_ds,
+            !self.calibration_provisional,
             self.kappa_weight,
-            self.calibration_version,
             self.kappa_ubp_per_ktok,
         )
     }
 
-    // Independent maxima keep a newer snapshot from discarding a better
-    // calibration, even if those two messages arrive in opposite orders.
+    // Snapshot sequence and calibration quality advance independently.
     fn join(&mut self, other: Self) -> bool {
-        let calibration = self.calibration().max(other.calibration());
-        if other <= *self && calibration == self.calibration() {
+        // Within a single origin, equally weighted corrections are sequenced.
+        // Versions from different origins are not comparable.
+        let revision = |s: &Self| {
+            let (until, authority, weight, kappa) = s.calibration();
+            (until, authority, weight, s.calibration_version, kappa)
+        };
+        let current = revision(self);
+        let best = current.max(revision(&other));
+        let snapshot = |s: &Self| {
+            (
+                s.debit_seq_frontier,
+                s.step_count,
+                s.sum_prefill_ubp,
+                s.sum_decode_ubp_per_s,
+                s.sum_dt_ds,
+            )
+        };
+        if snapshot(&other) > snapshot(self) {
+            *self = other;
+        } else if current == best {
             return false;
         }
-        if other > *self {
-            *self = other;
-        }
-        (
-            self.calibrated_until_ts_ds,
-            self.kappa_weight,
-            self.calibration_version,
-            self.kappa_ubp_per_ktok,
-        ) = calibration;
+        let (until, authoritative, weight, version, kappa) = best;
+        self.calibrated_until_ts_ds = until;
+        self.calibration_provisional = !authoritative;
+        self.kappa_weight = weight;
+        self.kappa_ubp_per_ktok = kappa;
+        self.calibration_version = version;
         true
     }
 
@@ -147,6 +164,8 @@ pub struct ModelFitProfile {
     pub kappa_weight: u64,
     #[serde(default)]
     pub calibrated_until_ts_ds: i64,
+    #[serde(default)]
+    pub calibration_provisional: bool,
     /// "calibrating" | "locked"
     pub status: String,
     pub abs_residual_sum_ubp: u64,
@@ -195,6 +214,7 @@ impl ModelFitProfile {
             mean_dt_ds: dt_ds,
             kappa_ubp_per_ktok: kap_u,
             calibrated_until_ts_ds: 0,
+            calibration_provisional: false,
             kappa_weight: if seeded { 4 } else { 1 },
             status: if seeded {
                 "locked".to_string()
@@ -300,25 +320,24 @@ impl ModelFitProfile {
             !steps.recent.is_empty()
         });
         self.by_origin.insert(origin.to_owned(), combined);
-        if let Some(best) = self
+        // The local derivation is also a by_origin entry. Compare all origins
+        // by the same key, with origin ID as the final deterministic tie break.
+        if let Some((_, best)) = self
             .by_origin
-            .values()
-            .filter(|s| s.kappa_weight > 0)
-            .max_by_key(|s| s.calibration())
+            .iter()
+            .filter(|(_, s)| s.kappa_weight > 0)
+            .max_by_key(|(origin, s)| (s.calibration(), *origin))
         {
-            if (best.calibrated_until_ts_ds, best.kappa_weight)
-                >= (self.calibrated_until_ts_ds, self.kappa_weight)
-            {
-                self.calibrated_until_ts_ds = best.calibrated_until_ts_ds;
-                self.kappa_weight = best.kappa_weight;
-                self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
-                self.status = if self.kappa_weight >= 2 {
-                    "locked"
-                } else {
-                    "calibrating"
-                }
-                .to_owned();
+            self.calibrated_until_ts_ds = best.calibrated_until_ts_ds;
+            self.calibration_provisional = best.calibration_provisional;
+            self.kappa_weight = best.kappa_weight;
+            self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
+            self.status = if self.kappa_weight >= 2 {
+                "locked"
+            } else {
+                "calibrating"
             }
+            .to_owned();
         }
         self.recompute_means();
         true
@@ -516,6 +535,8 @@ impl ConsensusFitter {
         model_ktok: &HashMap<String, f64>,
         delta_server_ubp: i64,
         anchor_ts_ds: i64,
+        local_origin: &str,
+        provisional: bool,
     ) -> (i64, Vec<String>) {
         if delta_server_ubp <= 0 {
             return (0, Vec::new());
@@ -571,11 +592,17 @@ impl ConsensusFitter {
         for (m, ktok) in pending {
             let prof = self.get_or_create(m, pool);
             prof.calibrated_until_ts_ds = anchor_ts_ds;
+            prof.calibration_provisional = provisional;
             calibrated.push(m.clone());
             let step = damping * err_ubp * ktok / (norm_sq + reg);
             let next_k = (prof.kappa_ubp_per_ktok as f64 + step).clamp(15.0, 2500.0);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
             prof.kappa_weight = prof.kappa_weight.saturating_add(1);
+            let local = prof.by_origin.entry(local_origin.to_owned()).or_default();
+            local.kappa_ubp_per_ktok = prof.kappa_ubp_per_ktok;
+            local.kappa_weight = prof.kappa_weight;
+            local.calibrated_until_ts_ds = anchor_ts_ds;
+            local.calibration_provisional = provisional;
             if prof.kappa_weight >= 2 {
                 prof.status = "locked".to_string();
             }
@@ -642,7 +669,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("gpt-7.0-nova".to_string(), 100.0);
         for ts in 1..=8 {
-            fitter.reconcile_causal_window(PoolCode::Codex, &map, 20_000, ts);
+            fitter.reconcile_causal_window(PoolCode::Codex, &map, 20_000, ts, "local", false);
         }
         let k = fitter.profiles["gpt-7.0-nova"].kappa_ubp_per_ktok;
         assert!((k - 200).abs() <= 15, "Expected kappa ~200, got {}", k);

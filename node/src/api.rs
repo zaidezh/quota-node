@@ -267,7 +267,7 @@ async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<
 pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
     let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
     // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
-    let (recs, archive_dir) = {
+    let (recs, archive_dir, guard) = {
         let mut g = ctx.state.write().await;
         if g.shutting_down {
             return Json(json!({"ok":false,"error":"shutting down"}));
@@ -282,14 +282,16 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
                 "storage": g.store.metrics,
             }));
         }
-        (g.uncompacted_debits.clone(), g.store.archive_dir.clone())
+        (
+            g.uncompacted_debits.clone(),
+            g.store.archive_dir.clone(),
+            g.compactions.start(),
+        )
     };
 
     // Step 2: Run CPU-heavy Zstd columnar compression OFF the async lock (P1-29).
-    let day_tag_bg = day_tag.clone();
     let prepared = match tokio::task::spawn_blocking(move || {
-        crate::storage::AppendOnlyStore::prepare_archive_block(&day_tag_bg, &recs)?
-            .stage(&archive_dir)
+        guard.stage_archive_blocks(&day_tag, &recs, &archive_dir)
     })
     .await
     {
@@ -317,10 +319,10 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
     }
-    if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.first_ord) {
+    if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.0.first_ord) {
         return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
     }
-    let max_ord = prepared.max_archived_ord;
+    let max_ord = prepared.0.max_archived_ord;
     let remaining_debits: Vec<_> = g
         .uncompacted_debits
         .iter()
@@ -329,10 +331,12 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
         .collect();
     let interner_snap = g.interner.clone();
     let anchors_snap = g.persisted_anchors.clone();
-    match g
-        .store
-        .commit_prepared_block(prepared, &interner_snap, &anchors_snap, &remaining_debits)
-    {
+    match g.store.commit_prepared_block(
+        prepared.0,
+        &interner_snap,
+        &anchors_snap,
+        &remaining_debits,
+    ) {
         Ok(info) => {
             g.uncompacted_debits = remaining_debits;
             Json(json!({
