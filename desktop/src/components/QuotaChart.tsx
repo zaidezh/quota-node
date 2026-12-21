@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
 import { useI18n } from "../i18n";
+import { resolveModelAlias } from "../modelAliases";
 
 export type AxisMode = "reset_split" | "reset_align" | "unified";
 export type ViewMode = "buckets" | "overlay";
@@ -26,6 +27,7 @@ interface QuotaChartProps {
   nowUnix: number;
   onZoomRange?: (fromUnix: number, toUnix: number) => void;
   pools: { codex: PoolMeta; gemini: PoolMeta; claude: PoolMeta };
+  modelAliases?: Record<string, string>;
   lang?: AppLang;
 }
 
@@ -182,7 +184,8 @@ function aggregatePoolBuckets(
   pool: "codex" | "gemini" | "claude",
   fromUnix: number,
   toUnix: number,
-  bucketSec: number
+  bucketSec: number,
+  modelAliases?: Record<string, string>
 ): { buckets: AggregatedBucket[]; families: string[]; maxConc: number; totalCalls: number } {
   const map = new Map<number, AggregatedBucket>();
   const famTotals = new Map<string, number>();
@@ -207,7 +210,7 @@ function aggregatePoolBuckets(
       };
       map.set(b0, b);
     }
-    const fam = modelToFamily(ev.model);
+    const fam = resolveModelAlias(ev.model, modelToFamily(ev.model), modelAliases);
     b.totalBp += Math.max(0, ev.bp || 0);
     b.calls += 1;
     b.concurrency += Math.max(1.0, ev.dur || 6.0) / bucketSec;
@@ -532,6 +535,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   nowUnix,
   onZoomRange,
   pools,
+  modelAliases,
   lang = "zh",
 }) => {
   const { t } = useI18n(lang);
@@ -646,16 +650,16 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   );
 
   const codexBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "codex", domains.codex.from, domains.codex.to, bucketSec),
-    [bucketEvents, domains.codex, bucketSec]
+    () => aggregatePoolBuckets(bucketEvents, "codex", domains.codex.from, domains.codex.to, bucketSec, modelAliases),
+    [bucketEvents, domains.codex, bucketSec, modelAliases]
   );
   const geminiBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "gemini", domains.gemini.from, domains.gemini.to, bucketSec),
-    [bucketEvents, domains.gemini, bucketSec]
+    () => aggregatePoolBuckets(bucketEvents, "gemini", domains.gemini.from, domains.gemini.to, bucketSec, modelAliases),
+    [bucketEvents, domains.gemini, bucketSec, modelAliases]
   );
   const claudeBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "claude", domains.claude.from, domains.claude.to, bucketSec),
-    [bucketEvents, domains.claude, bucketSec]
+    () => aggregatePoolBuckets(bucketEvents, "claude", domains.claude.from, domains.claude.to, bucketSec, modelAliases),
+    [bucketEvents, domains.claude, bucketSec, modelAliases]
   );
 
   const sharedMaxConc = Math.max(1.0, codexBk.maxConc, geminiBk.maxConc, claudeBk.maxConc);

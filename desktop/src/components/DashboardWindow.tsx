@@ -22,6 +22,7 @@ import type {
   UserConfig,
 } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
+import { formatModelAliasesText, parseModelAliasesText } from "../modelAliases";
 import { updateTelemetry } from "../telemetryState";
 import {
   QuotaChart,
@@ -235,12 +236,16 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [openaiName, setOpenaiName] = useState(config.openaiName);
   const [googleName, setGoogleName] = useState(config.googleName);
   const [claudeName, setClaudeName] = useState(config.claudeName ?? "");
+  const [aliasesDraft, setAliasesDraft] = useState(() =>
+    formatModelAliasesText(config.modelAliases)
+  );
 
   useEffect(() => {
     setOpenaiName(config.openaiName);
     setGoogleName(config.googleName);
     setClaudeName(config.claudeName ?? "");
-  }, [config.openaiName, config.googleName, config.claudeName]);
+    setAliasesDraft(formatModelAliasesText(config.modelAliases));
+  }, [config.openaiName, config.googleName, config.claudeName, config.modelAliases]);
 
   const loadHistory = useCallback(async (h: number) => {
     const seq = ++historyReqSeq.current;
@@ -584,6 +589,13 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               placeholder="Claude (auto)"
               className="w-24 px-2 py-1 text-[11.5px] bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
             />
+            <input
+              value={aliasesDraft}
+              onChange={(e) => setAliasesDraft(e.target.value)}
+              placeholder={lang === "en" ? "carbon=C, neon=N" : "模型代号: carbon=C, neon=N"}
+              title={lang === "en" ? "Custom model aliases (key=alias, comma-separated)" : "自定义模型代号（原名或关键词=代号，逗号分隔）"}
+              className="w-48 px-2 py-1 text-[11.5px] font-mono bg-[#0E1014] border border-white/[0.09] rounded-[4px] text-[#EDF0F5] outline-none"
+            />
             <button
               type="button"
               onClick={() =>
@@ -592,6 +604,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   openaiName: openaiName.trim() || "OpenAI Pro",
                   googleName: googleName.trim() || "Google Ultra",
                   claudeName: claudeName.trim(),
+                  modelAliases: parseModelAliasesText(aliasesDraft),
                 })
               }
               className="px-2.5 py-1 text-[11.5px] font-semibold bg-[#E6B84C] text-[#0E1014] rounded-[4px] cursor-pointer"
@@ -632,6 +645,15 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           const effTo = previewTo ?? (pinEndToNow ? nowUnix : rangeTo);
           const refSpan = axisMode === "unified" ? Math.max(300, effTo - effFrom) : 7 * 86400;
           const activeBucketLabel = fmtBucketLabel(chooseBucketSec(refSpan, density));
+          const cycleEndUnix =
+            parseResetU(geminiPool) ??
+            parseResetU(codexPool) ??
+            parseResetU(claudePool) ??
+            nowUnix + 7 * 86400;
+          const cycleStartUnix = cycleEndUnix - 7 * 86400;
+          const isCycleMode = axisMode !== "unified";
+          const faderFromVal = isCycleMode ? cycleStartUnix : rangeFrom;
+          const faderToVal = isCycleMode ? cycleEndUnix : pinEndToNow ? nowUnix : rangeTo;
 
           const unifiedToolbar = (
             <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-white/[0.07] bg-[#14171E] flex-wrap font-sans text-[11.5px]">
@@ -801,41 +823,64 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
               >
                 <VectorKnurledTimeFader
                   roleLabel="起"
-                  valueUnix={rangeFrom}
-                  otherUnix={rangeTo}
-                  maxUnix={rangeTo - 300}
-                  onChangeUnix={handleFaderFromChange}
-                  onPreviewUnix={(p) => {
-                    if (p !== null && axisMode !== "unified") setAxisMode("unified");
-                    setPreviewFrom(p !== null ? Math.min(p, (previewTo ?? rangeTo) - 300) : null);
+                  valueUnix={faderFromVal}
+                  otherUnix={faderToVal}
+                  maxUnix={faderToVal - 300}
+                  onChangeUnix={(next) => {
+                    if (isCycleMode) {
+                      setRangeTo(cycleEndUnix);
+                      setPinEndToNow(false);
+                    }
+                    handleFaderFromChange(next);
                   }}
+                  onPreviewUnix={(p) => {
+                    if (p !== null && isCycleMode) {
+                      setRangeTo(cycleEndUnix);
+                      setPinEndToNow(false);
+                      setAxisMode("unified");
+                    }
+                    const boundTo = previewTo ?? (isCycleMode ? cycleEndUnix : rangeTo);
+                    setPreviewFrom(p !== null ? Math.min(p, boundTo - 300) : null);
+                  }}
+                  anchorBadge={
+                    isCycleMode
+                      ? lang === "en"
+                        ? "CYCLE 0"
+                        : "周期起"
+                      : undefined
+                  }
                   minuteStep={10}
                   lang={lang}
                 />
                 <VectorKnurledTimeFader
                   roleLabel="止"
-                  valueUnix={pinEndToNow ? nowUnix : rangeTo}
-                  otherUnix={rangeFrom}
-                  minUnix={rangeFrom + 300}
-                  onChangeUnix={handleFaderToChange}
+                  valueUnix={faderToVal}
+                  otherUnix={faderFromVal}
+                  minUnix={faderFromVal + 300}
+                  onChangeUnix={(next) => {
+                    if (isCycleMode) {
+                      setRangeFrom(cycleStartUnix);
+                    }
+                    handleFaderToChange(next);
+                  }}
                   onPreviewUnix={(p) => {
-                    if (p !== null && axisMode !== "unified") setAxisMode("unified");
-                    setPreviewTo(p !== null ? Math.max(p, (previewFrom ?? rangeFrom) + 300) : null);
+                    if (p !== null && isCycleMode) {
+                      setRangeFrom(cycleStartUnix);
+                      setAxisMode("unified");
+                    }
+                    const boundFrom = previewFrom ?? (isCycleMode ? cycleStartUnix : rangeFrom);
+                    setPreviewTo(p !== null ? Math.max(p, boundFrom + 300) : null);
                   }}
                   anchorBadge={
-                    axisMode === "reset_align"
+                    isCycleMode
                       ? lang === "en"
-                        ? "ALIGN"
-                        : "对齐"
-                      : axisMode === "reset_split"
+                        ? "RESET"
+                        : "重置止"
+                      : pinEndToNow
                         ? lang === "en"
-                          ? "CYCLE"
-                          : "周期"
-                        : pinEndToNow
-                          ? lang === "en"
-                            ? "NOW"
-                            : "现在"
-                          : undefined
+                          ? "NOW"
+                          : "现在"
+                        : undefined
                   }
                   minuteStep={10}
                   lang={lang}
@@ -874,6 +919,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     resetUnix: parseResetU(claudePool),
                   },
                 }}
+                modelAliases={config.modelAliases}
                 lang={lang}
               />
             </div>

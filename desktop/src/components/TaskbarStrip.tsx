@@ -2,6 +2,7 @@ import React from "react";
 import { ChevronUp } from "lucide-react";
 import type { AccountCardData, QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
 import { useI18n, type I18nDict } from "../i18n";
+import { resolveModelAlias } from "../modelAliases";
 
 interface TaskbarStripProps {
   snapshot: TelemetrySnapshot;
@@ -173,8 +174,9 @@ const PoolCompactTwoRowCell: React.FC<{
 const PoolThreeRowCell: React.FC<{
   displayTitle: string;
   pool: QuotaPoolData;
+  modelAliases?: Record<string, string>;
   t: I18nDict;
-}> = ({ displayTitle, pool, t }) => {
+}> = ({ displayTitle, pool, modelAliases, t }) => {
   const rateVal = pool.rateLive ?? 0;
   const remoteVal = pool.rateRemote ?? 0;
   const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
@@ -211,26 +213,45 @@ const PoolThreeRowCell: React.FC<{
     </span>
   ) : null;
 
-  // Row 3: Model(s) & count on left + 5h short window / remote peers on right
+  // Row 3: Active model(s) rendered as per-model green-dot badges (e.g. `●2 C  ●2 N`)
   let row3Left: React.ReactNode;
   if (totalCnt > 0) {
     const models = pool.activeModels ?? [];
-    const modelLabel =
-      models.length === 0
-        ? pool.activeModel ?? ""
-        : models.length === 1
-          ? `${models[0].shortName}`
-          : `${models[0].shortName}×${models[0].count} ${models[1].shortName}×${models[1].count}${
-              models.length > 2 ? `+${models.length - 2}` : ""
-            }`;
+    // Merge models that resolve to the same alias (e.g. carbon-medium + carbon-high -> C)
+    const merged: Array<{ label: string; count: number }> = [];
+    for (const m of models) {
+      const label = resolveModelAlias(m.model, m.shortName, modelAliases);
+      const existing = merged.find((x) => x.label === label);
+      if (existing) existing.count += m.count;
+      else merged.push({ label, count: m.count });
+    }
+    merged.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 
-    row3Left = (
-      <span className="inline-flex items-center gap-[3.5px] text-[10.5px] leading-[1.15] font-medium text-[#E5EEFC] tabular-nums truncate text-crisp">
-        <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
-        <span className="font-semibold text-emerald-300">{totalCnt}</span>
-        <span className="truncate text-[#C9D6EB]">{modelLabel}</span>
-      </span>
-    );
+    if (merged.length === 0) {
+      const fallback = resolveModelAlias(pool.activeModel ?? "", pool.activeModel ?? "", modelAliases);
+      row3Left = (
+        <span className="inline-flex items-center gap-[3px] text-[10.5px] leading-[1.15] font-medium text-[#E5EEFC] tabular-nums truncate text-crisp">
+          <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+          <span className="font-semibold text-emerald-300">{totalCnt}</span>
+          {fallback && <span className="truncate text-[#C9D6EB]">{fallback}</span>}
+        </span>
+      );
+    } else {
+      const shown = merged.slice(0, 3);
+      const extra = merged.length - shown.length;
+      row3Left = (
+        <span className="inline-flex items-center gap-[6px] text-[10.5px] leading-[1.15] font-medium text-[#E5EEFC] tabular-nums truncate text-crisp">
+          {shown.map((item) => (
+            <span key={item.label} className="inline-flex items-center gap-[2.5px] shrink-0">
+              <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+              <span className="font-semibold text-emerald-300">{item.count}</span>
+              <span className="text-[#C9D6EB]">{item.label}</span>
+            </span>
+          ))}
+          {extra > 0 && <span className="text-[9.5px] text-[#9AB0CE] shrink-0">+{extra}</span>}
+        </span>
+      );
+    }
   } else if (pool.credits !== null && pool.credits !== undefined) {
     row3Left = (
       <span className="text-[10px] leading-[1.15] font-medium text-[#98A8C2] tabular-nums truncate text-crisp">
@@ -316,8 +337,9 @@ const PoolThreeRowCell: React.FC<{
 const AccountBigCard: React.FC<{
   account: AccountCardData;
   detailed: boolean;
+  modelAliases?: Record<string, string>;
   t: I18nDict;
-}> = ({ account, detailed, t }) => {
+}> = ({ account, detailed, modelAliases, t }) => {
   const isDual = account.pools.length >= 2;
   const p0 = account.pools[0];
   const p1 = isDual ? account.pools[1] : null;
@@ -351,14 +373,14 @@ const AccountBigCard: React.FC<{
       <div className="relative z-10 w-full h-full flex items-stretch gap-[4px]">
         {p0 &&
           (detailed ? (
-            <PoolThreeRowCell displayTitle={account.name} pool={p0} t={t} />
+            <PoolThreeRowCell displayTitle={account.name} pool={p0} modelAliases={modelAliases} t={t} />
           ) : (
             <PoolCompactTwoRowCell displayTitle={account.name} pool={p0} />
           ))}
         {isDual &&
           p1 &&
           (detailed ? (
-            <PoolThreeRowCell displayTitle={p1.label || "Claude"} pool={p1} t={t} />
+            <PoolThreeRowCell displayTitle={p1.label || "Claude"} pool={p1} modelAliases={modelAliases} t={t} />
           ) : (
             <PoolCompactTwoRowCell displayTitle={p1.label || "Claude"} pool={p1} />
           ))}
@@ -414,7 +436,7 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
         </div>
       ) : (
         snapshot.accounts.map((acc) => (
-          <AccountBigCard key={acc.id} account={acc} detailed={detailed} t={t} />
+          <AccountBigCard key={acc.id} account={acc} detailed={detailed} modelAliases={config.modelAliases} t={t} />
         ))
       )}
 

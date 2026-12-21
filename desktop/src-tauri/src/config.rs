@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -25,6 +26,9 @@ pub struct UserConfig {
     /// Optional custom name for the Google-billed Claude pool (empty = follow custom google_name, or "Claude" when default)
     #[serde(default)]
     pub claude_name: String,
+    /// Optional custom model alias overrides (e.g. {"carbon": "C", "neon": "N"})
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, String>,
 }
 
 fn default_peer_sync_mode() -> String {
@@ -47,6 +51,7 @@ impl Default for UserConfig {
             openai_name: "OpenAI Pro".to_string(),
             google_name: "Google Ultra".to_string(),
             claude_name: String::new(),
+            model_aliases: BTreeMap::new(),
         }
     }
 }
@@ -91,6 +96,20 @@ impl UserConfig {
             self.google_name = "Google Ultra".to_string();
         }
         self.claude_name = self.claude_name.trim().to_string();
+        let cleaned_aliases = self
+            .model_aliases
+            .iter()
+            .filter_map(|(k, v)| {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.is_empty() || vt.is_empty() {
+                    None
+                } else {
+                    Some((kt.to_string(), vt.to_string()))
+                }
+            })
+            .collect();
+        self.model_aliases = cleaned_aliases;
     }
 
     pub fn preferred_bar_width(&self) -> f64 {
@@ -143,5 +162,19 @@ mod tests {
 
         cfg.claude_name = "曼波".to_string();
         assert_eq!(cfg.effective_claude_name(), "曼波");
+    }
+
+    #[test]
+    fn model_aliases_sanitize_trims_and_drops_empty_entries() {
+        let mut cfg = UserConfig::default();
+        cfg.model_aliases
+            .insert(" carbon ".to_string(), " C ".to_string());
+        cfg.model_aliases
+            .insert("".to_string(), "X".to_string());
+        cfg.model_aliases
+            .insert("neon".to_string(), "   ".to_string());
+        cfg.sanitize();
+        assert_eq!(cfg.model_aliases.len(), 1);
+        assert_eq!(cfg.model_aliases.get("carbon").map(String::as_str), Some("C"));
     }
 }

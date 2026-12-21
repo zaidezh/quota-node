@@ -25,7 +25,7 @@ quota-node/
 - **Binary mesh protocol (`qwire v2`)**
   - Link-local dictionaries resolve node and model names. Anchors and debits carry absolute values. Flight snapshots and link digests each allow up to 64 entries. Receivers reject trailing bytes. Stream peers must send their own identity and finish the local dictionary write within one 10-second deadline. Invalid stream batches close the connection. A bad UDP frame discards the rest of that datagram.
   - Each origin has a 128-sequence deduplication window for each of four recent incarnations. Flight snapshots and heartbeat liveness share a separate version check. Each upgraded sender persists its increasing boot number in `incarnation`. Upgrade senders together because older senders generated random boot numbers that cannot be ordered reliably across restarts.
-  - Native SSH stdio links carry authenticated QWIRE frames and support micro-batches. Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from the cluster PSK. Relays with the PSK can read and forward messages. Traffic projections guide heartbeat backoff.
+  - Native SSH stdio links carry authenticated QWIRE frames and support micro-batches. Native mesh packets use ChaCha20-Poly1305 with a BLAKE3-derived key from the cluster PSK. Relays with the PSK can read and forward messages. A persistent UTC monthly traffic ledger (`traffic_ledger.json`) drives a 4-tier adaptive watchdog (`Normal` / `Coalesce` / `Throttled` / `Hard Cap` with an 8 KiB byte token bucket) across SSH stdio and WebSocket links for links with `monthly_cap_mb > 0`.
 - **WAL and columnar archives**
   - A daemon holds the exclusive `quota-node.lock` for its lifetime. The dirty WAL is flushed with `sync_data()` on a four-second timer. On Ctrl+C the daemon stops accepting observations, cancels archive staging and allows up to three seconds for workers and HTTP requests to drain. It waits for worker termination and staged file cleanup before the final WAL flush. A crash can lose buffered observations. A failed flush or directory sync after WAL replacement stops ingestion and causes the daemon to exit.
   - `QWL3` frames contain a little-endian 32-bit length, CRC32 of the length bytes, CRC32 of the body and the body (up to 4 MiB). Replay orders events by ordinal.
@@ -34,7 +34,7 @@ quota-node/
   - A cumulative curve covers earlier debits from that origin through its envelope version. Later debits contribute separately. Curve updates carry the calibration weight, value and provenance. The decoded envelope timestamp identifies the last calibrated window so an accompanying anchor cannot train it twice. At the same frontier, an anchor origin's calibration takes priority over estimates derived by other nodes.
   - Local calibration uses a damped projection and a dirty-window threshold. QWIRE v2 encodes a nonnegative calibration frontier `t` in deciseconds. Authoritative curves use `t` and provisional curves use `-t - 1`. Delta encoding uses the signed wire value. Older receivers can read the step statistics and treat the negative frontier as stale.
 - **Architectural Micro-Depth UI (`zh` / `en` I18N)**  
-  Windows 11 taskbar strip with upward flyout + 3-tab dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
+  Windows 11 taskbar strip with customizable subscription/model aliases, upward flyout, and 3-tab dashboard (`Quota` with 120Hz cylindrical-projection dual-ruler time faders & ultra-fine stacked model buckets / `Mesh & Transfer` / `Engine & Storage`).
 
 ---
 

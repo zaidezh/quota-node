@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
 import { Sparkline } from "./Sparkline";
+import { resolveModelAlias } from "../modelAliases";
 import { useI18n, type I18nDict } from "../i18n";
 
 interface FlyoutPanelProps {
@@ -533,9 +534,11 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
                   .slice(0, 3)
                   .map(
                     (f) =>
-                      `${f.model.replace("gemini-4-", "g4-").replace("gpt-", "")} (${Math.round(
-                        f.elapsed_sec
-                      )}s)`
+                      `${resolveModelAlias(
+                        f.model,
+                        f.model.replace("gemini-4-", "g4-").replace("gpt-", ""),
+                        config.modelAliases
+                      )} (${Math.round(f.elapsed_sec)}s)`
                   )
                   .join(" · ")}
               </span>

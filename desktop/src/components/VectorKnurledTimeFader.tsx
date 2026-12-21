@@ -424,7 +424,8 @@ export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = (pr
   const { activeTrack, visualUnix, wallStrainPx } = motion;
   const hairline = wallStrainPx ? COCKPIT.blocked : COCKPIT.frontier;
   const readout = localDate(visualUnix);
-  const timeReserve = anchorBadge ? 60 : 44;
+  const badgeExtra = anchorBadge ? (isEn ? 42 : Math.max(34, anchorBadge.length * 10 + 14)) : 0;
+  const timeReserve = (isEn ? 46 : 56) + badgeExtra / 2;
 
   const wheelRef = useRef(motion.wheel);
   useLayoutEffect(() => { wheelRef.current = motion.wheel; });
@@ -644,17 +645,20 @@ export const VectorKnurledTimeFader: React.FC<VectorKnurledTimeFaderProps> = (pr
             stroke={activeTrack === "time" || motion.pulse < 0 ? COCKPIT.frontier : COCKPIT.axisLine}
           />
           <rect width={timeReserve * 2} height={16} rx={3} fill={COCKPIT.frontier} opacity={Math.max(0, -motion.pulse) * 0.25} />
-          <text x={anchorBadge ? 8 : 14} y={11} fontSize={10} fontWeight={700} fill={COCKPIT.fg}>
+          <text x={8} y={11} fontSize={10} fontWeight={700} fill={COCKPIT.fg}>
             {String(readout.getHours()).padStart(2, "0")}{isEn ? ":" : "时"}
           </text>
           <g className="cursor-pointer" onClick={() => showAdjuster("minute")}>
-            <text x={anchorBadge ? 33 : 39} y={11} fontSize={10} fontWeight={800} fill={COCKPIT.frontier}>
+            <text x={isEn ? 26 : 31} y={11} fontSize={10} fontWeight={800} fill={COCKPIT.frontier}>
               {String(readout.getMinutes()).padStart(2, "0")}{isEn ? "▾" : "分▾"}
             </text>
-            <path d={`M${anchorBadge ? 33 : 39} 13.5h29`} stroke={COCKPIT.frontier} strokeWidth={0.75} strokeDasharray="1.5 1.5" />
+            <path d={`M${isEn ? 26 : 31} 13.5h${isEn ? 21 : 28}`} stroke={COCKPIT.frontier} strokeWidth={0.75} strokeDasharray="1.5 1.5" />
           </g>
+          <text x={isEn ? 49 : 62} y={11} fontSize={10} fontWeight={600} fill={COCKPIT.muted}>
+            {isEn ? `:${String(readout.getSeconds()).padStart(2, "0")}` : `${String(readout.getSeconds()).padStart(2, "0")}秒`}
+          </text>
           {anchorBadge && (
-            <text x={92} y={11} textAnchor="middle" fontSize={9} fontWeight={700} fill={COCKPIT.frontier}>
+            <text x={timeReserve * 2 - badgeExtra / 2 - 2} y={11} textAnchor="middle" fontSize={9} fontWeight={700} fill={COCKPIT.frontier}>
               · {anchorBadge}
             </text>
           )}
