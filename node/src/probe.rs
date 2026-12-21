@@ -993,6 +993,11 @@ fn parse_agy_lines(
     boot_unix: f64,
     st: &mut NodeState,
 ) {
+    let live_single_pr = lines
+        .iter()
+        .filter(|l| l.contains("\"PLANNER_RESPONSE\""))
+        .count()
+        == 1;
     for line in lines {
         let s = line.trim();
         if !s.starts_with('{') {
@@ -1041,7 +1046,19 @@ fn parse_agy_lines(
                 let dt = (now_u - ev_t).clamp(1.5, 120.0);
                 cur.prev_step_ts = ev_t;
                 let pool = PoolCode::from_channel_and_model("agy", &cur.model);
-                st.record_local_debit(ev_t, pool, &cur.model, eout.round() as u64, dt, share_pm);
+                let checkout_ts = if live_single_pr && now_u >= ev_t && (now_u - ev_t) <= 1200.0 {
+                    now_u
+                } else {
+                    ev_t
+                };
+                st.record_local_debit(
+                    checkout_ts,
+                    pool,
+                    &cur.model,
+                    eout.round() as u64,
+                    dt,
+                    share_pm,
+                );
             }
         }
     }
@@ -1468,6 +1485,23 @@ mod tests {
             assert_eq!(cur.last_ev_ts, 1000.0);
             assert_eq!(cur.active_start(1000.0, 35.0), Some(1000.0));
         }
+    }
+
+    #[test]
+    fn agy_long_response_checks_out_at_flush_but_keeps_the_step_start() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let response = serde_json::json!({
+            "created_at": "1970-01-01T00:16:40Z",
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-pro",
+            "output_tokens": 12000
+        });
+        parse_agy_lines(&[response.to_string()], &mut cur, 1480.0, 1000.0, &mut st);
+        assert_eq!((cur.last_ev_ts, cur.prev_step_ts), (1000.0, 1000.0));
+        assert_eq!(st.debits.len(), 1);
+        assert_eq!((st.debits[0].t, st.debits[0].elapsed_sec), (1480.0, 120.0));
     }
 
     #[test]

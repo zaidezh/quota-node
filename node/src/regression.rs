@@ -791,6 +791,108 @@ async fn unchanged_polls_do_not_starve_calibration_or_allow_regression() {
     assert_eq!(dir.boot().fitter, fitter);
 }
 
+#[tokio::test]
+async fn agy_refunds_train_only_the_net_low_water_drop_across_compaction() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Gemini;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    for (t, rem, tokens, trained) in [
+        (1300.0, 79.3, 700_000, 70_000),
+        (1600.0, 80.0, 100_000, 70_000),
+        (1900.0, 79.3, 100_000, 70_000),
+        (2200.0, 79.0, 100_000, 100_000),
+    ] {
+        st.record_local_debit(t - 10.0, pool, "gemini", tokens, 10.0, 700);
+        assert!(st.record_anchor(reading(pool, t, rem), false, true));
+        let stats = &st.fitter.anchor_validation[pool as usize];
+        assert_eq!(stats.server_drop_sum_ubp, trained);
+        assert_eq!(stats.total_server_drop_ubp, trained);
+    }
+    assert_eq!(st.fitter.profiles["gemini"].oos_windows, 2);
+    let fit = st.fitter.clone();
+    let bursts = st.cloud_bursts.clone();
+    compact(st).await;
+    let replay = dir.boot();
+    assert_eq!(replay.fitter, fit);
+    assert_eq!(replay.cloud_bursts, bursts);
+}
+
+#[test]
+fn calibration_starts_a_fresh_cycle_on_reset_advance_or_five_point_jump() {
+    let pool = PoolCode::Claude;
+    for (reset, rem) in [(20_000, 79.0), (10_000, 85.0)] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let mut open = reading(pool, 1000.0, 80.0);
+        open.reset_ts_sec = 10_000;
+        st.record_anchor(open, false, true);
+        st.record_local_debit(1050.0, pool, "old", 100_000, 10.0, 700);
+        let mut next = reading(pool, 1300.0, rem);
+        next.reset_ts_sec = reset;
+        st.record_anchor(next.clone(), false, true);
+        assert_eq!(
+            st.fitter.anchor_validation[pool as usize].total_drop_windows,
+            0
+        );
+        st.record_local_debit(1350.0, pool, "new", 300_000, 10.0, 700);
+        next.ts_sec = 1600.0;
+        next.rem_pct -= 0.3;
+        st.record_anchor(next, false, true);
+        assert_eq!(st.fitter.profiles["old"].kappa_weight, 1);
+        assert_eq!(st.fitter.profiles["new"].oos_server_sum_ubp, 30_000);
+    }
+}
+
+#[test]
+fn agy_settlement_gates_distinguish_linked_tokens_from_cloud_burn() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        for (seconds, rem, tokens, drop) in [
+            (300.0, 79.8, 200_000, 20_000),
+            (60.0, 79.2, 800_000, 80_000),
+            (45.0, 79.75, 0, 25_000),
+        ] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+            if tokens > 0 {
+                st.record_local_debit(1020.0, pool, "model", tokens, 10.0, 700);
+            }
+            let end = 1000.0 + seconds;
+            let idx = pool as usize;
+            for (t, pct) in [(end - 1.0, rem), (end, rem + 0.01)] {
+                assert!(st.record_anchor(reading(pool, t, pct), false, true));
+                assert_eq!(st.fitter.anchor_validation[idx].total_drop_windows, 0);
+            }
+            // A winning replacement at the same tick must reuse the original tokens.
+            assert!(st.record_anchor(reading(pool, end, rem), false, true));
+            let stats = &st.fitter.anchor_validation[idx];
+            assert_eq!(stats.total_server_drop_ubp, drop);
+            if tokens == 0 {
+                assert_eq!(stats.windows, 0);
+                assert_eq!(st.cloud_bursts[idx][0].delta_pct, 0.25);
+            } else {
+                assert_eq!(stats.windows, 1);
+                let predicted = i128::from(tokens) * 95 / 1000;
+                assert_eq!(stats.signed_err_sum_ubp, predicted - i128::from(drop));
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_positive_drop_advances_even_below_the_gate_without_training() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Gemini;
+    st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
+    st.record_local_debit(1010.0, pool, "old", 200_000, 10.0, 700);
+    st.record_anchor(reading(pool, 8200.0, 79.9), false, true);
+    st.record_anchor(reading(pool, 8245.0, 79.65), false, true);
+    assert_eq!(st.fitter.consensus_updates, 0);
+    assert_eq!(st.cloud_bursts[pool as usize][0].delta_pct, 0.25);
+}
+
 fn synthetic_debit(t: f64, pool: PoolCode, actual_ubp: i64) -> crate::codec::ColumnarDebitRecord {
     crate::codec::ColumnarDebitRecord {
         source_version: None,
@@ -805,6 +907,120 @@ fn synthetic_debit(t: f64, pool: PoolCode, actual_ubp: i64) -> crate::codec::Col
         prefill_share_permille: 700,
         equiv_out_tokens: 1_000,
     }
+}
+
+#[test]
+fn official_rates_count_net_cloud_and_linked_drops_across_resets_and_use_six_hour_pace() {
+    let now = 100_000.0;
+    for (pool, key) in [
+        (PoolCode::Gemini, "gemini"),
+        (PoolCode::Claude, "claude_agy"),
+        (PoolCode::Codex, "codex"),
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for (age, rem) in [
+            (86400.0, 96.0),
+            (21600.0, 90.0),
+            (3600.0, 87.0),
+            (3400.0, 86.0),
+            (3350.0, 87.0), // refunded hold
+            (3300.0, 86.0),
+            (3000.0, 85.0), // scheduled reset advances, even though remaining fell
+            (2800.0, 84.0),
+            (2200.0, 89.0), // inferred reset
+            (2000.0, 88.0),
+            (60.0, 87.0),
+        ] {
+            if age == 60.0 {
+                // Inflated kappa prices this covered debit at 20%, versus 1% official.
+                st.fitter.get_or_create("model", pool).kappa_ubp_per_ktok = 20_000;
+                st.record_local_debit(now - 1200.0, pool, "model", 100_000, 10.0, 700);
+            }
+            let mut a = reading(pool, now - age, rem);
+            a.reset_ts_sec = if age > 3000.0 { 100_000 } else { 136_000 };
+            assert!(st.record_anchor(a, false, true));
+        }
+        st.apply_debit_to_ram(&synthetic_debit(now - 10.0, pool, 50_000), "local", "model");
+        let live = &st.build_live_json(now)[key];
+        let one_hour = if pool == PoolCode::Codex { 20.5 } else { 4.5 };
+        assert_eq!(live["rate_1h"], one_hour);
+        assert_eq!(live["rate_6h"], 7.5 / 6.0);
+        assert_eq!(live["rate_24h"], 13.5 / 24.0);
+        assert_eq!(live["calls_1h"], 2);
+        assert_eq!(live["eta_exhaust_hours"], 86.5 / 1.25);
+        assert_eq!(live["pace_ratio"], 1.25 / (86.5 / 10.0));
+    }
+}
+
+#[test]
+fn eta_uses_the_inclusive_six_hour_threshold_and_falls_back_to_one_hour() {
+    let pool = PoolCode::Codex;
+    for (amount, sustained) in [(30_000, 0.05), (24_000, 0.24)] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let mut a = reading(pool, 1000.0, 60.0);
+        a.reset_ts_sec = 37_100;
+        st.record_anchor(a, false, true);
+        st.apply_debit_to_ram(&synthetic_debit(1050.0, pool, amount), "local", "model");
+        let live = &st.build_live_json(1100.0)["codex"];
+        let rem = live["rem_pct"].as_f64().unwrap();
+        assert_eq!(live["eta_exhaust_hours"], rem / sustained);
+        assert_eq!(live["pace_ratio"], sustained / (rem / 10.0));
+    }
+}
+
+#[test]
+fn short_official_history_falls_back_to_rolling_rates_for_each_window() {
+    let pool = PoolCode::Gemini;
+    let now = 100_000.0;
+    for hours in [1.0, 6.0, 24.0] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let start = now - 3600.0 * hours;
+        st.record_anchor(reading(pool, start, 80.0), false, true);
+        st.record_anchor(
+            reading(pool, start + 1800.0 * hours - 1.0, 75.0),
+            false,
+            true,
+        );
+        st.apply_debit_to_ram(&synthetic_debit(now - 10.0, pool, 60_000), "local", "model");
+        let rate = format!("rate_{hours}h");
+        assert_eq!(
+            st.build_live_json(now)["gemini"][&rate],
+            60_000.0 / (100_000.0 * hours)
+        );
+        // At half coverage the stale anchor qualifies, but excludes pending debits.
+        st.record_anchor(reading(pool, start + 1800.0 * hours, 74.0), false, true);
+        assert_eq!(st.build_live_json(now)["gemini"][&rate], 6.0 / hours);
+    }
+}
+
+#[test]
+fn official_window_selects_ranked_readings_and_normalizes_late_openings() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Claude;
+    let now = 10_000.0;
+    let start = now - 3600.0;
+    let rate = |s: &NodeState| s.build_live_json(now)["claude_agy"]["rate_1h"].clone();
+    // Unsorted history with a losing tie, a floor, and a future reading.
+    let mut floor = reading(pool, now - 300.0, 1.0);
+    floor.floor_only = true;
+    st.persisted_anchors = vec![
+        reading(pool, now - 900.0, 77.0),
+        reading(pool, start + 900.0, 80.0),
+        reading(pool, start + 899.99, 83.0),
+        reading(pool, start - 1801.0, 90.0),
+        reading(pool, now + 2.1, 2.0),
+        floor,
+    ];
+    assert_eq!(rate(&st), 3.0 / 0.75);
+    st.persisted_anchors
+        .push(reading(pool, start - 1800.0, 82.0));
+    assert_eq!(rate(&st), 5.0);
+    st.apply_debit_to_ram(&synthetic_debit(now, pool, 10_000_000), "local", "model");
+    assert_eq!(rate(&st), 100.0);
 }
 
 #[test]
@@ -2373,10 +2589,12 @@ async fn same_tick_replacement_preserves_later_steps_and_other_pools() {
     }
     // Both pools produce a burst at the same wire tick. Only one is replaced.
     st.record_anchor(reading(pool, 1060.01, 79.6), false, true);
-    st.record_anchor(reading(other, 1060.0, 79.6), false, true);
+    // Linked Gemini activity needs a 0.80% drop to settle at 60 seconds.
+    st.record_anchor(reading(other, 1060.0, 79.2), false, true);
     st.record_local_debit(1070.0, pool, "gpt-5", 20_000, 10.0, 700);
     let before = st.fitter.clone();
     let other_burst = st.cloud_bursts[1].clone();
+    assert_eq!(other_burst.len(), 1);
     compact(st).await;
     let mut st = dir.boot();
     assert!(st.record_anchor(reading(pool, 1060.04, 79.5), false, true));
@@ -2417,10 +2635,9 @@ fn same_tick_winner_replaces_coverage_and_rejection_totals() {
         Some(&serde_json::Value::Null)
     );
     st.record_anchor(reading(pool, 1000.0, 80.0), false, true);
-    st.record_anchor(reading(pool, 1060.0, 79.6), false, true);
-    let mut winner = reading(pool, 1060.0, 79.7);
-    winner.reset_ts_sec = 1;
-    assert!(st.record_anchor(winner, false, true));
+    // Leave the opening reset unknown so later tie-breaks stay in this cycle.
+    st.record_anchor(reading(pool, 1060.0, 79.8), false, true);
+    assert!(st.record_anchor(reading(pool, 1060.0, 79.7), false, true));
     let baseline = st.fitter.anchor_validation[0].clone();
     assert_eq!(
         (baseline.total_drop_windows, baseline.total_server_drop_ubp),

@@ -610,8 +610,8 @@ fn calibration_retention_is_inclusive_and_advancing_consumes_only_earlier_ticks(
 
 struct SameTickCalRollback {
     anchor_ts_ds: i64,
-    previous: Option<(f64, f64)>,
-    // Keep exact totals for reopening a flat window, separate from the
+    previous: Option<(f64, f64, i64)>,
+    // Keep exact totals for reopening an unsettled window, separate from the
     // immutable inputs used for every calibration at this tick.
     reopen_tokens: HashMap<u16, u128>,
     window_model_ktok: HashMap<String, f64>,
@@ -641,7 +641,8 @@ pub struct NodeState {
     /// Last event timestamp seen per peer node
     pub node_watermarks: HashMap<String, f64>,
     pub pools: [PoolGauge; 3],
-    calibration: [Option<(f64, f64)>; 3],
+    // Opening time, low-water remaining percentage and scheduled reset time.
+    calibration: [Option<(f64, f64, i64)>; 3],
     calibration_tokens: [CalibrationTokens; 3],
     last_same_tick_cal: [Option<SameTickCalRollback>; 3],
     // Rebuilt in ordinal order, including debits that have already been archived.
@@ -910,7 +911,7 @@ impl NodeState {
                 buckets.pop_first();
             }
             self.calibration_tokens[idx]
-                .prune(cutoff, self.calibration[idx].map(|(t, _)| deciseconds(t)));
+                .prune(cutoff, self.calibration[idx].map(|(t, ..)| deciseconds(t)));
         }
     }
 
@@ -996,7 +997,12 @@ impl NodeState {
         if self.shutting_down || !self.store.writable() {
             return;
         }
-        let elapsed_ds = (elapsed_sec * 10.0).round().clamp(15.0, 900.0) as u32;
+        let max_ds = if pool == PoolCode::Codex {
+            900.0
+        } else {
+            1200.0
+        };
+        let elapsed_ds = (elapsed_sec * 10.0).round().clamp(15.0, max_ds) as u32;
         let actual_ubp = {
             let prof = self.fitter.get_or_create(model, pool);
             prof.estimate_ubp_from_tokens(equiv_out_tokens).max(1)
@@ -1064,11 +1070,11 @@ impl NodeState {
             .add(is_local, actual_ubp);
         if debit.equiv_out_tokens > 0 {
             let amount = u128::from(debit.equiv_out_tokens);
-            if self.calibration[idx].is_none_or(|(t, _)| ts >= deciseconds(t)) {
+            if self.calibration[idx].is_none_or(|(t, ..)| ts >= deciseconds(t)) {
                 self.calibration_tokens[idx].add(ts, debit.model_id, amount);
             } else if let Some(last) = &mut self.last_same_tick_cal[idx] {
-                // Only a flat replacement can return this debit to a future window.
-                if last.previous.is_some_and(|(t, _)| ts >= deciseconds(t)) {
+                // A replacement that reopens the window must return this debit too.
+                if last.previous.is_some_and(|(t, ..)| ts >= deciseconds(t)) {
                     *last.reopen_tokens.entry(debit.model_id).or_default() += amount;
                 }
             }
@@ -1109,7 +1115,7 @@ impl NodeState {
             return;
         }
         // Even a reading below the burst threshold may be superseded.
-        if last.previous.is_some_and(|(t, _)| ts >= deciseconds(t)) {
+        if last.previous.is_some_and(|(t, ..)| ts >= deciseconds(t)) {
             last.post_anchor_debit_ubp = last.post_anchor_debit_ubp.saturating_add(amount);
         }
         let bursts = &mut self.cloud_bursts[idx];
@@ -1278,16 +1284,16 @@ impl NodeState {
             if let Some(old) = last.evicted_burst.take() {
                 bursts.push_front(old);
             }
-            // A flat poll left the interval open. Collect its exact totals
+            // An unsettled poll left the interval open. Collect its exact totals
             // again without changing this tick's frozen prediction.
-            if let Some((t, _)) = self.calibration[idx].filter(|(t, _)| deciseconds(*t) < tick) {
+            if let Some((t, ..)) = self.calibration[idx].filter(|(t, ..)| deciseconds(*t) < tick) {
                 last.reopen_tokens = self.calibration_tokens[idx].close(deciseconds(t), tick);
             }
             return last;
         }
 
         let previous = self.calibration[idx];
-        let start = previous.map_or(tick, |(t, _)| deciseconds(t));
+        let start = previous.map_or(tick, |(t, ..)| deciseconds(t));
         let tokens = self.calibration_tokens[idx].close(start, tick);
         let window_model_ktok = tokens
             .iter()
@@ -1310,12 +1316,28 @@ impl NodeState {
     fn calibrate_anchor(&mut self, anchor: &AnchorRecord, tick: i64, persist: bool) -> bool {
         let idx = anchor.pool as usize;
         let mut last = self.begin_calibration(anchor.pool, tick);
-        let (prev_t, prev_rem) = last.previous.unwrap_or((anchor.ts_sec, anchor.rem_pct));
+        let is_reset = last.previous.is_some_and(|(_, prev_rem, prev_reset)| {
+            (prev_reset > 0 && anchor.reset_ts_sec > prev_reset) || anchor.rem_pct - prev_rem >= 5.0
+        });
+        self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct, anchor.reset_ts_sec));
+        let Some((prev_t, prev_rem, _)) = last.previous.filter(|_| !is_reset) else {
+            self.last_same_tick_cal[idx] = Some(last);
+            return true;
+        };
         let dt = anchor.ts_sec - prev_t;
-        let drop_pct = prev_rem - anchor.rem_pct;
-        if last.previous.is_some() && drop_pct >= 0.0 && (dt < 45.0 || drop_pct <= 0.08) {
-            // A flat poll leaves the interval open for a later tick. Preserve
-            // this tick's snapshot in case a competing reading closes it.
+        let drop_ubp = ((prev_rem - anchor.rem_pct) * UBP_PER_PCT as f64).round() as i64;
+        let ready = match anchor.pool {
+            PoolCode::Codex => dt >= 45.0 && drop_ubp > 8_000,
+            PoolCode::Gemini | PoolCode::Claude if last.window_model_ktok.is_empty() => {
+                dt >= 45.0 && drop_ubp >= 25_000
+            }
+            PoolCode::Gemini | PoolCode::Claude => {
+                (dt >= 300.0 && drop_ubp >= 20_000) || (dt >= 60.0 && drop_ubp >= 80_000)
+            }
+        };
+        if (drop_ubp <= 0 || !ready) && dt < CALIBRATION_LIMIT_SEC {
+            // Refunds and small drops keep the same low water and all linked
+            // tokens, including when a same-tick replacement reopens the window.
             self.calibration[idx] = last.previous;
             for (model, amount) in last.reopen_tokens.drain() {
                 self.calibration_tokens[idx].add(deciseconds(prev_t), model, amount);
@@ -1323,12 +1345,11 @@ impl NodeState {
             self.last_same_tick_cal[idx] = Some(last);
             return false;
         }
-        self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct));
-        if (45.0..CALIBRATION_LIMIT_SEC).contains(&dt) && drop_pct > 0.08 {
+        if dt < CALIBRATION_LIMIT_SEC && drop_ubp > 0 {
             let (cloud_ubp, fit) = self.fitter.reconcile_causal_window(
                 anchor.pool,
                 &last.window_model_ktok,
-                (drop_pct * UBP_PER_PCT as f64).round() as i64,
+                drop_ubp,
                 tick,
                 &self.config.node_id,
                 anchor.origin_node != self.config.node_id,
@@ -1814,6 +1835,78 @@ impl NodeState {
         }
     }
 
+    /// Net official usage per hour, when readings cover enough of the window.
+    fn official_window_burn_rate(&self, pool: PoolCode, hours: f64, now_u: f64) -> Option<f64> {
+        if pool == PoolCode::Codex && hours < 6.0 {
+            return None;
+        }
+        let span = hours * 3600.0;
+        let window_start = now_u - span;
+        let earliest_tick = deciseconds(window_start - 1800.0);
+        // Include the entire first eligible tick so a losing tie cannot become
+        // the opening reading. Recovery can supply anchors out of time order.
+        let mut anchors: Vec<_> = self
+            .persisted_anchors
+            .iter()
+            .filter(|a| {
+                a.pool == pool
+                    && !a.floor_only
+                    && a.ts_sec <= now_u + 2.0
+                    && deciseconds(a.ts_sec) >= earliest_tick
+            })
+            .collect();
+        anchors.sort_by(|a, b| b.rank().cmp(&a.rank()));
+        anchors.dedup_by_key(|a| deciseconds(a.ts_sec));
+        anchors.reverse();
+
+        let inside = anchors.partition_point(|a| a.ts_sec <= window_start);
+        let start = inside
+            .checked_sub(1)
+            .filter(|&i| window_start - anchors[i].ts_sec <= 1800.0)
+            .unwrap_or(inside);
+        let open = anchors.get(start)?;
+        if open.ts_sec > window_start + 900.0 {
+            return None;
+        }
+        let latest_anchor = anchors.last()?;
+        let latest = latest_anchor.ts_sec;
+        let recent = now_u - latest <= 900.0;
+        let effective_start = open.ts_sec.max(window_start);
+        let end = if recent { now_u } else { latest };
+        if end - effective_start < (span * 0.5).max(900.0) {
+            return None;
+        }
+
+        let mut low_water = open.rem_pct;
+        let mut prev_reset = open.reset_ts_sec;
+        let mut drop_pct = 0.0;
+        for a in &anchors[start + 1..] {
+            if (prev_reset > 0 && a.reset_ts_sec > prev_reset) || a.rem_pct - low_water >= 5.0 {
+                low_water = a.rem_pct;
+            } else if a.rem_pct < low_water {
+                drop_pct += low_water - a.rem_pct;
+                low_water = a.rem_pct;
+            }
+            if a.reset_ts_sec > 0 {
+                prev_reset = a.reset_ts_sec;
+            }
+        }
+        if recent {
+            let pending =
+                self.pending_balance[pool as usize].total.max(0) as f64 / UBP_PER_PCT as f64;
+            let projected = latest_anchor.rem_pct - pending;
+            if projected < low_water {
+                drop_pct += low_water - projected;
+            }
+        }
+        let covered_hours = if open.ts_sec <= window_start {
+            hours
+        } else {
+            ((now_u - open.ts_sec) / 3600.0).max(hours * 0.5)
+        };
+        Some(drop_pct.min(100.0) / covered_hours)
+    }
+
     /// Evaluate live Predict-Update rate for a pool (local vs linked peer vs unlinked cloud)
     fn compute_pool_rates(
         &self,
@@ -1913,13 +2006,17 @@ impl NodeState {
             0.0
         };
 
+        let rate = |i: usize, h| {
+            self.official_window_burn_rate(pool, h, now_u)
+                .unwrap_or_else(|| totals[i].rate(h))
+        };
         (
             rate_live,
             rate_peer,
             cloud_rate,
-            totals[0].rate(1.0),
-            totals[1].rate(6.0),
-            totals[2].rate(24.0),
+            rate(0, 1.0),
+            rate(1, 6.0),
+            rate(2, 24.0),
             totals[0].calls,
             totals[1].calls,
             totals[2].calls,
@@ -1979,10 +2076,10 @@ impl NodeState {
                     (self.pending_balance[pool as usize].total as f64 / UBP_PER_PCT as f64).abs();
                 Some((pending * relative.clamp(0.05, 1.0) * 1000.0).round() / 1000.0)
             });
-            // Use sustained burn rate (1h / 6h) for ETA & pace ratio so a 3-second Prefill burst never screams "约1h尽"!
-            let sustained_r = r1.max(r6);
+            // Prefer the six-hour pace so short spikes don't dominate weekly ETA.
+            let sustained_r = if r6 >= 0.05 { r6 } else { r1 };
             let eta = match rem {
-                Some(v) if sustained_r > 0.05 => Some(v / sustained_r),
+                Some(v) if sustained_r >= 0.05 => Some(v / sustained_r),
                 _ => None,
             };
             let pace = match (rem, h_reset) {

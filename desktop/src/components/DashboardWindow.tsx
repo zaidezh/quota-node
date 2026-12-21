@@ -92,21 +92,14 @@ const KpiPoolCard: React.FC<{
   const live = pool.rateLive ?? 0;
   const peerRate = pool.ratePeer ?? 0;
   const cloudRate = pool.rateCloud ?? 0;
-  const remoteRate = pool.rateRemote ?? peerRate + cloudRate;
   const pace = pool.paceRatio;
   const accent = poolColor(pool.shortTag);
   const isBurning = live >= 0.005 || Boolean(pool.inFlight);
 
-  // Endurance & concurrency advisor (live burn when active, else 1h / 6h trailing pace)
-  const combinedLive = live + remoteRate;
-  const effectiveBurn =
-    combinedLive >= 0.05
-      ? combinedLive
-      : (pool.rate1h ?? 0) >= 0.05
-        ? (pool.rate1h ?? 0)
-        : (pool.rate6h ?? 0) >= 0.05
-          ? (pool.rate6h ?? 0)
-          : 0;
+  // Match the node's sustained pace strictly (6h smoothed, falling back to 1h).
+  const rate6h = pool.rate6h ?? 0;
+  const rate1h = pool.rate1h ?? 0;
+  const effectiveBurn = rate6h >= 0.05 ? rate6h : rate1h >= 0.05 ? rate1h : 0;
   const etaHours =
     effectiveBurn > 0 && pool.remPct !== null && pool.remPct !== undefined
       ? pool.remPct / effectiveBurn
