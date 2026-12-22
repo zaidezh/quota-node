@@ -14,6 +14,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// 1 bp = 0.01% = 1000 ubp (micro-basis-points), so 100.00% = 10_000_000 ubp.
 pub const UBP_PER_BP: i64 = 1000;
 pub const UBP_PER_PCT: i64 = 100_000;
+pub const MIN_KAPPA_UBP_PER_KTOK: i64 = 15;
+pub const MAX_KAPPA_UBP_PER_KTOK: i64 = 20_000;
+pub const MAX_KAPPA_WEIGHT: u64 = (1u64 << 62) - 1;
+// Legacy wire and WAL weights may contain a correction flag.
+const CURVE_CORRECTION: u64 = 1 << 63;
+const MIN_REANCHOR_KTOK: f64 = 0.25;
+const MAX_SOLO_GAP_DS: i64 = 6 * 3600 * 10;
 
 /// Per-origin grow-only sufficient stats (lexicographic maximum = true associative/commutative/idempotent CRDT!)
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,7 +44,23 @@ pub struct OriginFitStats {
     pub kappa_ubp_per_ktok: i64,
 }
 
+pub(crate) fn normalize_curve_kappa(weight: &mut u64, kappa: &mut i64) {
+    *weight = (*weight & !CURVE_CORRECTION).min(MAX_KAPPA_WEIGHT);
+    if *weight == 0 {
+        *kappa = 0;
+    }
+}
+
 impl OriginFitStats {
+    pub fn normalize_kappa_weight(&mut self) {
+        normalize_curve_kappa(&mut self.kappa_weight, &mut self.kappa_ubp_per_ktok);
+    }
+
+    pub fn valid_kappa(&self) -> bool {
+        (self.kappa_weight == 0 && self.kappa_ubp_per_ktok == 0)
+            || (MIN_KAPPA_UBP_PER_KTOK..=MAX_KAPPA_UBP_PER_KTOK).contains(&self.kappa_ubp_per_ktok)
+    }
+
     // Authority is more important than weight at the same frontier.
     fn calibration(&self) -> (i64, bool, u64, i64) {
         (
@@ -48,14 +71,10 @@ impl OriginFitStats {
         )
     }
 
-    // Snapshot sequence and calibration quality advance independently.
     fn join(&mut self, other: Self) -> bool {
-        // Within a single origin, equally weighted corrections are sequenced.
-        // Versions from different origins are not comparable.
-        let revision = |s: &Self| {
-            let (until, authority, weight, kappa) = s.calibration();
-            (until, authority, weight, s.calibration_version, kappa)
-        };
+        // Only compare versions within one origin. A later emission may
+        // retract a calibration or restore an earlier window.
+        let revision = |s: &Self| (s.calibration_version, s.calibration());
         let current = revision(self);
         let best = current.max(revision(&other));
         let snapshot = |s: &Self| {
@@ -72,7 +91,7 @@ impl OriginFitStats {
         } else if current == best {
             return false;
         }
-        let (until, authoritative, weight, version, kappa) = best;
+        let (version, (until, authoritative, weight, kappa)) = best;
         self.calibrated_until_ts_ds = until;
         self.calibration_provisional = !authoritative;
         self.kappa_weight = weight;
@@ -176,6 +195,13 @@ impl AnchorValidationStats {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SoloEvidence {
+    recent_rejected_solo_kappa: VecDeque<i64>,
+    last_solo_direction: i8,
+    last_tick: i64,
+}
+
 /// CRDT-mergeable per-model profile (fixed-point integer arithmetic for bit-exact cross-OS determinism!)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelFitProfile {
@@ -220,6 +246,8 @@ pub struct ModelFitProfile {
     pub oos_server_sum_ubp: u64,
     #[serde(default)]
     pub oos_recent_rel_err_permille: VecDeque<u32>,
+    #[serde(skip)]
+    solo: SoloEvidence,
     pub status: String,
     pub abs_residual_sum_ubp: u64,
     pub residual_samples: u64,
@@ -229,11 +257,19 @@ impl ModelFitProfile {
     pub fn from_prior(model: &str, pool: PoolCode) -> Self {
         let low = model.to_lowercase();
         let (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok) =
-            if low.contains("flash") || low.contains("mini") || low.contains("haiku") {
+            if pool == PoolCode::Claude || low.contains("claude") {
+                if low.contains("opus") {
+                    (8.0, 0.45, 60.0, 3.50)
+                } else if low.contains("haiku") {
+                    (0.40, 0.02, 10.0, 0.25)
+                } else {
+                    (2.0, 0.10, 25.0, 0.85)
+                }
+            } else if low.contains("flash") || low.contains("mini") || low.contains("haiku") {
                 (0.150, 0.0053, 10.0, 0.045)
             } else if low.contains("opus") || low.contains("ultra") {
                 (1.100, 0.0180, 20.0, 0.175)
-            } else if low.contains("sonnet") || low.contains("claude") {
+            } else if low.contains("sonnet") {
                 (0.750, 0.0140, 16.0, 0.145)
             } else if low.contains("pro") || low.contains("high") || low.contains("o3") {
                 (0.550, 0.0110, 16.5, 0.115)
@@ -274,6 +310,7 @@ impl ModelFitProfile {
             oos_abs_err_sum_ubp: 0,
             oos_server_sum_ubp: 0,
             oos_recent_rel_err_permille: VecDeque::new(),
+            solo: SoloEvidence::default(),
             status: "prior".to_owned(),
             abs_residual_sum_ubp: 0,
             residual_samples: 0,
@@ -372,6 +409,9 @@ impl ModelFitProfile {
     // Compare snapshots against snapshots only. Reapply any later debits already
     // received out of order, without touching balances or residual telemetry.
     pub fn merge_origin_crdt(&mut self, origin: &str, remote: OriginFitStats) -> bool {
+        if remote.kappa_weight > MAX_KAPPA_WEIGHT || !remote.valid_kappa() {
+            return false;
+        }
         let history = self.histories.entry(origin.to_owned()).or_default();
         if !history.snapshot.join(remote) {
             return false;
@@ -393,6 +433,7 @@ impl ModelFitProfile {
             !steps.recent.is_empty()
         });
         self.by_origin.insert(origin.to_owned(), combined);
+        self.solo = SoloEvidence::default();
         self.select_calibration();
         self.recompute_means();
         true
@@ -411,6 +452,14 @@ impl ModelFitProfile {
             self.calibration_provisional = best.calibration_provisional;
             self.kappa_weight = best.kappa_weight;
             self.kappa_ubp_per_ktok = best.kappa_ubp_per_ktok;
+        } else if !self.by_origin.is_empty() {
+            // A retraction retains a zero-weight step snapshot. An empty map
+            // instead leaves the exact pre-window price restored by rollback.
+            let prior = Self::from_prior(&self.model, self.pool);
+            self.kappa_ubp_per_ktok = prior.kappa_ubp_per_ktok;
+            self.kappa_weight = prior.kappa_weight;
+            self.calibrated_until_ts_ds = prior.calibrated_until_ts_ds;
+            self.calibration_provisional = prior.calibration_provisional;
         }
         self.recompute_status();
     }
@@ -587,9 +636,22 @@ pub(crate) struct WindowRollback {
     models: Vec<(String, ModelCalibration)>,
     validation: Option<AnchorValidationStats>,
     rejected: bool,
+    // Evidence can change even when this window trains no models.
+    evidence: HashMap<String, SoloEvidence>,
 }
 
 impl WindowRollback {
+    pub fn forget_evidence(&mut self, model: &str) {
+        self.evidence.remove(model);
+    }
+
+    fn clear_evidence(&mut self, p: &mut ModelFitProfile) {
+        if p.solo != SoloEvidence::default() {
+            self.evidence
+                .insert(p.model.clone(), std::mem::take(&mut p.solo));
+        }
+    }
+
     pub fn calibrated_models(&self) -> impl Iterator<Item = &str> {
         self.models.iter().map(|(name, _)| name.as_str())
     }
@@ -597,6 +659,11 @@ impl WindowRollback {
     pub fn restore(self, fitter: &mut ConsensusFitter, pool: PoolCode, origin: &str, tick: i64) {
         if let Some(previous) = self.validation {
             fitter.anchor_validation[pool as usize] = previous;
+        }
+        for (name, previous) in self.evidence {
+            if let Some(p) = fitter.profiles.get_mut(&name) {
+                p.solo = previous;
+            }
         }
         fitter.dirty_windows_rejected -= u64::from(self.rejected);
         fitter.consensus_updates -= u64::from(!self.models.is_empty());
@@ -687,6 +754,14 @@ impl ConsensusFitter {
         self.residual_hist[b] = self.residual_hist[b].saturating_add(1);
     }
 
+    pub fn reset_solo_evidence(&mut self, pool: PoolCode) -> WindowRollback {
+        let mut rollback = WindowRollback::default();
+        for p in self.profiles.values_mut().filter(|p| p.pool == pool) {
+            rollback.clear_evidence(p);
+        }
+        rollback
+    }
+
     /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2)`.
     /// - Input `model_ktok`: summed equiv_out_tokens / 1000 across all linked nodes in the interval
     /// - Input `delta_server_ubp`: official server quota drop in ubp (`>= 0`)
@@ -737,6 +812,9 @@ impl ConsensusFitter {
         }
 
         let pure_cloud = total_ktok <= TRAINING_CUTOFF_KTOK;
+        if pure_cloud {
+            rollback = self.reset_solo_evidence(pool);
+        }
         if !pure_cloud && pending.is_empty() {
             return (0, rollback);
         }
@@ -752,6 +830,49 @@ impl ConsensusFitter {
         };
         let dirty =
             !pure_cloud && err_ubp > excess && delta_server_ubp as f64 > pred_total_ubp * ratio;
+        let solo = |ktok: f64| !contaminated_for_oos && ktok * 100.0 >= total_ktok * 95.0 - 1e-9;
+        let mut reanchor = None;
+        for &(name, ktok) in &pending {
+            let prof = self.get_or_create(name, pool);
+            if !solo(ktok) {
+                rollback.clear_evidence(prof);
+                continue;
+            }
+            rollback.evidence.insert(name.clone(), prof.solo.clone());
+            if anchor_ts_ds.saturating_sub(prof.solo.last_tick) > MAX_SOLO_GAP_DS {
+                prof.solo = SoloEvidence::default();
+            }
+            prof.solo.last_tick = anchor_ts_ds;
+            if dirty {
+                let raw_implied = delta_server_ubp as f64 / ktok;
+                let recent = &mut prof.solo.recent_rejected_solo_kappa;
+                if ktok < MIN_REANCHOR_KTOK
+                    || !raw_implied.is_finite()
+                    || !(MIN_KAPPA_UBP_PER_KTOK as f64..=MAX_KAPPA_UBP_PER_KTOK as f64)
+                        .contains(&raw_implied)
+                {
+                    recent.clear();
+                    continue;
+                }
+                let implied = raw_implied.round() as i64;
+                if recent.len() == 3 {
+                    recent.pop_front();
+                }
+                recent.push_back(implied);
+                let min = *recent.iter().min().unwrap();
+                let max = *recent.iter().max().unwrap();
+                if recent.len() == 3
+                    && max <= (min as f64 * 1.6).round() as i64
+                    && (min > prof.kappa_ubp_per_ktok || max < prof.kappa_ubp_per_ktok)
+                {
+                    reanchor = Some(implied);
+                }
+            }
+        }
+        if reanchor.is_some() {
+            pending.retain(|(_, k)| solo(*k));
+        }
+        let dirty = dirty && reanchor.is_none();
         let drop = delta_server_ubp as u64;
         // Coverage also includes unlinked and rejected drops (excluding already-calibrated
         // contaminated windows consistently across both accepted and dirty paths).
@@ -786,7 +907,7 @@ impl ConsensusFitter {
         // Report the full residual, but protect every curve with calibration history.
         const CLOUD_THRESHOLD: f64 = 15_000.0;
         let cloud_residual = err_ubp.max(0.0);
-        let cloud_out = if cloud_residual > CLOUD_THRESHOLD {
+        let cloud_out = if reanchor.is_none() && cloud_residual > CLOUD_THRESHOLD {
             cloud_residual.round() as i64
         } else {
             0
@@ -798,8 +919,20 @@ impl ConsensusFitter {
             rollback
                 .models
                 .push((m.clone(), ModelCalibration::capture(prof, local_origin)));
+            let direction = error.signum() as i8;
+            let established = prof.clean_solo_windows >= 3
+                || prof.kappa_weight >= 5
+                || !matches!(prof.status.as_str(), "prior" | "calibrating");
+            let recovering = prof.status == "drifted"
+                && solo(ktok)
+                && direction == prof.solo.last_solo_direction
+                && cloud_out == 0;
             if !contaminated_for_oos {
-                if ktok * 100.0 >= total_ktok * 95.0 - 1e-9 {
+                if solo(ktok) {
+                    prof.solo.recent_rejected_solo_kappa.clear();
+                    if cloud_out == 0 {
+                        prof.solo.last_solo_direction = direction;
+                    }
                     prof.clean_solo_windows = prof.clean_solo_windows.saturating_add(1);
                     prof.oos_windows = prof.oos_windows.saturating_add(1);
                     prof.oos_abs_err_sum_ubp = prof
@@ -813,7 +946,6 @@ impl ConsensusFitter {
             }
             prof.calibrated_until_ts_ds = anchor_ts_ds;
             prof.calibration_provisional = provisional;
-            let settled = !matches!(prof.status.as_str(), "prior" | "calibrating");
             let model_err_ubp = if prof.status != "prior" && cloud_out > 0 {
                 err_ubp.min(CLOUD_THRESHOLD)
             } else {
@@ -821,15 +953,21 @@ impl ConsensusFitter {
             };
             let step = damping * model_err_ubp * ktok / (norm_sq + reg);
             let kappa = prof.kappa_ubp_per_ktok as f64;
-            let clipped_step = if !settled {
+            let clipped_step = if let Some(implied) = reanchor {
+                0.5 * (implied as f64 - kappa)
+            } else if !established {
                 step
             } else {
-                let max_step = (kappa * 0.10).max(1.0);
+                // An integer price rounded up must still respect the cap.
+                let max_step = (kappa * if recovering { 0.35 } else { 0.10 })
+                    .floor()
+                    .max(1.0);
                 step.clamp(-max_step, max_step)
             };
-            let next_k = (kappa + clipped_step).clamp(15.0, 2500.0);
+            let next_k = (kappa + clipped_step)
+                .clamp(MIN_KAPPA_UBP_PER_KTOK as f64, MAX_KAPPA_UBP_PER_KTOK as f64);
             prof.kappa_ubp_per_ktok = next_k.round() as i64;
-            prof.kappa_weight = prof.kappa_weight.saturating_add(1);
+            prof.kappa_weight = prof.kappa_weight.saturating_add(1).min(MAX_KAPPA_WEIGHT);
             let local = prof.by_origin.entry(local_origin.to_owned()).or_default();
             local.kappa_ubp_per_ktok = prof.kappa_ubp_per_ktok;
             local.kappa_weight = prof.kappa_weight;
@@ -986,7 +1124,7 @@ mod tests {
         f.get_or_create("gpt-5", pool).kappa_ubp_per_ktok = 100;
         let usage = HashMap::from([("gpt-5".into(), 300.0)]);
         f.reconcile_causal_window(pool, &usage, 30_000, 1, "local", false);
-        let before = f.profiles["gpt-5"].clone();
+        let mut before = f.profiles["gpt-5"].clone();
         assert_eq!(before.status, "calibrating");
 
         // A 1% drop contains only 0.30% linked usage.
@@ -994,12 +1132,15 @@ mod tests {
         assert_eq!(cloud, 70_000);
         assert!(fit.rejected);
         assert_eq!(f.dirty_windows_rejected, 1);
+        before.solo.last_tick = 2;
+        before.solo.recent_rejected_solo_kappa.push_back(333);
         assert_eq!(f.profiles["gpt-5"], before);
 
         let tiny = HashMap::from([("gpt-5".into(), 0.01)]);
         let (cloud, fit) = f.reconcile_causal_window(pool, &tiny, 100_000, 3, "local", false);
         assert_eq!(cloud, 100_000);
         assert!(fit.models.is_empty());
+        before.solo = SoloEvidence::default();
         assert_eq!(f.profiles["gpt-5"], before);
 
         // Report 0.30% cloud, but project at most 0.15% onto the curve.
@@ -1034,9 +1175,208 @@ mod tests {
         assert!(rollback.rejected);
         assert_eq!(f.dirty_windows_rejected, 1);
         assert_eq!(f.anchor_validation[pool as usize].rejected_windows, 1);
-        assert_eq!(f.profiles, before.profiles);
+        let mut expected = before.profiles.clone();
+        expected.get_mut("settled").unwrap().solo.last_tick = 4;
+        expected
+            .get_mut("settled")
+            .unwrap()
+            .solo
+            .recent_rejected_solo_kappa
+            .push_back(500);
+        assert_eq!(f.profiles, expected);
         rollback.restore(&mut f, pool, "local", 4);
         assert_eq!(f, before);
+    }
+
+    #[test]
+    fn claude_priors_are_pool_or_name_specific() {
+        for (name, pool, expected) in [
+            ("opus", PoolCode::Claude, (8000, 450, 600, 3500)),
+            ("claude-haiku", PoolCode::Gemini, (400, 20, 100, 250)),
+            ("sonnet", PoolCode::Claude, (2000, 100, 250, 850)),
+            ("other", PoolCode::Claude, (2000, 100, 250, 850)),
+            ("ultra", PoolCode::Gemini, (1100, 18, 200, 175)),
+            ("gpt-5", PoolCode::Codex, (450, 9, 150, 95)),
+        ] {
+            let p = ModelFitProfile::from_prior(name, pool);
+            assert_eq!(
+                (
+                    p.prefill_ubp,
+                    p.decode_ubp_per_s,
+                    p.mean_dt_ds,
+                    p.kappa_ubp_per_ktok
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn drifted_step_relaxes_only_for_consistent_clean_solo_errors() {
+        let pool = PoolCode::Claude;
+        for (direction, ktok, expected) in [
+            (-1, 4., 1350),  // sustained underpricing, 35% cap
+            (1, 4., 1100),   // sign reversal, 10% cap
+            (-1, 10., 1100), // possible cloud residual, 10% cap
+        ] {
+            let mut f = ConsensusFitter::default();
+            let p = f.get_or_create("opus", pool);
+            p.status = "drifted".into();
+            p.kappa_ubp_per_ktok = 1000;
+            p.solo.last_solo_direction = direction;
+            let usage = HashMap::from([("opus".to_string(), ktok)]);
+            let drop = (ktok * 3000.) as i64;
+            let (_, rollback) = f.reconcile_causal_window(pool, &usage, drop, 1, "local", false);
+            assert!(!rollback.rejected);
+            assert_eq!(f.profiles["opus"].kappa_ubp_per_ktok, expected);
+        }
+    }
+
+    fn verified_opus() -> ConsensusFitter {
+        let mut f = ConsensusFitter::default();
+        let usage = HashMap::from([("claude-opus".into(), 40.)]);
+        for tick in 1..=3 {
+            f.reconcile_causal_window(PoolCode::Claude, &usage, 140_000, tick, "local", false);
+        }
+        assert_eq!(f.profiles["claude-opus"].status, "verified");
+        f
+    }
+
+    #[test]
+    fn tiny_cloud_bursts_cannot_saturate_into_consistent_reanchor_evidence() {
+        let mut f = verified_opus();
+        let usage = HashMap::from([("claude-opus".into(), 0.02)]);
+        for (tick, drop) in [(4, 80_000), (5, 400_000), (6, 120_000)] {
+            let (_, fit) =
+                f.reconcile_causal_window(PoolCode::Claude, &usage, drop, tick, "local", false);
+            assert!(fit.rejected);
+            let p = &f.profiles["claude-opus"];
+            assert_eq!(p.kappa_ubp_per_ktok, 3500);
+            assert!(p.solo.recent_rejected_solo_kappa.is_empty());
+        }
+        assert_eq!(f.dirty_windows_rejected, 3);
+    }
+
+    #[test]
+    fn established_opus_retains_step_cap_during_calibrating_dip() {
+        let mut f = verified_opus();
+        let usage = HashMap::from([("claude-opus".into(), 1.)]);
+        let mut previous = 3500;
+        for tick in [4, 5] {
+            let (cloud, _) =
+                f.reconcile_causal_window(PoolCode::Claude, &usage, 30_000, tick, "local", false);
+            let p = &f.profiles["claude-opus"];
+            assert!(cloud > 0);
+            if tick == 4 {
+                assert_eq!(p.status, "calibrating");
+            }
+            assert_eq!(p.solo.last_solo_direction, 0);
+            assert!(p.kappa_ubp_per_ktok * 10 <= previous * 11);
+            previous = p.kappa_ubp_per_ktok;
+        }
+    }
+
+    #[test]
+    fn solo_evidence_is_scoped_to_consecutive_windows_and_rolls_back() {
+        let mut f = verified_opus();
+        let name = "claude-opus";
+        let pool = PoolCode::Claude;
+        let usage = HashMap::from([(name.into(), 40.)]);
+        for tick in [4, 5] {
+            f.reconcile_causal_window(pool, &usage, 300_000, tick, "local", false);
+        }
+        f.profiles.get_mut(name).unwrap().solo.last_solo_direction = -1;
+        let before = f.clone();
+        for mixed in [
+            HashMap::new(),
+            HashMap::from([(name.into(), 40.), ("claude-opus-4".into(), 40.)]),
+        ] {
+            let (_, rollback) = f.reconcile_causal_window(pool, &mixed, 280_000, 6, "local", false);
+            assert_eq!(f.profiles[name].solo, SoloEvidence::default());
+            rollback.restore(&mut f, pool, "local", 6);
+            assert_eq!(f, before);
+        }
+        let reset = f.reset_solo_evidence(pool);
+        assert_eq!(f.profiles[name].solo, SoloEvidence::default());
+        reset.restore(&mut f, pool, "local", 6);
+        assert_eq!(f, before);
+        let (_, gap) =
+            f.reconcile_causal_window(pool, &usage, 300_000, 6 + MAX_SOLO_GAP_DS, "local", false);
+        assert!(gap.rejected);
+        assert_eq!(f.profiles[name].solo.last_solo_direction, 0);
+        assert_eq!(f.profiles[name].solo.recent_rejected_solo_kappa.len(), 1);
+        let p = f.profiles.get_mut(name).unwrap();
+        assert!(p.merge_origin_crdt(
+            "peer",
+            OriginFitStats {
+                step_count: 1,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(p.solo, SoloEvidence::default());
+    }
+
+    #[test]
+    fn noisy_solo_bursts_do_not_reprice_a_verified_model() {
+        let pool = PoolCode::Claude;
+        let mut f = ConsensusFitter::default();
+        let name = "claude-opus";
+        let usage = HashMap::from([(name.into(), 40.)]);
+        for tick in 1..=3 {
+            f.reconcile_causal_window(pool, &usage, 140_000, tick, "local", false);
+        }
+        assert_eq!(f.profiles[name].status, "verified");
+        for (tick, drop) in [(4, 300_000), (5, 700_000), (6, 310_000), (7, 320_000)] {
+            let (_, rollback) = f.reconcile_causal_window(pool, &usage, drop, tick, "local", false);
+            assert!(rollback.rejected);
+            let p = &f.profiles[name];
+            assert_eq!(p.oos_windows, 3);
+            assert_eq!(p.kappa_ubp_per_ktok, 3500);
+            assert!(p.solo.recent_rejected_solo_kappa.len() <= 3);
+        }
+        f.reconcile_causal_window(pool, &usage, 140_000, 8, "local", false);
+        assert!(f.profiles[name].solo.recent_rejected_solo_kappa.is_empty());
+        let (_, rollback) = f.reconcile_causal_window(pool, &usage, 310_000, 9, "local", false);
+        assert!(rollback.rejected);
+    }
+
+    #[test]
+    fn repeated_opus_mismatch_reanchors_and_rolls_back_exactly() {
+        let pool = PoolCode::Claude;
+        let name = "claude-opus";
+        for initial in [175, 1940] {
+            let mut f = ConsensusFitter::default();
+            let p = f.get_or_create(name, pool);
+            p.kappa_ubp_per_ktok = initial;
+            if initial == 1940 {
+                p.status = "drifted".into();
+                p.clean_solo_windows = 3;
+                p.oos_recent_rel_err_permille = VecDeque::from([515; 3]);
+            }
+            let usage = HashMap::from([(name.into(), 40.)]);
+            let run = |f: &mut ConsensusFitter, tick| {
+                f.reconcile_causal_window(pool, &usage, 160_000, tick, "local", false)
+            };
+            for tick in 1..=3 {
+                let before = f.clone();
+                let (_, rollback) = run(&mut f, tick);
+                assert_eq!(rollback.rejected, tick < 3);
+                rollback.restore(&mut f, pool, "local", tick);
+                assert_eq!(f, before);
+                run(&mut f, tick);
+            }
+            let p = &f.profiles[name];
+            assert_eq!(p.kappa_ubp_per_ktok, (initial + 4001) / 2);
+            assert!(p.solo.recent_rejected_solo_kappa.is_empty());
+            assert_eq!(p.oos_windows, 1);
+            assert_eq!(f.dirty_windows_rejected, 2);
+            for tick in 4..=35 {
+                run(&mut f, tick);
+            }
+            let p = &f.profiles[name];
+            assert!((p.kappa_ubp_per_ktok - 4000).abs() <= 5, "{p:?}");
+            assert_eq!(p.status, "verified");
+        }
     }
 
     #[test]

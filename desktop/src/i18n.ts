@@ -101,6 +101,8 @@ export interface I18nDict {
   rolesLabel: string;
   defaultProxy: string;
   anchorLeaseSec: string;
+  claudeAutoStart: string;
+  cyclePing: Record<"on" | "off" | "disabled" | "armed" | "pending" | "running" | "attempted" | "failed" | "interrupted", string>;
   linksLabel: string;
   addLink: string;
   noLinks: string;
@@ -288,6 +290,11 @@ const ZH: I18nDict = {
   rolesLabel: "节点角色",
   defaultProxy: "默认代理",
   anchorLeaseSec: "锚点租约 (秒)",
+  claudeAutoStart: "Claude 100% 唤醒周期",
+  cyclePing: {
+    on: "开", off: "关", disabled: "已禁用", armed: "待命",
+    pending: "等待中", running: "运行中", attempted: "已执行", failed: "失败", interrupted: "中断",
+  },
   linksLabel: "链路矩阵",
   addLink: "新增链路",
   noLinks: "暂无链路",
@@ -490,6 +497,11 @@ const EN: I18nDict = {
   rolesLabel: "ROLES",
   defaultProxy: "DEFAULT PROXY",
   anchorLeaseSec: "ANCHOR LEASE (S)",
+  claudeAutoStart: "Claude Cycle Auto-Start",
+  cyclePing: {
+    on: "ON", off: "OFF", disabled: "Disabled", armed: "Armed",
+    pending: "Pending", running: "Running", attempted: "Attempted", failed: "Failed", interrupted: "Interrupted",
+  },
   linksLabel: "LINKS",
   addLink: "ADD LINK",
   noLinks: "NO LINKS",

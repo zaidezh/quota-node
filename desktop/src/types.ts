@@ -145,6 +145,7 @@ export interface BucketDebitEvent {
   shortName?: string;
   bp: number;
   dur: number;
+  unlinked?: boolean;
 }
 
 export interface HistoryBundle {
@@ -272,6 +273,7 @@ export interface NodeTelemetryPayload {
     mesh_ws_bind: string;
     default_proxy: string;
     anchor_lease_sec: number;
+    claude_auto_start_cycle?: boolean;
     version: string;
     os: string;
     arch: string;
@@ -325,6 +327,14 @@ export interface NodeTelemetryPayload {
     archive_compression_ratio?: number | null;
   };
   probe: {
+    claude_cycle_ping?: {
+      enabled: boolean;
+      state: "disabled" | "armed" | "pending" | "running" | "attempted";
+      last_attempt_ts: number | null;
+      last_model: string | null;
+      last_outcome: string | null;
+      last_seen_active_reset_ts: number;
+    };
     mode: string;
     watched_dirs: string[];
     kernel_fs_events: number;

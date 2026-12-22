@@ -343,7 +343,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     };
     const upsert = (model: string, rawPool?: string, autoShort?: string, observed = true) => {
       const key = model.trim();
-      if (!key) return;
+      if (!key || key === "__unlinked__") return;
       const prev = map.get(key);
       const pool = prev && prev.pool !== "CUSTOM" ? prev.pool : inferPool(rawPool, key);
       const bestShort =
@@ -366,6 +366,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       upsert(fl.model, fl.channel, undefined, true);
     }
     for (const ev of history?.bucketEvents ?? []) {
+      if (ev.unlinked || ev.model === "__unlinked__") continue;
       upsert(ev.model, ev.pool, undefined, true);
     }
     for (const [key, val] of Object.entries(aliasMapDraft)) {
@@ -495,6 +496,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     roles?: NodeRole[];
     default_proxy?: string;
     anchor_lease_sec?: number;
+    claude_auto_start_cycle?: boolean;
   }) => {
     try {
       const data = await invoke<NodeTelemetryPayload>("node_api_request", {

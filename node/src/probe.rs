@@ -4,7 +4,7 @@
 
 use crate::codec::PoolCode;
 use crate::config::NodeRole;
-use crate::state::{ActiveFlight, NodeState};
+use crate::state::{ActiveFlight, ClaudePingState, NodeState, PingPhase};
 use crate::storage::AnchorRecord;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
@@ -703,7 +703,10 @@ async fn probe_worker(
             if applied.is_some() {
                 enabled_since = now_unix();
             }
-            official.abort_all();
+            // Wait for the old command (including kill-on-drop) before the
+            // new generation starts probing or acknowledges readiness.
+            official.shutdown().await;
+            state.write().await.cancel_ping();
             sweep_count = 0;
             cursors.clear();
             active_files.clear();
@@ -956,11 +959,16 @@ async fn probe_worker(
                 schedule.take_due(&st, Instant::now(), now, has_active_agy, forced_refresh)
             };
             if agy_due {
-                official.spawn(run_agy_anchor_probe(
-                    state.clone(),
-                    forced_refresh,
-                    generation,
-                ));
+                // The usage task owns the optional ping, so it stays in the
+                // generation's JoinSet even when individually cancelled.
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let shared = state.clone();
+                let handle = official.spawn(async move {
+                    if let Ok(handle) = rx.await {
+                        run_agy_anchor_probe(shared, forced_refresh, generation, handle).await;
+                    }
+                });
+                let _ = tx.send(handle);
             }
             if codex_due {
                 official.spawn(run_codex_anchor_probe(
@@ -1297,14 +1305,15 @@ fn parse_agy_lines(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if in_u.saturating_add(ca).saturating_add(ou) > 0 {
-                let eout = ou as f64 + 0.16 * in_u as f64 + 0.02 * ca as f64;
-                let pre_eout = 0.16 * in_u as f64 + 0.02 * ca as f64;
+                let pool = PoolCode::from_channel_and_model("agy", &cur.model);
+                let input_weight = if pool == PoolCode::Claude { 0.25 } else { 0.16 };
+                let pre_eout = input_weight * in_u as f64 + 0.02 * ca as f64;
+                let eout = ou as f64 + pre_eout;
                 let share_pm = ((pre_eout / eout.max(1.0)) * 1000.0).round() as i64;
                 // Antigravity stamps created_at at step start and flushes PLANNER_RESPONSE
                 // on completion. Live tail lag approximates generation time. Cap stale replays.
                 let dt = (now_u - ev_t).clamp(1.5, 120.0);
                 cur.prev_step_ts = ev_t;
-                let pool = PoolCode::from_channel_and_model("agy", &cur.model);
                 let checkout_ts = if live_single_pr && now_u >= ev_t && (now_u - ev_t) <= 1200.0 {
                     now_u
                 } else {
@@ -1369,7 +1378,7 @@ async fn run_codex_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, gen
 }
 
 #[cfg(windows)]
-fn spawn_codex_in_job(
+fn spawn_in_job(
     cmd: &mut tokio::process::Command,
 ) -> Option<(tokio::process::Child, std::os::windows::io::OwnedHandle)> {
     use std::mem::size_of;
@@ -1471,7 +1480,7 @@ async fn read_codex_limits(exe: &Path) -> Option<Value> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    let (mut child, _job) = spawn_codex_in_job(&mut cmd)?;
+    let (mut child, _job) = spawn_in_job(&mut cmd)?;
     #[cfg(not(windows))]
     let mut child = cmd.kill_on_drop(true).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
@@ -1548,14 +1557,336 @@ async fn apply_codex_official_result(
     }
 }
 
-async fn run_agy_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, generation: u64) {
+const FALLBACK_CLAUDE_MODEL: &str = "claude-sonnet-5-5-low";
+
+pub(crate) fn valid_claude_model(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && id
+            .split(['.', '_', '-'])
+            .any(|part| part.eq_ignore_ascii_case("claude"))
+}
+
+fn pick_cheapest_claude_model(models: &[String]) -> String {
+    models
+        .iter()
+        .filter_map(|model| {
+            if !valid_claude_model(model) {
+                return None;
+            }
+            let low = model.to_ascii_lowercase();
+            let tier = if low.contains("haiku") {
+                0
+            } else if low.contains("sonnet") {
+                1
+            } else if low.contains("opus") {
+                2
+            } else {
+                3
+            };
+            let effort = match low.rsplit_once('-').map(|(_, suffix)| suffix) {
+                Some("none") => 0,
+                Some("low") => 1,
+                Some("medium") => 2,
+                Some("high") => 4,
+                Some("xhigh" | "max") => 5,
+                _ => 3,
+            };
+            Some((tier, effort, model))
+        })
+        .min()
+        .map(|(_, _, model)| model.clone())
+        .unwrap_or_else(|| FALLBACK_CLAUDE_MODEL.into())
+}
+
+async fn ping_command(
+    exe: &Path,
+    sandbox: &Path,
+    args: &[&str],
+    capture: bool,
+    seconds: u64,
+    request: &ClaudePing,
+    state: &RwLock<NodeState>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.current_dir(sandbox)
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    // Serialize the final idle check and spawn with activity/config writes.
+    let lock = state.read().await;
+    if lock.ping_phase != PingPhase::Running || !request.still_idle(&lock, now_unix()) {
+        return Err("conditions changed");
+    }
+    #[cfg(windows)]
+    let (mut child, _job) = spawn_in_job(&mut cmd).ok_or("spawn failed")?;
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn().map_err(|_| "spawn failed")?;
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        let mut output = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(MAX_LINE as u64 + 1)
+                .read_to_end(&mut output)
+                .await
+                .map_err(|_| "read failed")?;
+            if output.len() > MAX_LINE {
+                return Err("output too large");
+            }
+        }
+        if !child.wait().await.map_err(|_| "wait failed")?.success() {
+            return Err("unsuccessful exit");
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| "timeout")?
+}
+
+fn strip_csi(line: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next()? != '[' {
+                return None;
+            }
+        } else if c != '\u{9b}' {
+            clean.push(c);
+            continue;
+        }
+        while chars.next_if(|c| ('0'..='?').contains(c)).is_some() {}
+        while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+        if !('@'..='~').contains(&chars.next()?) {
+            return None;
+        }
+    }
+    Some(clean)
+}
+
+fn model_from_listing(output: &[u8]) -> String {
+    let models: Vec<_> = String::from_utf8_lossy(output)
+        .lines()
+        .filter_map(strip_csi)
+        .filter_map(|line| {
+            line.trim_start_matches([' ', '\t'])
+                .split([' ', '\t'])
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+    pick_cheapest_claude_model(&models)
+}
+
+/// A newer idle poll is harmless. Any intervening Claude work invalidates
+/// this request even if its flight has expired and its debit has settled.
+#[derive(Clone, Copy)]
+struct ClaudePing {
+    generation: u64,
+    revision: u64,
+    expected_rev: u64,
+    request_id: u64,
+    delay: u64,
+}
+
+impl ClaudePing {
+    fn still_idle(&self, st: &NodeState, now: f64) -> bool {
+        let gauge = &st.pools[PoolCode::Claude as usize];
+        probe_enabled(st, self.generation)
+            && st.config.claude_auto_start_cycle
+            && st.config_revision == self.revision
+            && st.store.writable()
+            && st.ping_request_id == self.request_id
+            && st.claude_activity_rev == self.expected_rev
+            && !st.has_pending_claude_debit()
+            && gauge.rem_pct.is_some_and(|p| p >= 99.99)
+            && gauge.last_anchor_origin == st.config.node_id
+            && gauge.last_anchor_rem_pct.is_some_and(|p| p >= 99.99)
+            && gauge.reset_time.as_deref().is_none_or(str::is_empty)
+            && gauge.reset_ts_sec == 0
+            && gauge.window_5h_pct.is_none_or(|p| p >= 99.99)
+            && st.claude_ping.last_seen_active_reset_ts as f64 <= now
+            && !st.local_flights.iter().any(|f| f.pool == PoolCode::Claude)
+            && !st
+                .remote_flights
+                .values()
+                .flatten()
+                .any(|f| f.pool == PoolCode::Claude && now - f.last_seen <= 90.)
+    }
+
+    fn eligible(&self, st: &NodeState, now: f64) -> bool {
+        let latch = &st.claude_ping;
+        self.still_idle(st, now)
+            && latch.armed
+            && (latch.attempted_at <= 0. || now - latch.attempted_at >= 12. * 3600.)
+    }
+
+    fn schedule(st: &mut NodeState, generation: u64, now: f64) -> Option<Self> {
+        let delay = if st.config.links.iter().any(|l| l.enabled) {
+            10 + u64::from(blake3::hash(st.config.node_id.as_bytes()).as_bytes()[1] % 16)
+        } else {
+            0
+        };
+        let request = Self {
+            generation,
+            revision: st.config_revision,
+            expected_rev: st.claude_activity_rev,
+            request_id: st.ping_request_id,
+            delay,
+        };
+        if st.ping_phase != PingPhase::Idle || !request.eligible(st, now) {
+            return None;
+        }
+        st.ping_request_id = st.ping_request_id.checked_add(1)?;
+        st.ping_phase = PingPhase::Pending;
+        Some(Self {
+            request_id: st.ping_request_id,
+            ..request
+        })
+    }
+
+    fn claim(&self, st: &mut NodeState, now: f64) -> bool {
+        if self.request_id != st.ping_request_id || st.ping_phase != PingPhase::Pending {
+            return false;
+        }
+        if !self.eligible(st, now) {
+            st.clear_ping(self.request_id);
+            return false;
+        }
+        let next = ClaudePingState {
+            armed: false,
+            attempted_at: now,
+            last_model: None,
+            last_outcome: Some("starting".into()),
+            last_seen_active_reset_ts: st.claude_ping.last_seen_active_reset_ts,
+        };
+        if st.save_ping(next).is_err() {
+            st.clear_ping(self.request_id);
+            eprintln!("Claude cycle start skipped: could not persist attempt");
+            return false;
+        }
+        st.ping_phase = PingPhase::Running;
+        true
+    }
+
+    async fn run(self, state: &RwLock<NodeState>, exe: &Path) -> bool {
+        if self.delay > 0 {
+            tokio::time::sleep(Duration::from_secs(self.delay)).await;
+        }
+        let sandbox = {
+            let mut st = state.write().await;
+            if !self.claim(&mut st, now_unix()) {
+                return false;
+            }
+            st.store.archive_dir.with_file_name("ping_sandbox")
+        };
+        let mut model = FALLBACK_CLAUDE_MODEL.to_owned();
+        let result = self.invoke(state, exe, &sandbox, &mut model).await;
+        let mut st = state.write().await;
+        self.complete(&mut st, model, result)
+    }
+
+    fn complete(
+        &self,
+        st: &mut NodeState,
+        model: String,
+        result: Result<(), &'static str>,
+    ) -> bool {
+        let outcome = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(reason) => format!("err: {reason}"),
+        };
+        if st.ping_phase != PingPhase::Running || !st.clear_ping(self.request_id) {
+            return false;
+        }
+        // Do not overwrite an explicit off/on re-arm during the command.
+        if st.claude_ping.attempted_at > 0. {
+            let next = ClaudePingState {
+                // A reset observed during execution may already have rearmed it.
+                last_model: valid_claude_model(&model).then_some(model),
+                last_outcome: Some(outcome),
+                ..st.claude_ping.clone()
+            };
+            if st.save_ping(next.clone()).is_err() {
+                // Disk still holds the consumed write-ahead record.
+                st.claude_ping = next;
+                eprintln!("Could not persist Claude cycle outcome");
+            }
+        }
+        result.is_ok()
+    }
+
+    async fn invoke(
+        &self,
+        state: &RwLock<NodeState>,
+        exe: &Path,
+        sandbox: &Path,
+        model: &mut String,
+    ) -> Result<(), &'static str> {
+        fs::create_dir_all(sandbox).map_err(|_| "sandbox unavailable")?;
+        if sandbox.is_symlink()
+            || fs::read_dir(sandbox)
+                .map_err(|_| "sandbox unavailable")?
+                .next()
+                .is_some()
+        {
+            return Err("sandbox not empty");
+        }
+        if let Ok(output) = ping_command(exe, sandbox, &["models"], true, 10, self, state).await {
+            *model = model_from_listing(&output);
+        }
+        if !valid_claude_model(model) {
+            return Err("invalid model");
+        }
+        ping_command(
+            exe,
+            sandbox,
+            &[
+                "-p",
+                ".",
+                "--model",
+                model,
+                "--effort",
+                "low",
+                "--disable-slash-commands",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "30s",
+            ],
+            false,
+            45,
+            self,
+            state,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+async fn run_agy_anchor_probe(
+    state: Arc<RwLock<NodeState>>,
+    forced: bool,
+    generation: u64,
+    handle: tokio::task::AbortHandle,
+) {
     let Some(exe) =
         official_probe_binary(&state, find_agy_binary(), AGY_POOLS, forced, generation).await
     else {
         return;
     };
 
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::new(&exe);
     cmd.kill_on_drop(true)
         .args(["usage", "--json"])
         .stdin(Stdio::null())
@@ -1577,7 +1908,19 @@ async fn run_agy_anchor_probe(state: Arc<RwLock<NodeState>>, forced: bool, gener
     let Ok(root) = serde_json::from_slice::<Value>(&output.stdout) else {
         return;
     };
-    apply_official_result(&state, generation, started_at, &root).await;
+    if let Some(ping) = apply_official_result(&state, generation, started_at, &root).await {
+        {
+            let mut st = state.write().await;
+            if st.ping_request_id != ping.request_id || st.ping_phase != PingPhase::Pending {
+                return;
+            }
+            st.ping_task = Some((ping.request_id, handle.clone()));
+        }
+        if ping.run(&state, &exe).await {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Box::pin(run_agy_anchor_probe(state, true, generation, handle)).await;
+        }
+    }
 }
 
 async fn apply_official_result(
@@ -1585,20 +1928,18 @@ async fn apply_official_result(
     generation: u64,
     started_at: f64,
     root: &Value,
-) {
+) -> Option<ClaudePing> {
     let groups = root
         .get("command")
         .and_then(|c| c.get("data"))
         .and_then(|d| d.get("groups"))
-        .and_then(|g| g.as_array());
-    let Some(groups) = groups else {
-        return;
-    };
+        .and_then(|g| g.as_array())?;
 
     let mut gem_w: Option<(f64, Option<String>, i64)> = None;
     let mut gem_5h: Option<f64> = None;
     let mut cld_w: Option<(f64, Option<String>, i64)> = None;
     let mut cld_5h: Option<f64> = None;
+    let mut idle_claude = true;
 
     for grp in groups {
         if let Some(buckets) = grp.get("buckets").and_then(|b| b.as_array()) {
@@ -1616,7 +1957,16 @@ async fn apply_official_result(
                     .as_deref()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|d| d.timestamp())
+                    .or_else(|| b.get("reset_ts_sec").and_then(Value::as_i64))
                     .unwrap_or(0);
+                if matches!(bid, "3p-5h" | "3p-weekly") {
+                    idle_claude &= rem.is_some_and(|pct| pct >= 99.99)
+                        && rt_sec == 0
+                        && b.get("reset_ts_sec")
+                            .is_none_or(|v| v.is_null() || v.as_i64() == Some(0))
+                        && b.get("reset_time")
+                            .is_none_or(|v| v.is_null() || v.as_str() == Some(""));
+                }
                 if let Some(pct) = rem {
                     match bid {
                         "gemini-weekly" => gem_w = Some((pct, rt_str, rt_sec)),
@@ -1632,10 +1982,16 @@ async fn apply_official_result(
 
     let mut st = state.write().await;
     if !probe_enabled(&st, generation) {
-        return;
+        return None;
     }
     let now = now_unix();
+    // Five-hour reset metadata is not represented by the weekly gauge.
+    // Malformed metadata must also invalidate an already pending request.
+    if !idle_claude {
+        st.note_claude_activity();
+    }
     let mut usable = false;
+    let mut fresh_claude = false;
     for (pool, weekly, window_5h_pct) in [
         (PoolCode::Gemini, gem_w, gem_5h),
         (PoolCode::Claude, cld_w, cld_5h),
@@ -1648,7 +2004,7 @@ async fn apply_official_result(
         }
         usable = true;
         let origin_node = st.config.node_id.clone();
-        st.record_anchor(
+        let accepted = st.record_anchor(
             AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
@@ -1667,9 +2023,15 @@ async fn apply_official_result(
             true,
             true,
         );
+        fresh_claude |= accepted && pool == PoolCode::Claude;
     }
     // Count one usable weekly response per command, even when AGY serves both pools.
     st.probe_metrics.official_probes_run += u64::from(usable);
+    if fresh_claude && idle_claude && st.config.claude_auto_start_cycle {
+        ClaudePing::schedule(&mut st, generation, now)
+    } else {
+        None
+    }
 }
 
 fn agy_flight_id(path: &std::path::Path) -> String {
@@ -1680,6 +2042,461 @@ fn agy_flight_id(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_usage() -> Value {
+        serde_json::json!({"command":{"data":{"groups":[{"buckets":[
+            {"id":"3p-weekly","remaining_fraction":1.0,"reset_time":null},
+            {"id":"3p-5h","remaining_fraction":1.0,"reset_time":""}
+        ]}]}}})
+    }
+
+    #[test]
+    fn cheapest_claude_prefers_tier_then_effort_then_name() {
+        assert_eq!(pick_cheapest_claude_model(&[]), FALLBACK_CLAUDE_MODEL);
+        assert_eq!(
+            model_from_listing(b"MODEL  NAME\nother  claude-haiku\n"),
+            FALLBACK_CLAUDE_MODEL
+        );
+        assert_eq!(model_from_listing(b"ID\nclaude-opus-low\nclaude-sonnet-medium\nclaude-sonnet-low\tlow\n Claude-Haiku-max   haiku"), "Claude-Haiku-max");
+        assert_eq!(
+            model_from_listing(
+                b"claude-sonnet-medium\nclaude-sonnet-b-low\nclaude-sonnet-a-low\nclaude-opus-none"
+            ),
+            "claude-sonnet-a-low"
+        );
+        for pair in ["none", "low", "medium", "", "high", "xhigh"].windows(2) {
+            let name = |s: &str| {
+                if s.is_empty() {
+                    "claude-opus".to_owned()
+                } else {
+                    format!("claude-opus-{s}")
+                }
+            };
+            assert_eq!(
+                pick_cheapest_claude_model(&[name(pair[1]), name(pair[0])]),
+                name(pair[0])
+            );
+        }
+    }
+
+    #[test]
+    fn claude_listing_strips_colors_and_rejects_invalid_identifiers() {
+        assert_eq!(
+            model_from_listing(b"\x1b[1;32mclaude-haiku-low\x1b[0m  Haiku"),
+            "claude-haiku-low"
+        );
+        for bad in [
+            "-claude-haiku",
+            "notclaude-haiku",
+            "claude-haiku&",
+            "claude-\x01haiku",
+            "claude-haiku/low",
+            "claude-haiku\x1b[",
+            "claude-中文",
+            &format!("claude-{}", "a".repeat(58)),
+        ] {
+            assert_eq!(
+                model_from_listing(bad.as_bytes()),
+                FALLBACK_CLAUDE_MODEL,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_claude_ping_state_boots_disarmed() {
+        let dir = crate::regression::TestDir::new();
+        for enabled in [true, false] {
+            fs::write(dir.0.join("claude_ping_state.json"), b"{").unwrap();
+            let mut st = NodeState::new(
+                crate::config::NodeConfig {
+                    claude_auto_start_cycle: enabled,
+                    ..Default::default()
+                },
+                crate::storage::AppendOnlyStore::open(&dir.0, 1000., true).unwrap(),
+                1000.,
+            );
+            st.recover().unwrap();
+            assert!(!st.claude_ping.armed);
+            assert_eq!(
+                st.claude_ping.last_outcome.as_deref(),
+                enabled.then_some("err: corrupt ping state")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_ping_needs_fresh_idle_weekly_and_short_windows() {
+        use serde_json::json;
+        let dir = crate::regression::TestDir::new();
+        for (index, field, invalid) in [
+            (0, "remaining_fraction", json!(0.999)),
+            (0, "reset_time", json!("invalid")),
+            (0, "reset_ts_sec", json!(123)),
+            (0, "reset_ts_sec", json!(0.0)),
+            (1, "reset_ts_sec", json!("0")),
+            (0, "reset_time", json!(false)),
+            (1, "reset_time", json!({})),
+            (1, "remaining_fraction", Value::Null),
+            (1, "remaining_fraction", json!(0.9)),
+            (1, "reset_time", json!("2099-01-01T00:00:00Z")),
+        ] {
+            let state = RwLock::new(dir.boot());
+            state.write().await.config.claude_auto_start_cycle = true;
+            let mut root = idle_usage();
+            root["command"]["data"]["groups"][0]["buckets"][index][field] = invalid;
+            assert!(apply_official_result(&state, 1, now_unix(), &root)
+                .await
+                .is_none());
+            assert_eq!(state.read().await.ping_phase, PingPhase::Idle);
+        }
+        let state = RwLock::new(dir.boot());
+        assert!(apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .is_none());
+        state.write().await.config.claude_auto_start_cycle = true;
+        assert!(apply_official_result(&state, 1, 0., &idle_usage())
+            .await
+            .is_none());
+        assert!(apply_official_result(&state, 2, now_unix(), &idle_usage())
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn claude_ping_rechecks_peer_flights_config_and_reset_after_jitter() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        st.config.links.push(Default::default());
+        let state = RwLock::new(st);
+        let request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        let mut st = state.write().await;
+        let now = st.pools[PoolCode::Claude as usize].last_anchor_ts;
+        assert!((10..=25).contains(&request.delay));
+        assert!(ClaudePing::schedule(&mut st, 1, now).is_none());
+        let flight = ActiveFlight {
+            pool: PoolCode::Claude,
+            model: "claude".into(),
+            channel: "agy".into(),
+            last_seen: now - 90.,
+            started_at: now - 90.,
+            inferring: true,
+            incarnation: 1,
+            flight_id: "1".into(),
+            origin_node: "peer".into(),
+            is_local: false,
+        };
+        st.remote_flights
+            .insert("peer".into(), vec![flight.clone()]);
+        assert!(!request.claim(&mut st, now));
+        assert!(request.eligible(&st, now + 0.1));
+        st.remote_flights.clear();
+        st.local_flights.push(flight);
+        assert!(ClaudePing::schedule(&mut st, 1, now).is_none());
+        st.local_flights.clear();
+        let next = ClaudePing::schedule(&mut st, 1, now).unwrap();
+        assert_eq!(request.delay, next.delay);
+        let config = st.config.clone();
+        st.replace_config(config);
+        assert!(!next.claim(&mut st, now));
+        let next = ClaudePing::schedule(&mut st, 1, now).unwrap();
+        let mut peer = st.persisted_anchors.last().unwrap().clone();
+        peer.origin_node = "peer".into();
+        peer.source_version = Some((1, 1));
+        peer.ts_sec += 1.;
+        peer.event_ordinal = 0;
+        peer.reset_ts_sec = now as i64 + 3600;
+        assert!(st.record_anchor(peer, false, true));
+        assert!(!next.claim(&mut st, now + 15.));
+        assert_eq!(st.claude_ping.attempted_at, 0.);
+        assert_eq!(st.ping_phase, PingPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn transient_legacy_and_heartbeat_claude_flights_cancel_pending_pings() {
+        use crate::codec::WirePayload;
+        use crate::mesh::ingest_legacy_json_frame;
+        use crate::regression::envelope;
+
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = Arc::new(RwLock::new(st));
+        let now = now_unix();
+        let request = apply_official_result(&state, 1, now, &idle_usage())
+            .await
+            .unwrap();
+        ingest_legacy_json_frame(&state, r#"{"id":"peer","fl":[["l","claude"]]}"#, "test").await;
+        assert_eq!(
+            state.read().await.remote_flights["peer"][0].pool,
+            PoolCode::Claude
+        );
+        ingest_legacy_json_frame(&state, r#"{"id":"peer","fl":[]}"#, "test").await;
+        let mut st = state.write().await;
+        assert!(st.remote_flights["peer"].is_empty());
+        assert!(!request.claim(&mut st, now + 1.));
+
+        let flights = WirePayload::FlightDelta {
+            flights: vec![(PoolCode::Claude, 1, "claude".into(), 10000, true)],
+        };
+        assert!(st.ingest_remote_envelope(&envelope(1, flights), now));
+        let request = ClaudePing::schedule(&mut st, 1, now + 91.).unwrap();
+        let heartbeat = |seq, active_flights| {
+            envelope(
+                seq,
+                WirePayload::Heartbeat {
+                    active_flights,
+                    mode_code: 0,
+                    echo_seq: 0,
+                },
+            )
+        };
+        assert!(st.ingest_remote_envelope(&heartbeat(2, 1), now + 92.));
+        assert_eq!(st.remote_flights["remote"][0].last_seen, now + 92.);
+        assert!(st.ingest_remote_envelope(&heartbeat(3, 0), now + 93.));
+        assert!(!st.remote_flights.contains_key("remote"));
+        assert!(!request.claim(&mut st, now + 94.));
+        assert_eq!(st.claude_ping.attempted_at, 0.);
+        assert_eq!(st.ping_phase, PingPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn claude_ping_cancels_after_real_debit_and_expired_flight_during_jitter() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        st.config.links.push(Default::default());
+        let state = RwLock::new(st);
+        let mut request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        assert!(request.delay >= 10);
+        {
+            let mut st = state.write().await;
+            let mut idle = st.persisted_anchors.last().unwrap().clone();
+            let t = idle.ts_sec + 1.;
+            st.update_local_flights(
+                t,
+                vec![ActiveFlight {
+                    pool: PoolCode::Claude,
+                    model: "claude-opus".into(),
+                    channel: "agy".into(),
+                    last_seen: t,
+                    started_at: t,
+                    inferring: true,
+                    incarnation: 1,
+                    flight_id: "local:1".into(),
+                    origin_node: "local".into(),
+                    is_local: true,
+                }],
+            );
+            let rev = st.claude_activity_rev;
+            st.record_local_debit(t, PoolCode::Claude, "claude-opus", 1000, 1., 500);
+            assert!(st.claude_activity_rev > rev && st.has_pending_claude_debit());
+            st.update_local_flights(t + 3., vec![]);
+            // A newer poll settles the debit too. Only the activity revision
+            // still distinguishes this case from a continuously idle account.
+            idle.ts_sec = t + 4.;
+            idle.event_ordinal = 0;
+            assert!(st.record_anchor(idle, true, true));
+            assert!(!st.has_pending_claude_debit());
+            assert_eq!(st.pools[PoolCode::Claude as usize].rem_pct, Some(100.));
+        }
+        request.delay = 0; // Resume at the end of jitter without sleeping.
+        assert!(!request.run(&state, &dir.0.join("unused-agy")).await);
+        assert!(!dir.0.join("ping_sandbox").exists());
+        let st = state.read().await;
+        assert_eq!(st.claude_ping.attempted_at, 0.);
+        assert_eq!(st.ping_phase, PingPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn claude_ping_survives_idle_repoll_but_cancellation_is_request_scoped() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = RwLock::new(st);
+        let request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        let mut st = state.write().await;
+        let mut idle = st.persisted_anchors.last().unwrap().clone();
+        idle.ts_sec += 1.;
+        idle.event_ordinal = 0;
+        assert!(st.record_anchor(idle, true, true));
+        assert!(request.eligible(&st, now_unix()));
+        for running in [false, true] {
+            let active = if running {
+                ClaudePing::schedule(&mut st, 1, now_unix()).unwrap()
+            } else {
+                request
+            };
+            let task = tokio::spawn(std::future::pending::<()>());
+            st.ping_task = Some((active.request_id, task.abort_handle()));
+            if running {
+                assert!(!request.claim(&mut st, now_unix()));
+                assert_eq!(st.ping_phase, PingPhase::Pending);
+                assert!(active.claim(&mut st, now_unix()));
+            }
+            let mut config = st.config.clone();
+            config.claude_auto_start_cycle = false;
+            st.replace_config(config);
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(st.ping_phase, PingPhase::Idle);
+            st.config.claude_auto_start_cycle = true;
+        }
+        assert_eq!(st.claude_ping.last_outcome.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn claude_ping_completion_preserves_an_intervening_cycle() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = RwLock::new(st);
+        let request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        let mut st = state.into_inner();
+        assert!(request.claim(&mut st, now_unix()));
+        let mut active = st.persisted_anchors.last().unwrap().clone();
+        active.ts_sec += 1.;
+        active.event_ordinal = 0;
+        active.reset_ts_sec = active.ts_sec as i64 + 3600;
+        assert!(st.record_anchor(active, true, true));
+        assert!(st.claude_ping.armed);
+        assert!(request.complete(&mut st, FALLBACK_CLAUDE_MODEL.into(), Ok(())));
+        assert!(st.claude_ping.armed);
+        drop(st);
+        let restored = dir.boot();
+        assert!(restored.claude_ping.armed);
+        assert_eq!(restored.claude_ping.last_outcome.as_deref(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn claude_ping_requires_durable_claim_and_replay_cannot_run_or_retry_it() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = RwLock::new(st);
+        let mut root = idle_usage();
+        root["command"]["data"]["groups"][0]["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let request = apply_official_result(&state, 1, now_unix(), &root)
+            .await
+            .unwrap();
+        assert_eq!(request.delay, 0);
+        let mut st = state.into_inner();
+        let now = st.pools[PoolCode::Claude as usize].last_anchor_ts;
+        let tmp = dir.0.join("claude_ping_state.json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(!request.claim(&mut st, now));
+        assert!(st.claude_ping.armed);
+        fs::remove_dir(tmp).unwrap();
+        let request = ClaudePing::schedule(&mut st, 1, now).unwrap();
+        assert!(request.claim(&mut st, now));
+        assert!(!request.claim(&mut st, now));
+        st.store.flush_wal().unwrap();
+        let config = st.config.clone();
+        drop(st);
+        // Simulate a crash after the write-ahead claim, before completion.
+        let mut st = NodeState::new(
+            config,
+            crate::storage::AppendOnlyStore::open(&dir.0, now, true).unwrap(),
+            now,
+        );
+        st.recover().unwrap();
+        assert_eq!(st.claude_ping.last_outcome.as_deref(), Some("interrupted"));
+        assert_eq!(st.ping_phase, PingPhase::Idle);
+        assert!(!st.claude_ping.armed);
+        assert_eq!(st.persisted_anchors.len(), 1);
+        assert!(!request.eligible(&st, now + 86400.));
+        assert!(!dir.0.join("ping_sandbox").exists());
+    }
+
+    #[tokio::test]
+    async fn claude_ping_failure_stays_consumed_until_next_cycle_and_cooldown() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = RwLock::new(st);
+        let request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        assert!(!request.run(&state, &dir.0.join("absent-agy")).await);
+        let consumed = state.read().await.claude_ping.clone();
+        assert!(consumed
+            .last_outcome
+            .as_deref()
+            .unwrap()
+            .starts_with("err:"));
+        assert_eq!(consumed.last_model.as_deref(), Some(FALLBACK_CLAUDE_MODEL));
+        assert!(!consumed.armed);
+        state.write().await.store.flush_wal().unwrap();
+        drop(state);
+
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        assert_eq!(st.claude_ping, consumed);
+        let now = consumed.attempted_at;
+        assert!(!request.eligible(&st, now + 86400.));
+        let mut a = st.persisted_anchors.last().unwrap().clone();
+        a.ts_sec = now + 1.;
+        a.event_ordinal = 0;
+        a.source_version = None;
+        a.reset_ts_sec = now as i64 + 3600;
+        assert!(st.record_anchor(a.clone(), false, true));
+        assert!(st.claude_ping.armed);
+        assert_eq!(st.claude_ping.last_seen_active_reset_ts, a.reset_ts_sec);
+        a.ts_sec = now + 3601.;
+        a.reset_ts_sec = 0;
+        assert!(st.record_anchor(a.clone(), true, true));
+        assert!(ClaudePing::schedule(&mut st, 1, a.ts_sec).is_none());
+        a.ts_sec = now + 43200.;
+        assert!(st.record_anchor(a.clone(), true, true));
+        let next = ClaudePing::schedule(&mut st, 1, a.ts_sec).unwrap();
+        assert!(next.claim(&mut st, a.ts_sec));
+        assert!(!st.claude_ping.armed);
+        assert!(!next.claim(&mut st, a.ts_sec));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn claude_ping_runs_only_the_selected_minimal_prompt_in_sandbox() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.claude_auto_start_cycle = true;
+        let state = RwLock::new(st);
+        let wrapper = dir.0.join("fake-agy.cmd");
+        fs::write(
+            &wrapper,
+            concat!(
+            "@echo off\r\n",
+            "if not exist ..\\claude_ping_state.json exit /b 2\r\n",
+            "if \"%1\"==\"models\" (echo claude-sonnet-low& echo claude-haiku-high& exit /b 0)\r\n",
+            "echo %*>>..\\calls.txt\r\n",
+        ),
+        )
+        .unwrap();
+        let request = apply_official_result(&state, 1, now_unix(), &idle_usage())
+            .await
+            .unwrap();
+        assert!(request.run(&state, &wrapper).await);
+        let st = state.read().await;
+        assert_eq!(st.claude_ping.last_outcome.as_deref(), Some("ok"));
+        assert_eq!(
+            st.claude_ping.last_model.as_deref(),
+            Some("claude-haiku-high")
+        );
+        assert_eq!(fs::read_to_string(dir.0.join("calls.txt")).unwrap().trim().replace('"', ""),
+            "-p . --model claude-haiku-high --effort low --disable-slash-commands --output-format json --print-timeout 30s");
+        assert!(!st.claude_ping.armed);
+    }
 
     #[test]
     fn discovers_all_codex_and_antigravity_roots_in_order() {
@@ -2232,7 +3049,7 @@ mod tests {
         .unwrap();
         let mut cmd = tokio::process::Command::new(wrapper);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let (mut child, job) = spawn_codex_in_job(&mut cmd).unwrap();
+        let (mut child, job) = spawn_in_job(&mut cmd).unwrap();
         let _stdin = child.stdin.take().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2715,6 +3532,35 @@ mod tests {
         assert_eq!(cur.agy_flight(1032.0, true), Some((1000.0, false)));
         assert_eq!(cur.wal_activity_ts, 0.0);
         assert_eq!(cur.agy_flight(1032.1, true), None);
+    }
+
+    #[test]
+    fn claude_cold_input_uses_quarter_price_and_preserves_gemini_weight() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        for (model, pool, expected) in [
+            ("claude-opus-5-5", PoolCode::Claude, 3940),
+            ("gemini-pro", PoolCode::Gemini, 2611),
+        ] {
+            let response = serde_json::json!({
+                "created_at":"1970-01-01T00:16:40Z", "type":"PLANNER_RESPONSE",
+                "model":model, "input_tokens":14764, "cache_read_tokens":10654, "output_tokens":36
+            });
+            st.fitter.get_or_create(model, pool).kappa_ubp_per_ktok = 4000;
+            parse_agy_lines(
+                &[response.to_string()],
+                &mut TailCursor::default(),
+                1002.,
+                1000.,
+                &mut st,
+            );
+            let debit = st.debits.back().unwrap();
+            assert_eq!(debit.equiv_out_tokens, expected);
+            if pool == PoolCode::Claude {
+                assert!((debit.delta_bp / 100. - 0.1576).abs() < 1e-6);
+                assert!((debit.delta_bp / 100. - 0.153).abs() < 0.005);
+            }
+        }
     }
 
     #[test]

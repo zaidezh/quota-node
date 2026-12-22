@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
 import { useI18n } from "../i18n";
 import { resolveModelAlias } from "../modelAliases";
-import { buildCodexStepPoints, buildContinuousCodexSeries, isSeriesBreak } from "../chartSeries";
+import { buildCodexStepPoints, buildContinuousCodexSeries, isQuotaReset, isSeriesBreak } from "../chartSeries";
 
 export type AxisMode = "reset_split" | "reset_align" | "unified";
 export type ViewMode = "buckets" | "overlay";
@@ -37,7 +37,8 @@ interface QuotaChartProps {
 interface AggregatedBucket {
   t0: number;
   t1: number;
-  totalBp: number;
+  knownBp: number;
+  unlinkedBp: number;
   calls: number;
   concurrency: number;
   callsByFam: Record<string, number>;
@@ -182,7 +183,13 @@ function concurrencyHeatColor(norm: number, baseColor: string): string {
   return "#EF4444";
 }
 
-function aggregatePoolBuckets(
+export function unlinkedFraction({ knownBp, unlinkedBp, calls }: AggregatedBucket): number {
+  if (unlinkedBp <= 0) return 0;
+  if (!calls) return 1;
+  return Math.min(0.85, Math.max(0.15, unlinkedBp / (knownBp + unlinkedBp)));
+}
+
+export function aggregatePoolBuckets(
   events: BucketDebitEvent[],
   pool: "codex" | "gemini" | "claude",
   fromUnix: number,
@@ -206,7 +213,8 @@ function aggregatePoolBuckets(
       b = {
         t0: b0,
         t1: b0 + bucketSec,
-        totalBp: 0,
+        knownBp: 0,
+        unlinkedBp: 0,
         calls: 0,
         concurrency: 0,
         callsByFam: {},
@@ -214,18 +222,23 @@ function aggregatePoolBuckets(
       };
       map.set(b0, b);
     }
+    const bp = Math.max(0, ev.bp || 0);
+    if (ev.unlinked || ev.model === "__unlinked__") {
+      b.unlinkedBp += bp;
+      continue;
+    }
     const fam = resolveModelAlias(ev.model, ev.shortName ?? ev.model, modelAliases, modelToFamily(ev.model));
-    b.totalBp += Math.max(0, ev.bp || 0);
+    b.knownBp += bp;
     b.calls += 1;
     b.concurrency += Math.max(1.0, ev.dur || 6.0) / bucketSec;
     b.callsByFam[fam] = (b.callsByFam[fam] || 0) + 1;
-    b.bpByFam[fam] = (b.bpByFam[fam] || 0) + Math.max(0, ev.bp || 0);
+    b.bpByFam[fam] = (b.bpByFam[fam] || 0) + bp;
     famTotals.set(fam, (famTotals.get(fam) || 0) + 1);
     totalCalls += 1;
   }
 
   const buckets = Array.from(map.values())
-    .filter((b) => b.t1 > fromUnix && b.t0 < toUnix && b.calls > 0)
+    .filter((b) => b.t1 > fromUnix && b.t0 < toUnix && (b.calls > 0 || b.unlinkedBp > 0))
     .sort((a, b) => a.t0 - b.t0);
   const families = Array.from(famTotals.entries())
     .sort((a, b) => b[1] - a[1])
@@ -238,7 +251,7 @@ function aggregatePoolBuckets(
  * Smooth high-precision official quota pools (Gemini / Claude) without upward
  * reservation-refund hair OR multi-hour flat PAVA shelves:
  * 1) Prefer authoritative `agy_poll` points when present and deduplicate identical timestamps.
- * 2) Split cleanly at true quota resets (>5% jump) or long offline gaps (>75m).
+ * 2) Split cleanly at true quota resets (at least 5 percentage points) or long offline gaps (>75m).
  * 3) Within each cycle:
  *    - Suppress isolated 1-poll upward glitches (never lifting the upper envelope).
  *    - Compute non-increasing suffix-max upper envelope to identify confirmed unheld
@@ -274,7 +287,7 @@ function smoothHighPrecisionSeries(
   for (let i = 1; i < rawPts.length; i++) {
     const prev = rawPts[i - 1];
     const p = rawPts[i];
-    if (p.v - prev.v > 5.0 || p.t - prev.t > 4500) {
+    if (isQuotaReset(p.v - prev.v) || p.t - prev.t > 4500) {
       cycles.push(cur);
       cur = [p];
     } else {
@@ -514,6 +527,35 @@ export function cycleDomain(resetUnix: number | null, nowUnix: number) {
   return { from: to - SEVEN_DAYS, to };
 }
 
+const SWATCH_WIDTH = 86;
+const TITLE_FONT = "700 11px system-ui";
+const DETAIL_FONT = "10px monospace";
+const FAMILY_FONT = "600 9.5px system-ui";
+
+let measureContext: CanvasRenderingContext2D | null | undefined;
+function textWidth(text: string, font: string): number {
+  if (measureContext === undefined && typeof document !== "undefined") {
+    measureContext = document.createElement("canvas").getContext("2d");
+  }
+  if (measureContext) {
+    measureContext.font = font;
+    return Math.ceil(measureContext.measureText(text).width);
+  }
+  // Server rendering has no canvas. Budget full cells for wide glyphs.
+  return Array.from(text).reduce((w, c) => w + (c.charCodeAt(0) < 128 ? 6.5 : 11), 0);
+}
+
+function fitLabel(text: string, font: string, width: number): string {
+  if (textWidth(text, font) <= width) return text;
+  if (width < textWidth("…", font)) return "";
+  let prefix = "";
+  for (const char of text) {
+    if (textWidth(prefix + char + "…", font) > width) break;
+    prefix += char;
+  }
+  return prefix + "…";
+}
+
 export const QuotaChart: React.FC<QuotaChartProps> = ({
   series,
   bucketEvents = [],
@@ -531,6 +573,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   lang = "zh",
 }) => {
   const { t } = useI18n(lang);
+  const stripeId = React.useId();
+  const unlinkedLabel = `☁ ${t.unlinkedBurn}`;
   const isEn = lang === "en";
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [box, setBox] = useState<{ w: number; h: number }>({ w: 960, h: 420 });
@@ -631,16 +675,16 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   );
 
   const codexBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "codex", domains.codex.from, domains.codex.to, bucketSec, modelAliases),
-    [bucketEvents, domains.codex, bucketSec, modelAliases]
+    () => aggregatePoolBuckets(bucketEvents, "codex", domains.codex.from, Math.min(nowUnix, domains.codex.to), bucketSec, modelAliases),
+    [bucketEvents, domains.codex, nowUnix, bucketSec, modelAliases]
   );
   const geminiBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "gemini", domains.gemini.from, domains.gemini.to, bucketSec, modelAliases),
-    [bucketEvents, domains.gemini, bucketSec, modelAliases]
+    () => aggregatePoolBuckets(bucketEvents, "gemini", domains.gemini.from, Math.min(nowUnix, domains.gemini.to), bucketSec, modelAliases),
+    [bucketEvents, domains.gemini, nowUnix, bucketSec, modelAliases]
   );
   const claudeBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "claude", domains.claude.from, domains.claude.to, bucketSec, modelAliases),
-    [bucketEvents, domains.claude, bucketSec, modelAliases]
+    () => aggregatePoolBuckets(bucketEvents, "claude", domains.claude.from, Math.min(nowUnix, domains.claude.to), bucketSec, modelAliases),
+    [bucketEvents, domains.claude, nowUnix, bucketSec, modelAliases]
   );
 
   const sharedMaxConc = Math.max(1.0, codexBk.maxConc, geminiBk.maxConc, claudeBk.maxConc);
@@ -840,7 +884,9 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       } else if (!isFuture) {
         val = nearestVal(lane.pts, tAt);
       }
-      const bk = !isFuture ? lane.bk.buckets.find((b) => tAt >= b.t0 && tAt < b.t1) || null : null;
+      const bk = tAt > nowUnix ? null : lane.bk.buckets.find(
+        (b) => tAt >= b.t0 && (tAt < b.t1 || (tAt === Math.min(nowUnix, lane.domain.to) && tAt === b.t1))
+      ) ?? null;
       return { lane, tAt, isFuture, val, bk };
     };
     const items = lanes.map(evalLane);
@@ -852,7 +898,13 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     return { items, anchorX, primaryT: hoverInfo.t, relSecLeft: hoverInfo.relSecLeft };
   }, [hoverInfo, lanes, axisMode, nowUnix, padL, plotW]);
 
-  const noData = [codexPts, codexStepPts, geminiPts, claudePts].every((pts) => pts.length < 2);
+  const hasCurve = lanes.some(({ pts, stepPts, sub5hPts }) =>
+    pts.length >= 2 || stepPts.length >= 2 || (show5h && sub5hPts.length >= 2)
+  );
+  const hasActivity = viewMode === "buckets" && lanes.some(({ bk }) =>
+    bk.buckets.some((b) => b.calls > 0 || b.unlinkedBp > 0)
+  );
+  const noData = !hasCurve && !hasActivity;
 
   return (
     <div ref={hostRef} className="relative flex-1 min-h-[260px] w-full">
@@ -874,6 +926,12 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
               if (dragRef.current === null) setHoverInfo(null);
             }}
           >
+            <defs>
+              <pattern id={stripeId} width={6} height={6} patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+                <rect width={6} height={6} fill="#F472B6" opacity={0.13} />
+                <rect width={1.5} height={6} fill="#F472B6" opacity={0.34} />
+              </pattern>
+            </defs>
             <rect x={0} y={0} width={W} height={H} fill="#0E1014" rx={4} />
 
             {viewMode === "buckets" ? (
@@ -954,9 +1012,18 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                         })
                       : sharedTicks.map((tk) => ({ x: padL + tk.frac * plotW, label: tk.label }));
 
-                  // Fit model swatches cleanly inside available header width
-                  const maxSwatches = Math.max(2, Math.min(5, Math.floor((plotW - 260) / 86)));
-                  const swatches = lane.bk.families.slice(0, maxSwatches);
+                  const title = fitLabel(lane.meta.name, TITLE_FONT, Math.min(130, plotW / 2));
+                  const detailX = 19 + textWidth(title, TITLE_FONT) + 12;
+                  const span = axisMode === "unified" ? "" : ` · ${fmtSpanCompact(lane.domain.from, lane.domain.to)}`;
+                  const calls = lane.bk.totalCalls ? ` · ${lane.bk.totalCalls}${t.callsUnit}` : "";
+                  const detail = fitLabel(lane.tag + span + calls, DETAIL_FONT, plotW - detailX - 4);
+                  const available = plotW - detailX - textWidth(detail, DETAIL_FONT) - 16;
+                  const maxSwatches = Math.max(0, Math.min(5, Math.floor(available / SWATCH_WIDTH)));
+                  const hasUnlinked = maxSwatches > 0 && lane.bk.buckets.some((bk) => bk.unlinkedBp > 0);
+                  const swatches = lane.bk.families
+                    .slice(0, maxSwatches - Number(hasUnlinked))
+                    .map((label) => ({ label, color: getFamilyColor(label) }));
+                  if (hasUnlinked) swatches.push({ label: unlinkedLabel, color: "#F472B6" });
 
                   return (
                     <g key={lane.id}>
@@ -998,52 +1065,45 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       <text
                         x={padL + 19}
                         y={lane.y0 + 14.5}
-                        fontSize={11}
-                        fontWeight={700}
+                        style={{ font: TITLE_FONT }}
                         fill="#EDF0F5"
                       >
-                        {lane.meta.name}
+                        {title}
                       </text>
                       <text
-                        x={padL + 19 + Math.min(130, lane.meta.name.length * 11 + 12)}
+                        x={padL + detailX}
                         y={lane.y0 + 14.5}
-                        fontSize={10}
+                        style={{ font: DETAIL_FONT }}
                         fill="#7D8799"
-                        className="font-mono tabular-nums"
                       >
-                        {lane.tag}
-                        {axisMode !== "unified"
-                          ? ` · ${fmtSpanCompact(lane.domain.from, lane.domain.to)}`
-                          : ""}
-                        {lane.bk.totalCalls > 0 ? ` · ${lane.bk.totalCalls}${t.callsUnit}` : ""}
+                        {detail}
                       </text>
 
                       {/* Right-Aligned Dynamic Model-Family Swatches */}
                       {swatches.length > 0 && (
                         <g
                           transform={`translate(${
-                            padL + plotW - swatches.length * 86 - 4
+                            padL + plotW - swatches.length * SWATCH_WIDTH - 4
                           }, ${lane.y0 + 6})`}
                         >
-                          {swatches.map((fam, idx) => (
-                            <g key={fam} transform={`translate(${idx * 86}, 0)`}>
+                          {swatches.map(({ label, color }, idx) => (
+                            <g key={label} transform={`translate(${idx * SWATCH_WIDTH}, 0)`}>
                               <rect
                                 x={0}
                                 y={1}
                                 width={8}
                                 height={8}
                                 rx={1.5}
-                                fill={getFamilyColor(fam)}
+                                fill={color}
                                 opacity={0.88}
                               />
                               <text
                                 x={11}
                                 y={8.5}
-                                fontSize={9.5}
-                                fontWeight={600}
+                                style={{ font: FAMILY_FONT }}
                                 fill="#9AA3B2"
                               >
-                                {fam}
+                                {fitLabel(label, FAMILY_FONT, SWATCH_WIDTH - 16)}
                               </text>
                             </g>
                           ))}
@@ -1064,27 +1124,27 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       {/* 100% Full-Height Fine-Grained Model-Family Buckets */}
                       {lane.bk.buckets.map((bk) => {
                         const x0 = Math.max(padL, lane.toX(bk.t0));
-                        const x1 = Math.min(padL + plotW, lane.toX(bk.t1));
+                        const x1 = Math.min(padL + plotW, lane.toX(bk.t1), xNow);
                         const rawW = x1 - x0;
-                        if (rawW <= 0.15) return null;
-                        const bw = rawW > 2.4 ? rawW - 0.6 : Math.max(0.8, rawW);
+                        if (rawW <= 0) return null;
+                        const bw = rawW > 2.4 ? rawW - 0.6 : rawW;
                         const activeFams = lane.bk.families.filter(
                           (f) => (bk.callsByFam[f] || 0) > 0
                         );
-                        const totalWeight = activeFams.reduce(
-                          (acc, f) => acc + (bk.callsByFam[f] || 0),
-                          0
-                        );
-                        if (totalWeight <= 0) return null;
+                        const unlinkedH = lane.plotH * unlinkedFraction(bk);
+                        const knownH = lane.plotH - unlinkedH;
                         let curBottom = lane.plotY1;
                         return (
                           <g key={`${lane.id}-bk-${bk.t0}`}>
+                            {unlinkedH > 0 && (
+                              <rect x={x0} y={lane.plotY0} width={bw} height={unlinkedH} fill={`url(#${stripeId})`} />
+                            )}
                             {activeFams.map((fam, fIdx) => {
                               const w = bk.callsByFam[fam] || 0;
                               const isLast = fIdx === activeFams.length - 1;
                               const nextTop = isLast
-                                ? lane.plotY0
-                                : curBottom - (w / totalWeight) * lane.plotH;
+                                ? lane.plotY0 + unlinkedH
+                                : curBottom - (w / bk.calls) * knownH;
                               const bh = Math.max(0.5, curBottom - nextTop);
                               const rectY = nextTop;
                               curBottom = nextTop;
@@ -1475,9 +1535,9 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
             {tooltipData.items.some((x) => x.bk !== null) && (
               <div className="pt-1 border-t border-white/[0.08] space-y-0.5 text-[10px] font-mono text-[#A8B4C8]">
                 {tooltipData.items
-                  .filter((x) => x.bk !== null)
                   .map(({ lane, bk }) => {
-                    const topFams = Object.entries(bk!.callsByFam)
+                    if (!bk) return null;
+                    const topFams = Object.entries(bk.callsByFam)
                       .sort((a, b) => b[1] - a[1])
                       .slice(0, 2)
                       .map(([f, n]) => `${f}×${n}`)
@@ -1487,9 +1547,16 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                         <span style={{ color: lane.color }}>
                           {lane.tag} {fmtBucketLabel(bucketSec)}
                         </span>
-                        <span className="text-[#DCE3F0] truncate">
-                          {topFams} · {bk!.concurrency.toFixed(1)}x
-                        </span>
+                        <div className="min-w-0 text-right">
+                          {bk.calls > 0 && (
+                            <div className="text-[#DCE3F0] truncate">{topFams} · {bk.concurrency.toFixed(1)}x</div>
+                          )}
+                          {bk.unlinkedBp > 0 && (
+                            <div className="text-[#F472B6] whitespace-nowrap">
+                              {unlinkedLabel} -{(bk.unlinkedBp / 100).toFixed(2)}%
+                            </div>
+                          )}
+                        </div>
                       </div>
                     );
                   })}

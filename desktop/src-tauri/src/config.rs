@@ -169,12 +169,14 @@ mod tests {
         let mut cfg = UserConfig::default();
         cfg.model_aliases
             .insert(" carbon ".to_string(), " C ".to_string());
-        cfg.model_aliases
-            .insert("".to_string(), "X".to_string());
+        cfg.model_aliases.insert("".to_string(), "X".to_string());
         cfg.model_aliases
             .insert("neon".to_string(), "   ".to_string());
         cfg.sanitize();
         assert_eq!(cfg.model_aliases.len(), 1);
-        assert_eq!(cfg.model_aliases.get("carbon").map(String::as_str), Some("C"));
+        assert_eq!(
+            cfg.model_aliases.get("carbon").map(String::as_str),
+            Some("C")
+        );
     }
 }

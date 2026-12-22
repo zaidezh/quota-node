@@ -86,6 +86,10 @@ fn deciseconds(ts_sec: f64) -> i64 {
     (ts_sec * 10.0).round() as i64
 }
 
+fn is_quota_reset(prev: f64, cur: f64) -> bool {
+    (cur * 10_000.0).round() - (prev * 10_000.0).round() >= 50_000.0
+}
+
 #[derive(Default)]
 struct PendingBalance {
     by_time: BTreeMap<i64, i128>,
@@ -609,6 +613,7 @@ fn calibration_retention_is_inclusive_and_advancing_consumes_only_earlier_ticks(
 }
 
 struct SameTickCalRollback {
+    superseded: HashSet<String>,
     anchor_ts_ds: i64,
     previous: Option<(f64, f64, i64)>,
     // Keep exact totals for reopening an unsettled window, separate from the
@@ -620,10 +625,46 @@ struct SameTickCalRollback {
     evicted_burst: Option<CloudBurst>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ClaudePingState {
+    pub armed: bool,
+    pub attempted_at: f64,
+    pub last_model: Option<String>,
+    pub last_outcome: Option<String>,
+    pub last_seen_active_reset_ts: i64,
+}
+
+impl Default for ClaudePingState {
+    fn default() -> Self {
+        Self {
+            armed: true,
+            attempted_at: 0.0,
+            last_model: None,
+            last_outcome: None,
+            last_seen_active_reset_ts: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PingPhase {
+    #[default]
+    Idle,
+    Pending,
+    Running,
+}
+
 pub struct NodeState {
     pub shutting_down: bool,
     pub compactions: Arc<crate::storage::CompactionTracker>,
     pub config_generation: u64,
+    // All config edits invalidate a pending ping, without restarting file watchers.
+    pub(crate) config_revision: u64,
+    pub(crate) claude_ping: ClaudePingState,
+    pub(crate) ping_phase: PingPhase,
+    pub(crate) ping_request_id: u64,
+    pub(crate) ping_task: Option<(u64, tokio::task::AbortHandle)>,
+    pub(crate) claude_activity_rev: u64,
     pub local_id: u16,
     last_flight_state_version: HashMap<String, (u32, u64)>,
     rolling: [BTreeMap<i64, PoolBucket>; 3],
@@ -699,6 +740,12 @@ impl NodeState {
             store,
             shutting_down: false,
             config_generation: 1,
+            config_revision: 0,
+            claude_ping: ClaudePingState::default(),
+            ping_phase: PingPhase::Idle,
+            ping_request_id: 0,
+            ping_task: None,
+            claude_activity_rev: 0,
             local_id,
             last_flight_state_version: HashMap::new(),
             rolling: Default::default(),
@@ -737,6 +784,108 @@ impl NodeState {
             outbound_queue: VecDeque::with_capacity(256),
             outbound_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub(crate) fn replace_config(&mut self, config: NodeConfig) {
+        if !config.claude_auto_start_cycle
+            || self.config.has_role(crate::config::NodeRole::Probe)
+                != config.has_role(crate::config::NodeRole::Probe)
+        {
+            self.cancel_ping();
+        }
+        self.config = config;
+        self.config_revision = self.config_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn note_claude_activity(&mut self) {
+        self.claude_activity_rev = self.claude_activity_rev.saturating_add(1);
+    }
+
+    pub(crate) fn has_pending_claude_debit(&self) -> bool {
+        self.pending_balance[PoolCode::Claude as usize].total != 0
+    }
+
+    pub(crate) fn clear_ping(&mut self, request_id: u64) -> bool {
+        if self.ping_request_id != request_id {
+            return false;
+        }
+        self.ping_phase = PingPhase::Idle;
+        self.ping_task = None;
+        true
+    }
+
+    pub(crate) fn cancel_ping(&mut self) {
+        if let Some((id, task)) = self.ping_task.take() {
+            task.abort();
+            if id != self.ping_request_id {
+                return;
+            }
+        }
+        if self.ping_phase == PingPhase::Running {
+            self.claude_ping.last_outcome = Some("interrupted".into());
+        }
+        self.clear_ping(self.ping_request_id);
+    }
+
+    fn ping_path(&self) -> std::path::PathBuf {
+        self.store
+            .archive_dir
+            .with_file_name("claude_ping_state.json")
+    }
+
+    pub(crate) fn save_ping(&mut self, next: ClaudePingState) -> std::io::Result<()> {
+        use std::io::Write;
+        let path = self.ping_path();
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(&next)?)?;
+            f.sync_data()?;
+        }
+        std::fs::rename(tmp, &path)?;
+        #[cfg(unix)]
+        std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+        self.claude_ping = next;
+        Ok(())
+    }
+
+    pub(crate) fn rearm_ping(&mut self) -> std::io::Result<()> {
+        self.save_ping(ClaudePingState {
+            last_seen_active_reset_ts: self.claude_ping.last_seen_active_reset_ts,
+            ..Default::default()
+        })
+    }
+
+    fn observe_claude_cycle(&mut self, reset: i64, now: f64) {
+        if reset <= 0 || reset as f64 <= now - 60.0 {
+            return;
+        }
+        let mut next = self.claude_ping.clone();
+        next.last_seen_active_reset_ts = next.last_seen_active_reset_ts.max(reset);
+        if !next.armed && next.attempted_at > 0. && reset > next.attempted_at as i64 {
+            next.armed = true;
+        }
+        if next != self.claude_ping && self.save_ping(next).is_err() {
+            eprintln!("Could not persist Claude cycle observation");
+        }
+    }
+
+    fn ping_status(&self) -> Value {
+        let enabled = self.config.claude_auto_start_cycle;
+        let ping = &self.claude_ping;
+        let state = match self.ping_phase {
+            _ if !enabled => "disabled",
+            PingPhase::Pending => "pending",
+            PingPhase::Running => "running",
+            PingPhase::Idle if ping.armed => "armed",
+            PingPhase::Idle => "attempted",
+        };
+        json!({
+            "enabled": enabled, "state": state,
+            "last_attempt_ts": (ping.attempted_at > 0.).then_some(ping.attempted_at),
+            "last_model": ping.last_model, "last_outcome": ping.last_outcome,
+            "last_seen_active_reset_ts": ping.last_seen_active_reset_ts,
+        })
     }
 
     fn ledger_path(&self) -> std::path::PathBuf {
@@ -853,7 +1002,58 @@ impl NodeState {
         }
     }
 
+    fn merge_curve(
+        &mut self,
+        model: &str,
+        pool: PoolCode,
+        origin: &str,
+        stats: OriginFitStats,
+    ) -> bool {
+        if !self
+            .fitter
+            .get_or_create(model, pool)
+            .merge_origin_crdt(origin, stats)
+        {
+            return false;
+        }
+        // A late replacement must not resurrect evidence from before a peer update.
+        for last in self.last_same_tick_cal.iter_mut().flatten() {
+            last.fit.forget_evidence(model);
+        }
+        true
+    }
+
     pub fn recover(&mut self) -> std::io::Result<()> {
+        match std::fs::read(self.ping_path()) {
+            Ok(data) => {
+                self.claude_ping = match serde_json::from_slice::<ClaudePingState>(&data) {
+                    Ok(mut ping)
+                        if ping.attempted_at >= 0. && ping.last_seen_active_reset_ts >= 0 =>
+                    {
+                        if ping.last_outcome.as_deref() == Some("starting") {
+                            ping.last_outcome = Some("interrupted".into());
+                        }
+                        ping.last_model = ping
+                            .last_model
+                            .filter(|id| crate::probe::valid_claude_model(id));
+                        ping
+                    }
+                    _ => {
+                        eprintln!("Ignoring corrupt Claude ping state. Auto-start is disarmed.");
+                        ClaudePingState {
+                            armed: false,
+                            last_outcome: self
+                                .config
+                                .claude_auto_start_cycle
+                                .then(|| "err: corrupt ping state".into()),
+                            ..Default::default()
+                        }
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         match std::fs::read(self.ledger_path()) {
             Ok(data) => self.traffic = serde_json::from_slice(&data)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -871,10 +1071,11 @@ impl NodeState {
             let archived = matches!(ev, WalEvent::Archived(_));
             match ev {
                 WalEvent::Curve(c) => {
+                    if !c.stats.valid_kappa() {
+                        continue;
+                    }
                     self.restore_remote_version(c.origin.clone(), c.stats.debit_seq_frontier);
-                    self.fitter
-                        .get_or_create(&c.model, c.pool)
-                        .merge_origin_crdt(&c.origin, c.stats);
+                    self.merge_curve(&c.model, c.pool, &c.origin, c.stats);
                 }
                 WalEvent::Anchor(a) => {
                     if let Some(version) = a
@@ -1079,6 +1280,9 @@ impl NodeState {
                 }
             }
         }
+        if pool == PoolCode::Claude {
+            self.note_claude_activity();
+        }
         self.pending_balance[idx].debit(&mut self.pools[idx], ts, actual_ubp);
         if debit.equiv_out_tokens > 0 {
             self.apply_delayed_cloud_debit(idx, ts, actual_ubp);
@@ -1181,8 +1385,19 @@ impl NodeState {
                 self.persist_anchor(&mut anchor);
             }
         }
+        if anchor.pool == PoolCode::Claude
+            && (anchor.rem_pct < 99.99
+                || anchor.window_5h_pct.is_some_and(|p| p < 99.99)
+                || anchor.reset_ts_sec != 0
+                || anchor.reset_time.as_deref().is_some_and(|t| !t.is_empty()))
+        {
+            self.note_claude_activity();
+        }
         if loses {
             return false;
+        }
+        if persist && anchor.pool == PoolCode::Claude {
+            self.observe_claude_cycle(anchor.reset_ts_sec, crate::now_unix());
         }
         let advances_calibration = self.calibrate_anchor(&anchor, anchor_ds, persist);
 
@@ -1271,6 +1486,8 @@ impl NodeState {
             .take()
             .filter(|last| last.anchor_ts_ds == tick)
         {
+            last.superseded
+                .extend(last.fit.calibrated_models().map(str::to_owned));
             std::mem::take(&mut last.fit).restore(
                 &mut self.fitter,
                 pool,
@@ -1303,6 +1520,7 @@ impl NodeState {
             })
             .collect();
         SameTickCalRollback {
+            superseded: HashSet::new(),
             anchor_ts_ds: tick,
             previous,
             reopen_tokens: tokens,
@@ -1316,12 +1534,49 @@ impl NodeState {
     fn calibrate_anchor(&mut self, anchor: &AnchorRecord, tick: i64, persist: bool) -> bool {
         let idx = anchor.pool as usize;
         let mut last = self.begin_calibration(anchor.pool, tick);
+        let advanced = self.apply_calibration(anchor, tick, &mut last);
+        if persist {
+            if !last.superseded.is_empty() {
+                self.outbound_queue.retain(|env| {
+                    !(env.origin_name == self.config.node_id
+                        && env.ts_ds == tick
+                        && matches!(&env.payload, WirePayload::CurveCrdt { model_name, .. }
+                            if last.superseded.contains(model_name)))
+                });
+            }
+            // A curve may already have left the queue. Publish a revision even
+            // if the winner rejects the window, resets it, or leaves it open.
+            let mut models: Vec<_> = last
+                .fit
+                .calibrated_models()
+                .chain(last.superseded.iter().map(String::as_str))
+                .collect();
+            models.sort_unstable();
+            models.dedup();
+            for model in models {
+                self.broadcast_curve(model, tick);
+            }
+        }
+        self.last_same_tick_cal[idx] = Some(last);
+        advanced
+    }
+
+    fn apply_calibration(
+        &mut self,
+        anchor: &AnchorRecord,
+        tick: i64,
+        last: &mut SameTickCalRollback,
+    ) -> bool {
+        let idx = anchor.pool as usize;
         let is_reset = last.previous.is_some_and(|(_, prev_rem, prev_reset)| {
-            (prev_reset > 0 && anchor.reset_ts_sec > prev_reset) || anchor.rem_pct - prev_rem >= 5.0
+            (prev_reset > 0 && anchor.reset_ts_sec > prev_reset)
+                || is_quota_reset(prev_rem, anchor.rem_pct)
         });
         self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct, anchor.reset_ts_sec));
         let Some((prev_t, prev_rem, _)) = last.previous.filter(|_| !is_reset) else {
-            self.last_same_tick_cal[idx] = Some(last);
+            if is_reset {
+                last.fit = self.fitter.reset_solo_evidence(anchor.pool);
+            }
             return true;
         };
         let dt = anchor.ts_sec - prev_t;
@@ -1342,7 +1597,6 @@ impl NodeState {
             for (model, amount) in last.reopen_tokens.drain() {
                 self.calibration_tokens[idx].add(deciseconds(prev_t), model, amount);
             }
-            self.last_same_tick_cal[idx] = Some(last);
             return false;
         }
         if dt < CALIBRATION_LIMIT_SEC && drop_ubp > 0 {
@@ -1354,11 +1608,6 @@ impl NodeState {
                 &self.config.node_id,
                 anchor.origin_node != self.config.node_id,
             );
-            if persist {
-                for model in fit.calibrated_models() {
-                    self.broadcast_curve(model);
-                }
-            }
             last.fit = fit;
             let remaining = cloud_ubp.saturating_sub(last.post_anchor_debit_ubp);
             if cloud_ubp >= MIN_CLOUD_UBP && remaining >= MIN_CLOUD_UBP {
@@ -1374,8 +1623,9 @@ impl NodeState {
                     duration_sec: dt.clamp(120.0, 1200.0),
                 });
             }
+        } else if dt > 6. * 3600. {
+            last.fit = self.fitter.reset_solo_evidence(anchor.pool);
         }
-        self.last_same_tick_cal[idx] = Some(last);
         true
     }
 
@@ -1388,14 +1638,18 @@ impl NodeState {
         self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
     }
 
-    fn broadcast_curve(&mut self, model: &str) {
+    fn broadcast_curve(&mut self, model: &str, tick: i64) {
         let origin_name = self.config.node_id.clone();
         let Some(profile) = self.fitter.profiles.get(model) else {
             return;
         };
-        let Some(stats) = profile.by_origin.get(&origin_name) else {
+        // A rollback with no local price retracts our calibration at this tick.
+        // Never attribute the selected peer's price to this origin.
+        let empty = OriginFitStats::default();
+        let stats = profile.by_origin.get(&origin_name).unwrap_or(&empty);
+        if !(0..=tick).contains(&stats.calibrated_until_ts_ds) {
             return;
-        };
+        }
         let Ok((model_id, _)) = self
             .interner
             .intern_model(model)
@@ -1415,8 +1669,8 @@ impl NodeState {
             kappa_weight: stats.kappa_weight,
             calibration_provisional: stats.calibration_provisional,
         };
-        // CurveCrdt's existing envelope timestamp is the end of the
-        // calibrated window, preserved verbatim by relays.
+        // A rollback advances the envelope sequence, but restores the
+        // original calibration time (or zero if there was no local price).
         let ts_ds = stats.calibrated_until_ts_ds;
         let seq = self.next_seq();
         let origin_id = self.local_id;
@@ -1442,6 +1696,16 @@ impl NodeState {
                     || a.model != b.model
                     || a.inferring != b.inferring
             });
+        if flights.iter().any(|f| {
+            f.pool == PoolCode::Claude
+                && !self.local_flights.iter().any(|old| {
+                    old.pool == f.pool
+                        && old.flight_id == f.flight_id
+                        && old.started_at == f.started_at
+                })
+        }) {
+            self.note_claude_activity();
+        }
         self.local_flights = flights;
 
         if changed || (!self.local_flights.is_empty() && now_u - self.last_flight_snapshot >= 20.0)
@@ -1646,6 +1910,9 @@ impl NodeState {
                         inferring: *inf,
                     });
                 }
+                if list.iter().any(|f| f.pool == PoolCode::Claude) {
+                    self.note_claude_activity();
+                }
                 self.remote_flights.insert(env.origin_name.clone(), list);
             }
             WirePayload::DebitResidual {
@@ -1739,7 +2006,7 @@ impl NodeState {
                 kappa_ubp_per_ktok,
                 ..
             } => {
-                let stats = OriginFitStats {
+                let mut stats = OriginFitStats {
                     debit_seq_frontier: (env.incarnation, env.seq),
                     calibration_version: (env.incarnation, env.seq),
                     calibrated_until_ts_ds: env.ts_ds,
@@ -1751,8 +2018,11 @@ impl NodeState {
                     sum_decode_ubp_per_s: *sum_decode_ubp_per_s,
                     sum_dt_ds: *sum_dt_ds,
                 };
-                let prof = self.fitter.get_or_create(model_name, *pool);
-                if prof.merge_origin_crdt(&env.origin_name, stats.clone()) {
+                stats.normalize_kappa_weight();
+                if !stats.valid_kappa() {
+                    return false;
+                }
+                if self.merge_curve(model_name, *pool, &env.origin_name, stats.clone()) {
                     let event_ordinal = self.store.alloc_ordinal();
                     self.store.stage_curve(CurveRecord {
                         event_ordinal,
@@ -1800,8 +2070,13 @@ impl NodeState {
                 if *active_flights == 0 {
                     self.remote_flights.remove(&env.origin_name);
                 } else if let Some(list) = self.remote_flights.get_mut(&env.origin_name) {
+                    let mut claude_active = false;
                     for f in list.iter_mut().filter(|f| f.incarnation == env.incarnation) {
+                        claude_active |= f.pool == PoolCode::Claude;
                         f.last_seen = now_u;
+                    }
+                    if claude_active {
+                        self.note_claude_activity();
                     }
                 }
             }
@@ -1884,7 +2159,9 @@ impl NodeState {
         let mut prev_reset = open.reset_ts_sec;
         let mut drop_pct = 0.0;
         for a in &anchors[start + 1..] {
-            if (prev_reset > 0 && a.reset_ts_sec > prev_reset) || a.rem_pct - low_water >= 5.0 {
+            if (prev_reset > 0 && a.reset_ts_sec > prev_reset)
+                || is_quota_reset(low_water, a.rem_pct)
+            {
                 low_water = a.rem_pct;
             } else if a.rem_pct < low_water {
                 drop_pct += low_water - a.rem_pct;
@@ -2236,8 +2513,38 @@ impl NodeState {
         } else {
             0.0
         };
-        let range = cutoff..=now_u;
-        let ticks = (cutoff * 10.0).ceil() as i64..=(now_u * 10.0).floor() as i64;
+        // Compare the actual serialized instants too. Multiplication by ten
+        // can round a value just outside the range onto an integer tick.
+        let first = deciseconds(cutoff);
+        let end = deciseconds(now_u);
+        let first = first.saturating_add(i64::from(first as f64 / 10. < cutoff));
+        let end = end.saturating_sub(i64::from(end as f64 / 10. > now_u));
+        let visible = first..=end;
+        // Keep two hours of cycle context for AGY holds and glitches, plus
+        // one older baseline per pool. Only visible ticks reach the chart.
+        let context_start = first.saturating_sub(72_000);
+        let mut first_tick = first;
+        let mut baseline: [Option<&AnchorRecord>; 3] = [None; 3];
+        let mut persisted_anchors = Vec::new();
+        for a in self.persisted_anchors.iter().filter(|a| !a.floor_only) {
+            let tick = deciseconds(a.ts_sec);
+            if (context_start..=end).contains(&tick) {
+                first_tick = first_tick.min(tick);
+                persisted_anchors.push(a.clone());
+            } else if (context_start.saturating_sub(864_000)..context_start).contains(&tick) {
+                let prev = &mut baseline[a.pool as usize];
+                if prev.is_none_or(|p| a.rank() > p.rank()) {
+                    *prev = Some(a);
+                }
+            }
+        }
+        let first_tick = baseline
+            .iter()
+            .flatten()
+            .map(|a| deciseconds(a.ts_sec))
+            .fold(first_tick, i64::min);
+        persisted_anchors.extend(baseline.into_iter().flatten().cloned());
+        let ticks = first_tick..=*visible.end();
         let (uncompacted_debits, wal_truncated) =
             snapshot_wal_debits(&self.uncompacted_debits, &ticks);
         HistorySnapshot {
@@ -2254,10 +2561,16 @@ impl NodeState {
                 .cloned()
                 .collect(),
             interner: self.interner.clone(),
+            kappa_ubp_per_ktok: self
+                .fitter
+                .profiles
+                .iter()
+                .map(|(model, p)| (model.clone(), p.kappa_ubp_per_ktok))
+                .collect(),
             debits: self
                 .debits
                 .iter()
-                .filter(|d| range.contains(&d.t))
+                .filter(|d| ticks.contains(&deciseconds(d.t)))
                 .cloned()
                 .collect(),
             uncompacted_debits,
@@ -2265,16 +2578,16 @@ impl NodeState {
             series: self
                 .series
                 .iter()
-                .filter(|p| p["t"].as_f64().is_some_and(|t| range.contains(&t)))
+                .filter(|p| {
+                    p["t"]
+                        .as_f64()
+                        .is_some_and(|t| visible.contains(&deciseconds(t)))
+                })
                 .cloned()
                 .collect(),
-            persisted_anchors: self
-                .persisted_anchors
-                .iter()
-                .filter(|a| !a.floor_only && range.contains(&a.ts_sec))
-                .cloned()
-                .collect(),
-            ticks,
+            persisted_anchors,
+            ticks: visible,
+            attribution_ticks: ticks,
         }
     }
 }
@@ -2310,12 +2623,14 @@ fn snapshot_wal_debits(
 }
 
 pub struct HistorySnapshot {
+    attribution_ticks: std::ops::RangeInclusive<i64>,
     hours: f64,
     now_u: f64,
     node_id: String,
     archive_dir: std::path::PathBuf,
     blocks: Vec<ArchiveBlockInfo>,
     interner: StringInterner,
+    kappa_ubp_per_ktok: HashMap<String, i64>,
     debits: Vec<DebitRow>,
     uncompacted_debits: Vec<ColumnarDebitRecord>,
     wal_truncated: bool,
@@ -2324,12 +2639,97 @@ pub struct HistorySnapshot {
     ticks: std::ops::RangeInclusive<i64>,
 }
 
+// A held reservation is not a confirmation. Debit attribution spans the
+// entire half-open interval between changes in the unheld level.
+fn unlinked_events(
+    pool: PoolCode,
+    samples: &[(i64, f64, i64)],
+    rows: &BTreeMap<(i64, u64), DebitRow>,
+    kappa_ubp_per_ktok: &HashMap<String, i64>,
+    truncated: bool,
+    ticks: &std::ops::RangeInclusive<i64>,
+    events: &mut Vec<Value>,
+) {
+    const EPS: f64 = 1e-6;
+    let codex = pool == PoolCode::Codex;
+    for cycle in samples.chunk_by(|&(t, v, reset), &(next_t, next_v, next_reset)| {
+        if codex {
+            next_v <= v + EPS
+        } else {
+            next_t - t <= 45_000
+                && !is_quota_reset(v, next_v)
+                && !(next_reset > reset && next_v > v + 0.01)
+        }
+    }) {
+        let mut knots = Vec::with_capacity(cycle.len());
+        let mut suffix = f64::NEG_INFINITY;
+        for (i, &(ts, raw, _)) in cycle.iter().enumerate().rev() {
+            let endpoint = i == 0 || i + 1 == cycle.len();
+            let clean = if codex || endpoint {
+                raw
+            } else {
+                raw.min(cycle[i - 1].1.max(cycle[i + 1].1))
+            };
+            suffix = suffix.max(clean);
+            if codex || clean >= suffix - EPS {
+                knots.push((ts, if codex { clean } else { suffix }));
+            }
+        }
+        // Keep the first poll of each plateau so debits before an unchanged
+        // poll still count toward the next confirmed drop.
+        knots.reverse();
+        knots.dedup_by(|a, b| (a.1 - b.1).abs() <= EPS);
+        for pair in knots.windows(2) {
+            let (prev, before) = pair[0];
+            let (cur, after) = pair[1];
+            if !ticks.contains(&cur)
+                || after >= before
+                || (truncated && rows.first_key_value().is_none_or(|((t, _), _)| prev <= *t))
+            {
+                continue;
+            }
+            let drop_bp = (before - after) * 100.0;
+            let local_bp: f64 = rows
+                .range((prev, 0)..(cur, 0))
+                .filter(|(_, d)| d.pool == pool)
+                .map(|(_, d)| {
+                    // Credit the current fit for attribution only. Keep the
+                    // recorded debit unchanged for display.
+                    let kappa = kappa_ubp_per_ktok.get(&d.model).copied().unwrap_or(0);
+                    let fitted_bp =
+                        (d.equiv_out_tokens as f64 / 1000.0) * (kappa as f64 / UBP_PER_BP as f64);
+                    d.delta_bp.max(fitted_bp)
+                })
+                .sum();
+            let unexplained = drop_bp - local_bp;
+            let emit = if codex {
+                (unexplained >= 50.0 && local_bp < drop_bp * 0.55)
+                    || (drop_bp >= 150.0 && unexplained >= 80.0)
+            } else {
+                unexplained + 1e-9 >= 15.0 && unexplained > drop_bp * 0.35 + 1e-9
+            };
+            if emit {
+                events.push(json!({
+                    "t": cur as f64 / 10.0, "pool": pool.as_str(), "model": "__unlinked__",
+                    "bp": (unexplained * 100.0).round() / 100.0,
+                    "dur": ((cur - prev) as f64 / 10.0).clamp(60.0, 3600.0), "unlinked": true,
+                }));
+            }
+        }
+    }
+}
+
 impl HistorySnapshot {
     pub fn build_history_json(self) -> Result<Value, String> {
         let mut series = BTreeMap::new();
-        for point in self.series {
-            if let Some(t) = point["t"].as_f64() {
-                series.insert(deciseconds(t), point);
+        for mut point in self.series {
+            if let Some(tick) = point["t"]
+                .as_f64()
+                .map(deciseconds)
+                .filter(|t| self.ticks.contains(t))
+            {
+                point["t"] = json!(tick as f64 / 10.);
+                series.insert(tick, point);
             }
         }
         // Restore official points evicted by debit traffic. Combine simultaneous
@@ -2342,7 +2742,17 @@ impl HistorySnapshot {
                 *winner = a;
             }
         }
-        for ((ts, _), a) in anchors {
+        let mut official: [Vec<(i64, f64, i64)>; 3] = Default::default();
+        for ((ts, idx), a) in anchors {
+            let value = if a.pool == PoolCode::Codex {
+                a.server_rem_int.unwrap_or(a.rem_pct)
+            } else {
+                a.rem_pct
+            };
+            official[idx].push((ts, value, a.reset_ts_sec));
+            if !self.ticks.contains(&ts) {
+                continue;
+            }
             let point = series.entry(ts).or_insert_with(|| {
                 json!({
                     "t": ts as f64 / 10.0, "kind": "agy_poll",
@@ -2409,9 +2819,23 @@ impl HistorySnapshot {
         AppendOnlyStore::read_archived_debits_in_range(
             &self.archive_dir,
             &self.blocks,
-            self.ticks,
+            self.attribution_ticks,
             merge,
         )?;
+        let mut bucket_events = Vec::new();
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            unlinked_events(
+                pool,
+                &official[pool as usize],
+                &rows,
+                &self.kappa_ubp_per_ktok,
+                truncated,
+                &self.ticks,
+                &mut bucket_events,
+            );
+        }
+        let has_unlinked = !bucket_events.is_empty();
+        let rows = rows.split_off(&(*self.ticks.start(), 0));
         let recent_debits: Vec<Value> = rows
             .values()
             .rev()
@@ -2429,18 +2853,18 @@ impl HistorySnapshot {
                 })
             })
             .collect();
-        let bucket_events: Vec<Value> = rows
-            .into_values()
-            .map(|d| {
-                json!({
-                    "t": d.t,
-                    "pool": d.pool.as_str(),
-                    "model": d.model,
-                    "bp": (d.delta_bp * 100.0).round() / 100.0,
-                    "dur": (d.elapsed_sec * 10.0).round() / 10.0,
-                })
+        bucket_events.extend(rows.into_values().map(|d| {
+            json!({
+                "t": d.t,
+                "pool": d.pool.as_str(),
+                "model": d.model,
+                "bp": (d.delta_bp * 100.0).round() / 100.0,
+                "dur": (d.elapsed_sec * 10.0).round() / 10.0,
             })
-            .collect();
+        }));
+        if has_unlinked {
+            bucket_events.sort_by(|a, b| a["t"].as_f64().partial_cmp(&b["t"].as_f64()).unwrap());
+        }
         let mut history = json!({
             "t": self.now_u, "hours": self.hours,
             "truncated": truncated, "event_limit": HISTORY_EVENT_LIMIT,
@@ -2749,6 +3173,8 @@ impl NodeState {
 
         let mut cloud_bursts: Vec<_> = self.cloud_bursts.iter().flatten().collect();
         cloud_bursts.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut probe = json!(self.probe_metrics);
+        probe["claude_cycle_ping"] = self.ping_status();
         json!({
             "t": now_u,
             "uptime_sec": uptime_sec.round(),
@@ -2762,6 +3188,7 @@ impl NodeState {
                 "mesh_ws_bind": self.config.mesh_ws_bind,
                 "default_proxy": self.config.default_proxy,
                 "anchor_lease_sec": self.config.anchor_lease_sec,
+                "claude_auto_start_cycle": self.config.claude_auto_start_cycle,
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -2817,7 +3244,7 @@ impl NodeState {
                 "archive_total_raw_est_bytes": self.store.metrics.archive_total_raw_est_bytes,
                 "archive_compression_ratio": archive_ratio,
             },
-            "probe": self.probe_metrics,
+            "probe": probe,
         })
     }
 }

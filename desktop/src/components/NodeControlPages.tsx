@@ -117,11 +117,20 @@ export const MeshTransferPage: React.FC<{
     roles?: NodeRole[];
     default_proxy?: string;
     anchor_lease_sec?: number;
+    claude_auto_start_cycle?: boolean;
   }) => Promise<void>;
   onUpsertLink: (link: MeshLinkItem) => Promise<boolean>;
   onDeleteLink: (id: string) => Promise<void>;
 }> = ({ telemetry, t, onUpdateNodeConfig, onUpsertLink, onDeleteLink }) => {
   const { node, links, codec } = telemetry;
+  const ping = telemetry.probe?.claude_cycle_ping;
+  const enabled = node.claude_auto_start_cycle ?? false;
+  const pingState = enabled ? ping?.state ?? "armed" : "disabled";
+  const failed = pingState === "attempted" && ping?.last_outcome?.startsWith("err:");
+  const interrupted = pingState === "attempted" && ping?.last_outcome === "interrupted";
+  const pingLabel = interrupted ? t.cyclePing.interrupted : failed ? t.cyclePing.failed : t.cyclePing[pingState];
+  const pingStatus = pingState === "attempted" && ping?.last_model
+    ? `${pingLabel} · ${ping.last_model}` : pingLabel;
   const [proxyDraft, setProxyDraft] = useState(node.default_proxy || "system");
   const [leaseDraft, setLeaseDraft] = useState(String(node.anchor_lease_sec ?? 120));
   const [showAdd, setShowAdd] = useState(false);
@@ -648,6 +657,27 @@ export const MeshTransferPage: React.FC<{
                 {t.set}
               </button>
             </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-[11px]">
+            <span className="shrink-0 font-medium text-[#9AA3B2]">{t.claudeAutoStart}</span>
+            <span
+              title={pingStatus}
+              className={`ml-auto truncate rounded bg-white/[0.04] px-1.5 py-1 font-mono ${failed ? "text-[#F472B6]" : "text-[#9AA3B2]"}`}
+            >
+              {pingStatus}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-label={t.claudeAutoStart}
+              aria-checked={enabled}
+              disabled={node.claude_auto_start_cycle === undefined}
+              onClick={() => void onUpdateNodeConfig({ claude_auto_start_cycle: !enabled })}
+              className={`arch-control shrink-0 px-3 py-1.5 font-mono cursor-pointer ${enabled ? "text-[#E6B84C]" : "text-[#9AA3B2]"}`}
+            >
+              {enabled ? t.cyclePing.on : t.cyclePing.off}
+            </button>
           </div>
 
           <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-[11px] font-mono text-[#7D8799]">

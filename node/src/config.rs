@@ -119,6 +119,8 @@ pub struct NodeConfig {
     pub cluster_psk: String,
     /// Anchor lease deduplication TTL in seconds (skip redundant official CLI probes if fresh peer anchor < lease_sec)
     pub anchor_lease_sec: f64,
+    #[serde(default)]
+    pub claude_auto_start_cycle: bool,
     /// Data directory for append-only WAL & daily columnar Zstd blocks
     pub data_dir: String,
     /// Global default outbound proxy ("system" | "direct" | "socks5://..." | "http://...")
@@ -154,6 +156,7 @@ impl Default for NodeConfig {
             mesh_ws_bind: String::new(),
             cluster_psk: generate_random_psk(),
             anchor_lease_sec: 135.0,
+            claude_auto_start_cycle: false,
             data_dir,
             default_proxy: "system".to_string(),
             peer_sync_mode: "low_bw".to_string(),

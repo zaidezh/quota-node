@@ -524,6 +524,16 @@ pub async fn handle_inbound_envelope(
             g.codec_stats.relayed_frames = g.codec_stats.relayed_frames.saturating_add(1);
             let mut forwarded = env.clone();
             forwarded.ttl -= 1;
+            // Ingestion normalizes a copy. Strip legacy weight flags from
+            // the forwarded envelope too, without changing its version.
+            if let WirePayload::CurveCrdt {
+                kappa_weight,
+                kappa_ubp_per_ktok,
+                ..
+            } = &mut forwarded.payload
+            {
+                crate::fitting::normalize_curve_kappa(kappa_weight, kappa_ubp_per_ktok);
+            }
             relay = Some(forwarded);
         }
 
@@ -646,6 +656,9 @@ pub async fn ingest_legacy_json_frame(
         }
     }
     let fl_cnt = fl_list.len();
+    if fl_list.iter().any(|f| f.pool == PoolCode::Claude) {
+        g.note_claude_activity();
+    }
     g.remote_flights.insert(peer_id.clone(), fl_list);
 
     if let Some(d_arr) = val.get("d").and_then(|v| v.as_array()) {
@@ -2420,6 +2433,41 @@ mod tests {
         state.write().await.store.flush_wal().unwrap();
         drop(state);
         assert!(dir.boot().ws_anchors[0].is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_strips_legacy_curve_flags_without_reissuing_the_snapshot() {
+        let dir = TestDir::new();
+        let state = Arc::new(RwLock::new(dir.boot()));
+        let (tx, mut rx) = broadcast::channel(2);
+        for weight in [0, 3] {
+            let mut env = envelope(weight + 1, curve("shared"));
+            if let WirePayload::CurveCrdt {
+                kappa_weight,
+                kappa_ubp_per_ktok,
+                ..
+            } = &mut env.payload
+            {
+                *kappa_weight = (1 << 63) | weight;
+                *kappa_ubp_per_ktok = 132;
+            }
+            handle_inbound_envelope(&state, &tx, "in", &env, 1, 1, 1, true, 1000.).await;
+            let (_, relayed) = rx.try_recv().unwrap();
+            assert_eq!(relayed.origin_name, env.origin_name);
+            assert_eq!(relayed.incarnation, env.incarnation);
+            assert_eq!(relayed.seq, env.seq);
+            assert_eq!(relayed.ts_ds, env.ts_ds);
+            let WirePayload::CurveCrdt {
+                kappa_weight,
+                kappa_ubp_per_ktok,
+                ..
+            } = relayed.payload
+            else {
+                panic!("expected a relayed curve");
+            };
+            assert_eq!(kappa_weight, weight);
+            assert_eq!(kappa_ubp_per_ktok, if weight == 0 { 0 } else { 132 });
+        }
     }
 
     #[tokio::test]

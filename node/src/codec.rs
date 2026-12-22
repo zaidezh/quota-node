@@ -1622,6 +1622,34 @@ mod tests {
     }
 
     #[test]
+    fn curve_round_trips_full_kappa_ceiling() {
+        let env = crate::regression::envelope(
+            1,
+            WirePayload::CurveCrdt {
+                model_id: 1,
+                model_name: "claude-opus".into(),
+                pool: PoolCode::Claude,
+                step_count: 1,
+                sum_prefill_ubp: 8000,
+                sum_decode_ubp_per_s: 450,
+                sum_dt_ds: 600,
+                kappa_ubp_per_ktok: 20_000,
+                kappa_weight: 2,
+                calibration_provisional: false,
+            },
+        );
+        let bytes = WireDeltaState::default().encode_envelope(&env).unwrap();
+        let decoded = WireDeltaState::default().decode_envelope(&bytes).unwrap();
+        assert!(matches!(
+            decoded.payload,
+            WirePayload::CurveCrdt {
+                kappa_ubp_per_ktok: 20_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn provisional_curve_preserves_v2_layout_and_following_delta() {
         let mut tx = WireDeltaState::default();
         let mut rx = WireDeltaState::default();

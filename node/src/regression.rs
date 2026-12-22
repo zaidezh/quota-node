@@ -821,10 +821,14 @@ async fn agy_refunds_train_only_the_net_low_water_drop_across_compaction() {
 #[test]
 fn calibration_starts_a_fresh_cycle_on_reset_advance_or_five_point_jump() {
     let pool = PoolCode::Claude;
-    for (reset, rem) in [(20_000, 79.0), (10_000, 85.0)] {
+    for (reset, start, rem) in [
+        (20_000, 80.0, 79.0),
+        (10_000, 80.0, 85.0),
+        (10_000, 0.52_f64 * 100.0, 0.57_f64 * 100.0),
+    ] {
         let dir = TestDir::new();
         let mut st = dir.boot();
-        let mut open = reading(pool, 1000.0, 80.0);
+        let mut open = reading(pool, 1000.0, start);
         open.reset_ts_sec = 10_000;
         st.record_anchor(open, false, true);
         st.record_local_debit(1050.0, pool, "old", 100_000, 10.0, 700);
@@ -873,7 +877,8 @@ fn agy_settlement_gates_distinguish_linked_tokens_from_cloud_burn() {
                 assert_eq!(st.cloud_bursts[idx][0].delta_pct, 0.25);
             } else {
                 assert_eq!(stats.windows, 1);
-                let predicted = i128::from(tokens) * 95 / 1000;
+                let prior = if pool == PoolCode::Claude { 850 } else { 95 };
+                let predicted = i128::from(tokens) * prior / 1000;
                 assert_eq!(stats.signed_err_sum_ubp, predicted - i128::from(drop));
             }
         }
@@ -1484,6 +1489,306 @@ async fn history_merges_out_of_order_wal_ram_and_archives_and_restores_anchor_se
 }
 
 #[test]
+fn history_attributes_only_unexplained_official_drops_at_confirmation() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    // The first interval crosses the cutoff (10,000). A newer version floor
+    // is not a reading, and the official integer wins over a smooth estimate.
+    // The last official baseline predates the two-hour cycle context.
+    let mut first = reading(pool, 2000.0, 89.6);
+    first.server_rem_int = Some(90.0);
+    let mut floor = reading(pool, 9000.0, 20.0);
+    floor.floor_only = true;
+    st.persisted_anchors = vec![
+        reading(pool, 10000.0, 88.0),
+        floor,
+        first,
+        reading(pool, 1000.0, 92.0),
+        reading(pool, 10000.01, 89.0),
+        reading(pool, 10100.0, 100.0),
+        reading(pool, 10110.0, 99.0),
+        reading(pool, 10180.0, 96.0),
+    ];
+    st.fitter.get_or_create("test", pool).kappa_ubp_per_ktok = 1000;
+    st.record_local_debit(10110., pool, "test", 60_000, 5., 500);
+    st.record_local_debit(10120., pool, "test", 200_000, 5., 500);
+    let h = st
+        .history_snapshot(1., 13600.)
+        .build_history_json()
+        .unwrap();
+    let events = h["bucket_events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events[0],
+        serde_json::json!({
+            "t": 10000.0, "pool":"codex", "model":"__unlinked__", "unlinked":true,
+            "bp":200.0, "dur":3600.0
+        })
+    );
+    // The 10110 debit belongs to the next interval, not the drop ending here.
+    assert_eq!(events[1]["unlinked"], true);
+    assert_eq!(events[1]["bp"], 100.0);
+    assert_eq!(events[1]["t"], 10110.0);
+    assert_eq!(h["recent_debits"].as_array().unwrap().len(), 2);
+    assert_eq!(h["series"][0]["t"], 10000.);
+    st.record_local_debit(9500., pool, "test", 200_000, 5., 500);
+    let h = st
+        .history_snapshot(1., 13600.)
+        .build_history_json()
+        .unwrap();
+    assert_eq!(h["bucket_events"].as_array().unwrap().len(), 3);
+    assert_eq!(h["recent_debits"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn history_debit_boundaries_survive_arrival_order_and_archive_recovery() {
+    let pool = PoolCode::Codex;
+    for ts in [100., 160.] {
+        for before in [true, false] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            let debit = |s: &mut NodeState| {
+                s.record_debit("local", "gpt-5", synthetic_debit(ts, pool, 100_000))
+                    .unwrap();
+            };
+            if before {
+                debit(&mut st);
+            }
+            for (t, v) in [(100., 90.), (160., 89.)] {
+                assert!(st.record_anchor(reading(pool, t, v), false, true));
+            }
+            if !before {
+                debit(&mut st);
+            }
+            let verify = |s: &NodeState| {
+                let h = s.history_snapshot(0., 200.).build_history_json().unwrap();
+                let events = h["bucket_events"].as_array().unwrap();
+                assert_eq!(events.len(), if ts == 100. { 1 } else { 2 });
+                let cloud = events.iter().find(|e| e["unlinked"] == true);
+                assert_eq!(
+                    cloud.map(|e| e["bp"].as_f64().unwrap()),
+                    (ts == 160.).then_some(100.)
+                );
+            };
+            verify(&st);
+            compact(st).await;
+            let restored = dir.boot();
+            assert!(restored.uncompacted_debits.is_empty());
+            verify(&restored);
+        }
+    }
+}
+
+#[test]
+fn history_attribution_counts_local_debits_across_a_codex_plateau() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    for t in [100., 200., 300., 400., 550.] {
+        st.record_anchor(reading(pool, t, 49.), false, true);
+    }
+    st.record_anchor(reading(pool, 560., 48.), false, true);
+    for i in 0..50 {
+        let t = 120. + 380. * i as f64 / 49.;
+        st.record_debit("local", "gpt-5", synthetic_debit(t, pool, 2_000))
+            .unwrap();
+    }
+    st.record_debit("local", "gpt-5", synthetic_debit(555., pool, 500))
+        .unwrap();
+
+    let h = st.history_snapshot(0., 560.).build_history_json().unwrap();
+    let events = h["bucket_events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["unlinked"] != true));
+    assert_eq!(events.len(), 51);
+}
+
+#[test]
+fn history_attribution_keeps_pure_cloud_drop_at_codex_plateau_end() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Codex;
+    for t in [100., 200., 300., 400.] {
+        st.record_anchor(reading(pool, t, 63.), false, true);
+    }
+    st.record_anchor(reading(pool, 500., 62.), false, true);
+
+    let h = st.history_snapshot(0., 500.).build_history_json().unwrap();
+    let events = h["bucket_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["unlinked"], true);
+    assert_eq!(events[0]["t"], 500.);
+    assert_eq!(events[0]["bp"], 100.);
+    assert_eq!(events[0]["dur"], 400.);
+}
+
+#[test]
+fn history_attribution_counts_agy_debit_before_unchanged_settlement_poll() {
+    for pool in [PoolCode::Claude, PoolCode::Gemini] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_anchor(reading(pool, 100., 6.15), false, true);
+        st.record_debit("local", "linked", synthetic_debit(130., pool, 120_000))
+            .unwrap();
+        st.record_anchor(reading(pool, 140., 6.15), false, true);
+        st.record_anchor(reading(pool, 160., 4.95), false, true);
+
+        let h = st.history_snapshot(0., 160.).build_history_json().unwrap();
+        let events = h["bucket_events"].as_array().unwrap();
+        assert!(events.iter().all(|e| e["unlinked"] != true), "{pool:?}");
+        assert_eq!(events.len(), 1);
+    }
+}
+
+#[test]
+fn history_attribution_uses_current_kappa_without_repricing_displayed_debits() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Claude;
+    let model = "claude-opus";
+    st.record_anchor(reading(pool, 100., 6.15), false, true);
+    let mut debit = synthetic_debit(130., pool, 58_000);
+    debit.equiv_out_tokens = 30_000;
+    st.record_debit("local", model, debit).unwrap();
+    st.record_anchor(reading(pool, 160., 4.95), false, true);
+    st.fitter.get_or_create(model, pool).kappa_ubp_per_ktok = 4_000;
+
+    let h = st.history_snapshot(0., 160.).build_history_json().unwrap();
+    let events = h["bucket_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_ne!(events[0]["unlinked"], true);
+    assert_eq!(events[0]["bp"], 58.);
+    assert_eq!(h["recent_debits"][0]["delta_bp"], 58.);
+}
+
+#[test]
+fn agy_confirmation_knots_ignore_reservations_and_single_poll_glitches() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        for (values, debit, reset, expected) in [
+            ([90., 87., 89.], true, 0, None),
+            ([90., 91., 90.], false, 0, None),
+            ([96., 95., 100.], false, 0, Some(160.)),
+            ([53., 0.52 * 100., 0.57 * 100.], false, 0, Some(160.)),
+            ([96., 95., 97.], false, 1000, Some(160.)),
+        ] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            for (t, v) in [100., 160., 220.].into_iter().zip(values) {
+                let mut a = reading(pool, t, v);
+                if t == 220. {
+                    a.reset_ts_sec = reset;
+                }
+                st.record_anchor(a, false, true);
+            }
+            if debit {
+                st.record_debit("local", "linked", synthetic_debit(190., pool, 100_000))
+                    .unwrap();
+            }
+            let h = st.history_snapshot(0., 230.).build_history_json().unwrap();
+            let cloud: Vec<_> = h["bucket_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["unlinked"] == true)
+                .map(|e| {
+                    assert_eq!(e["bp"], 100.);
+                    e["t"].as_f64().unwrap()
+                })
+                .collect();
+            assert_eq!(
+                cloud,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{values:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_history_keeps_pre_cutoff_glitches_and_holds_out_of_visible_events() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        for (middle, end, linked, expected_bp) in [
+            (91., 90., false, None),
+            (87., 89., true, None),
+            (87., 89., false, Some(100.)),
+        ] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            // Cutoff is 10_000. Both the initial reading and the hold are outside.
+            for (t, v) in [(3000., 90.), (7200., middle), (10010., end)] {
+                st.record_anchor(reading(pool, t, v), false, true);
+            }
+            if linked {
+                st.record_debit("local", "linked", synthetic_debit(4000., pool, 100_000))
+                    .unwrap();
+            }
+            st.series.clear();
+            let h = st
+                .history_snapshot(1., 13600.)
+                .build_history_json()
+                .unwrap();
+            assert_eq!(h["series"].as_array().unwrap().len(), 1);
+            assert_eq!(h["series"][0]["t"], 10010.);
+            assert!(h["recent_debits"].as_array().unwrap().is_empty());
+            let events = h["bucket_events"].as_array().unwrap();
+            assert_eq!(events.len(), usize::from(expected_bp.is_some()), "{h}");
+            if let Some(bp) = expected_bp {
+                assert_eq!(events[0]["t"], 10010.);
+                assert_eq!(events[0]["bp"], bp);
+                assert_eq!(events[0]["unlinked"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn history_uses_visible_ticks_for_restored_points_and_synthetic_drops() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    for (t, v) in [(10., 95.), (100.04, 94.), (101., 93.), (200.06, 92.)] {
+        st.record_anchor(reading(PoolCode::Codex, t, v), false, true);
+    }
+    st.series.clear();
+    let h = st
+        .history_snapshot((200.07 - 100.03) / 3600., 200.07)
+        .build_history_json()
+        .unwrap();
+    for key in ["series", "bucket_events"] {
+        assert_eq!(h[key].as_array().unwrap().len(), 1, "{h}");
+        assert_eq!(h[key][0]["t"], 101.);
+    }
+}
+
+#[test]
+fn agy_history_lifts_holds_before_measuring_drops_within_each_cycle() {
+    let dir = TestDir::new();
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let mut st = dir.boot();
+        for (t, v) in [
+            (1., 90.),
+            (61., 87.),
+            (121., 90.),
+            (181., 89.85),
+            (241., 100.),
+            (301., 99.9),
+            (5000., 85.),
+            (5060., 84.),
+        ] {
+            st.record_anchor(reading(pool, t, v), false, true);
+        }
+        let h = st.history_snapshot(0., 5100.).build_history_json().unwrap();
+        let events = h["bucket_events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        // The isolated rebound at 121 is capped by its 89.85% neighbor.
+        assert_eq!(events[0]["t"], 121.);
+        assert_eq!(events[0]["bp"], 15.);
+        assert_eq!(events[1]["t"], 5060.);
+        assert_eq!(events[1]["bp"], 100.);
+        assert!(h["recent_debits"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn all_time_history_keeps_newest_events_even_for_unsorted_input() {
     let dir = TestDir::new();
     let mut st = dir.boot();
@@ -1502,6 +1807,12 @@ fn all_time_history_keeps_newest_events_even_for_unsorted_input() {
     assert_eq!(small["event_limit"], 120_000);
     // Isolate the WAL flag from the merge, then check both sides of the
     // cap with a RAM row and exactly 120,000 matching WAL rows.
+    // The first retained tick can be incomplete. Even a large drop
+    // beginning exactly there cannot be safely attributed to cloud.
+    st.persisted_anchors = vec![
+        reading(PoolCode::Codex, 12010.4, 99.),
+        reading(PoolCode::Codex, 12011., 90.),
+    ];
     let ram = std::mem::take(&mut st.debits);
     let h = st
         .history_snapshot(0.0, 30_000.)
@@ -1518,6 +1829,7 @@ fn all_time_history_keeps_newest_events_even_for_unsorted_input() {
     assert_eq!(bucket.last().unwrap()["t"], recent[0]["t"]);
     drop(h);
 
+    st.persisted_anchors.clear();
     st.debits = ram;
     st.uncompacted_debits.truncate(120_000);
     // A duplicate of the oldest retained row arrives after reaching the limit.
@@ -1774,7 +2086,7 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
 }
 
 #[test]
-fn stronger_calibration_and_newer_snapshot_join_independently() {
+fn newer_same_origin_snapshot_supersedes_higher_weight_in_either_order() {
     let a = TestDir::new();
     let b = TestDir::new();
     let mut left = a.boot();
@@ -1791,7 +2103,7 @@ fn stronger_calibration_and_newer_snapshot_join_independently() {
     let p = &left.fitter.profiles["gpt-5"];
     assert_eq!(
         (p.step_count, p.kappa_ubp_per_ktok, p.kappa_weight),
-        (16, 175, 9)
+        (16, 125, 4)
     );
 }
 
@@ -1901,10 +2213,11 @@ fn window_messages(tokens: u64, amount: i64, kappa: i64, server_rem_ubp: i64) ->
         *actual_ubp = amount;
         *equiv_out_tokens = tokens;
     }
-    let mut curve = remote_curve(2, 1, kappa, 2);
+    // Leave sequence 2 for a delayed snapshot preceding this calibration.
+    let mut curve = remote_curve(3, 1, kappa, 2);
     curve.ts_ds = 10_600;
     let mut anchor = envelope(
-        3,
+        4,
         WirePayload::AnchorResidual {
             pool: PoolCode::Codex,
             server_rem_ubp,
@@ -1986,7 +2299,7 @@ async fn anchor_curve_and_debit_permutations_train_once_across_compaction() {
             compact(st).await;
             let mut st = dir.boot();
             verify(&st);
-            let mut old = remote_curve(4, 2, 200, 9);
+            let mut old = remote_curve(2, 1, 200, 9);
             old.ts_ds = 10500;
             assert!(st.ingest_remote_envelope(&old, 1070.0));
             verify(&st);
@@ -2102,7 +2415,8 @@ async fn two_calibrated_peers_exchange_authoritative_curves_and_anchors() {
                 p.calibrated_until_ts_ds,
                 p.calibration_provisional
             ),
-            (156, 7, 10600, false)
+            // The weight-six peer is established, so 132 advances by at most 10%.
+            (145, 7, 10600, false)
         );
         assert_eq!(st.pools[0].rem_pct, Some(79.8));
         assert_eq!(st.debits.len(), 2);
@@ -2480,6 +2794,288 @@ fn delayed_calibration_after_thirty_hours_matches_wal_recovery() {
     );
     assert_eq!(recovered.fitter.profiles["gpt-5"].oos_windows, 1);
     assert_eq!(live, recovered.fitter);
+}
+
+#[tokio::test]
+async fn same_tick_rollback_preserves_newer_peer_calibration_across_restart() {
+    let pool = PoolCode::Codex;
+    let model = "gpt-5";
+    let prepare = |dir: &TestDir, id: &str, end: f64, remaining| {
+        let mut st = dir.boot_as(id);
+        let poll = |t, rem| AnchorRecord {
+            origin_node: id.into(),
+            ..reading(pool, t, rem)
+        };
+        assert!(st.record_anchor(poll(end - 60., 80.), false, true));
+        st.record_local_debit(end - 10., pool, model, 100_000, 10., 700);
+        assert!(st.record_anchor(poll(end, remaining), false, true));
+        st
+    };
+    let selected = |st: &NodeState| {
+        let p = &st.fitter.profiles[model];
+        (p.calibrated_until_ts_ds, p.kappa_ubp_per_ktok)
+    };
+    for rollback_first in [false, true] {
+        let a = TestDir::new();
+        let b = TestDir::new();
+        let mut left = prepare(&a, "local", 100., 79.8);
+        let mut right = prepare(&b, "peer", 150., 79.9);
+        let earlier = selected(&left);
+        let expected = selected(&right);
+        assert_eq!((earlier.0, expected.0), (1000, 1500));
+        assert_ne!(earlier.1, expected.1);
+        assert!(right.ingest_remote_envelope(left.outbound_queue.back().unwrap(), 150.));
+        assert!(left.ingest_remote_envelope(right.outbound_queue.back().unwrap(), 150.));
+        assert_eq!(selected(&left), expected);
+        assert_eq!(selected(&right), expected);
+
+        left.record_local_debit(160., pool, model, 100_000, 10., 700);
+        assert!(left.record_anchor(reading(pool, 200., 79.6), false, true));
+        let tentative = left.outbound_queue.back().unwrap().clone();
+        assert_eq!(tentative.ts_ds, 2000);
+        if !rollback_first {
+            assert!(right.ingest_remote_envelope(&tentative, 200.));
+            assert_eq!(selected(&right), selected(&left));
+            assert_eq!(selected(&right).0, 2000);
+        }
+        // The larger same-tick drop fails the dirty-window check on A.
+        assert!(left.record_anchor(reading(pool, 200., 77.), false, true));
+        let rollback = left.outbound_queue.back().unwrap();
+        assert!(rollback.seq > tentative.seq);
+        assert!(right.ingest_remote_envelope(rollback, 200.));
+        if rollback_first {
+            assert!(right.ingest_remote_envelope(&tentative, 200.));
+        }
+        let verify = |st: &NodeState| {
+            assert_eq!(selected(st), expected);
+            let local = &st.fitter.profiles[model].by_origin["local"];
+            assert_eq!(
+                (local.calibrated_until_ts_ds, local.kappa_ubp_per_ktok),
+                earlier
+            );
+        };
+        verify(&left);
+        verify(&right);
+        assert_eq!(rollback.ts_ds, earlier.0);
+        assert!(matches!(
+            rollback.payload,
+            WirePayload::CurveCrdt {
+                kappa_weight: 2,
+                ..
+            }
+        ));
+        compact(left).await;
+        compact(right).await;
+        verify(&a.boot());
+        verify(&b.boot_as("peer"));
+    }
+}
+
+#[tokio::test]
+async fn published_third_window_reanchor_is_retracted_on_both_peers_after_restart() {
+    use crate::codec::WireDeltaState;
+    let a = TestDir::new();
+    let b = TestDir::new();
+    let mut sender = a.boot();
+    let mut receiver = b.boot_as("receiver");
+    let pool = PoolCode::Claude;
+    let model = "claude-opus-4";
+    let price = |s: &NodeState| s.fitter.profiles[model].kappa_ubp_per_ktok;
+    let transmit = |env: &MeshEnvelope, st: &mut NodeState| {
+        let mut rx = WireDeltaState::default();
+        let wire = WireDeltaState::default().encode_link(std::slice::from_ref(env));
+        let curve = wire
+            .iter()
+            .map(|frame| rx.decode_envelope(frame).unwrap())
+            .last()
+            .unwrap();
+        assert!(st.ingest_remote_envelope(&curve, 1360.));
+    };
+    sender.record_anchor(reading(pool, 1000., 90.), false, true);
+    for i in 1..=6 {
+        let t = 1000. + i as f64 * 60.;
+        sender.record_local_debit(t - 10., pool, model, 40_000, 5., 500);
+        let remaining = 90. - 1.4 * i.min(3) as f64 - 3. * (i - 3).max(0) as f64;
+        sender.record_anchor(reading(pool, t, remaining), false, true);
+    }
+    assert_eq!(sender.fitter.dirty_windows_rejected, 2);
+    assert_eq!(price(&sender), 5500);
+    let stale = sender.outbound_queue.back().unwrap().clone();
+    assert!(matches!(stale.payload, WirePayload::CurveCrdt { .. }));
+    transmit(&stale, &mut receiver);
+    assert_eq!(price(&receiver), 5500);
+    assert!(sender.record_anchor(reading(pool, 1360., 68.), false, true));
+    assert!(!sender.outbound_queue.iter().any(|e| e.seq == stale.seq));
+    let correction = sender.outbound_queue.back().unwrap();
+    assert_eq!(correction.ts_ds, 11_800); // Last accepted window ended at 1180s.
+    transmit(correction, &mut receiver);
+    let c = TestDir::new();
+    let mut reversed = c.boot_as("reversed");
+    transmit(correction, &mut reversed);
+    transmit(&stale, &mut reversed);
+    assert_eq!(price(&reversed), 3500);
+    for (st, dir, id) in [(sender, &a, "local"), (receiver, &b, "receiver")] {
+        assert_eq!(price(&st), 3500);
+        assert_eq!(st.fitter.profiles[model].kappa_weight, 4);
+        compact(st).await;
+        let restored = dir.boot_as(id);
+        assert_eq!(price(&restored), 3500);
+        assert_eq!(restored.fitter.profiles[model].kappa_weight, 4);
+    }
+}
+
+#[test]
+fn same_tick_rollback_does_not_republish_a_stale_peer_price() {
+    let a = TestDir::new();
+    let b = TestDir::new();
+    let mut left = a.boot();
+    let mut right = b.boot_as("peer");
+    let pool = PoolCode::Codex;
+    let model = "gpt-5";
+    let peer_poll = |t, v| AnchorRecord {
+        origin_node: "peer".into(),
+        ..reading(pool, t, v)
+    };
+    right.record_anchor(peer_poll(880., 80.), false, true);
+    right.record_local_debit(900., pool, model, 100_000, 10., 700);
+    right.record_anchor(peer_poll(940., 79.8), false, true);
+    assert!(left.ingest_remote_envelope(right.outbound_queue.back().unwrap(), 940.));
+    // Only the peer sees its second update until after the rollback.
+    right.record_local_debit(950., pool, model, 100_000, 10., 700);
+    right.record_anchor(peer_poll(1000., 79.7), false, true);
+    let latest = right.outbound_queue.back().unwrap().clone();
+    let price = |s: &NodeState| {
+        let p = &s.fitter.profiles[model];
+        (
+            p.kappa_ubp_per_ktok,
+            p.kappa_weight,
+            p.calibrated_until_ts_ds,
+        )
+    };
+    let expected = price(&right);
+    assert_ne!(price(&left).0, expected.0);
+
+    left.record_anchor(reading(pool, 1000., 79.7), false, true);
+    left.record_local_debit(1010., pool, model, 100_000, 10., 700);
+    left.record_anchor(reading(pool, 1060., 79.5), false, true);
+    assert!(right.ingest_remote_envelope(left.outbound_queue.back().unwrap(), 1060.));
+    assert_ne!(price(&right), expected);
+    assert!(left.record_anchor(reading(pool, 1060., 77.), false, true));
+    let rollback = left.outbound_queue.back().unwrap();
+    assert_eq!(rollback.ts_ds, 0);
+    assert!(matches!(
+        rollback.payload,
+        WirePayload::CurveCrdt {
+            kappa_weight: 0,
+            ..
+        }
+    ));
+    assert!(right.ingest_remote_envelope(rollback, 1060.));
+    assert!(left.ingest_remote_envelope(&latest, 1061.));
+    for st in [&left, &right] {
+        let local = &st.fitter.profiles[model].by_origin["local"];
+        assert_eq!(
+            (
+                local.step_count,
+                local.kappa_weight,
+                local.kappa_ubp_per_ktok
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(price(st), expected);
+    }
+}
+
+#[test]
+fn retracting_the_only_calibrated_origin_restores_the_prior() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    assert!(st.ingest_remote_envelope(&remote_curve(1, 2, 300, 5), 1000.));
+    assert!(st.ingest_remote_envelope(&remote_curve(2, 2, 0, 1 << 63), 1000.));
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!((p.kappa_ubp_per_ktok, p.kappa_weight), (95, 1));
+    assert_eq!(p.calibrated_until_ts_ds, 0);
+    assert!(!p.calibration_provisional);
+    assert_eq!(p.status, "prior");
+    assert_eq!(p.step_count, 2);
+}
+
+#[test]
+fn wal_and_wire_curve_weights_are_normalized_before_selection() {
+    use crate::fitting::OriginFitStats;
+    let flag = 1u64 << 63;
+    let cap = (1u64 << 62) - 1;
+    for (raw, weight) in [(flag | 3, 3), (flag, 0), (flag - 1, cap), (u64::MAX, cap)] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let event_ordinal = st.store.alloc_ordinal();
+        st.store.stage_curve(crate::storage::CurveRecord {
+            event_ordinal,
+            origin: "remote".into(),
+            model: "gpt-5".into(),
+            pool: PoolCode::Codex,
+            stats: OriginFitStats {
+                debit_seq_frontier: (3, 1),
+                calibration_version: (3, 1),
+                calibrated_until_ts_ds: 10000,
+                kappa_weight: raw,
+                kappa_ubp_per_ktok: 300,
+                ..Default::default()
+            },
+        });
+        st.store.flush_wal().unwrap();
+        drop(st);
+        let replayed = dir.boot();
+        let peer = TestDir::new();
+        let mut live = peer.boot();
+        assert!(live.ingest_remote_envelope(&remote_curve(1, 0, 300, raw), 1000.));
+        for st in [&replayed, &live] {
+            let p = &st.fitter.profiles["gpt-5"];
+            let stats = &p.by_origin["remote"];
+            assert_eq!(stats.kappa_weight, weight);
+            assert_eq!(stats.kappa_ubp_per_ktok, if weight == 0 { 0 } else { 300 });
+            assert_eq!(p.kappa_weight, weight.max(1));
+            assert_eq!(p.kappa_ubp_per_ktok, if weight == 0 { 95 } else { 300 });
+            let json = st.build_node_telemetry_json(1000.);
+            let model = json["fitting"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model"] == "gpt-5")
+                .unwrap();
+            assert_eq!(model["kappa_weight"], weight.max(1));
+        }
+    }
+}
+
+#[test]
+fn calibration_weight_saturates_without_marking_a_correction() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let cap = (1u64 << 62) - 1;
+    let pool = PoolCode::Codex;
+    assert!(st.ingest_remote_envelope(&remote_curve(1, 1, 100, cap), 1000.));
+    st.record_anchor(reading(pool, 1000., 80.), false, true);
+    st.record_local_debit(1010., pool, "gpt-5", 100_000, 10., 700);
+    st.record_anchor(reading(pool, 1060., 79.9), false, true);
+    let p = &st.fitter.profiles["gpt-5"];
+    assert_eq!(p.kappa_weight, cap);
+    assert_eq!(p.by_origin["local"].kappa_weight, cap);
+    assert!(matches!(st.outbound_queue.back().unwrap().payload,
+        WirePayload::CurveCrdt { kappa_weight, .. } if kappa_weight == cap));
+}
+
+#[tokio::test]
+async fn invalid_peer_prices_never_reach_the_curve_log() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    for (i, k) in [-1, 0, 14, 20_001].into_iter().enumerate() {
+        assert!(!st.ingest_remote_envelope(&remote_curve(i as u64 + 1, 1, k, 2), 1000.));
+    }
+    assert!(st.fitter.profiles["gpt-5"].by_origin.is_empty());
+    assert!(st.ingest_remote_envelope(&remote_curve(5, 1, 0, 0), 1000.));
+    compact(st).await;
+    assert_eq!(dir.boot().fitter.profiles["gpt-5"].kappa_ubp_per_ktok, 95);
 }
 
 #[tokio::test]

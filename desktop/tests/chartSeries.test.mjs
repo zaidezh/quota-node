@@ -72,6 +72,94 @@ test("an AGY poll one second before confirmation preserves the Codex snap in bot
   }
 });
 
+test("unlinked buckets share height by cost without adding calls or concurrency", async (t) => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+  const { aggregatePoolBuckets, unlinkedFraction, QuotaChart } =
+    await server.ssrLoadModule("/src/components/QuotaChart.tsx");
+  const cloud = { t: 120, pool: "codex", model: "__unlinked__", bp: 75, dur: 3600 };
+  const call = { ...cloud, model: "gpt-5", bp: 25, dur: 30 };
+  const events = [cloud, call, { ...cloud, t: 240, unlinked: true, model: "unknown" }];
+  const { buckets, families, maxConc, totalCalls } = aggregatePoolBuckets(events, "codex", 0, 240, 60);
+  assert.equal(buckets.length, 2);
+  assert.equal(totalCalls, 1);
+  assert.equal(families.length, 1);
+  assert.equal(maxConc, 1);
+  assert.equal(buckets[0].concurrency, 0.5);
+  assert.equal(buckets[1].calls, 0);
+  assert.equal(buckets[1].concurrency, 0);
+  assert.deepEqual(buckets.map(unlinkedFraction), [0.75, 1]);
+  assert.equal(unlinkedFraction({ ...buckets[0], knownBp: 0 }), 0.85);
+  assert.equal(unlinkedFraction({ ...buckets[0], knownBp: 1000 }), 0.15);
+  const pool = { remPct: null, ratePctPerH: 0, resetUnix: null };
+  for (const lang of ["zh", "en"]) {
+    const svg = renderToStaticMarkup(createElement(QuotaChart, {
+      series: [], bucketEvents: events, lang, viewMode: "buckets", axisMode: "unified",
+      density: "fine", autoZoom: false, show5h: false, rangeFrom: 0, rangeTo: 240, nowUnix: 240,
+      pools: {
+        codex: { ...pool, name: "Codex" }, gemini: { ...pool, name: "Gemini" },
+        claude: { ...pool, name: "Claude" },
+      },
+    }));
+    assert.ok(svg.includes(lang === "en" ? "☁ Unlinked" : "☁ 未关联"));
+    assert.ok(svg.includes('fill="url(#'));
+    assert.ok(!svg.includes("__unlinked__"));
+  }
+});
+
+test("five-point resets survive fraction-to-percent rounding", () => {
+  const jump = 0.57 * 100 - 0.52 * 100;
+  for (const codex of [false, true]) {
+    assert.equal(isSeriesBreak(60, 4.9999, codex), false);
+    assert.equal(isSeriesBreak(60, 5, codex), true);
+    assert.equal(isSeriesBreak(60, jump, codex), true);
+  }
+  assert.equal(isSeriesBreak(0, jump, true), false);
+});
+
+test("activity-only reset lanes clip current stripes and fit long family labels", async (t) => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+  const { QuotaChart } = await server.ssrLoadModule("/src/components/QuotaChart.tsx");
+  const nowUnix = 1_000_000;
+  const pool = { remPct: null, ratePctPerH: 0, resetUnix: nowUnix + 302400 };
+  const cloud = { t: nowUnix - 1, pool: "claude", model: "__unlinked__", bp: 50, dur: 300 };
+  const alias = "Very long family name ".repeat(10).trim();
+  for (const axisMode of ["reset_split", "reset_align"]) {
+    const props = {
+      series: [], lang: "en", viewMode: "buckets", axisMode, bucketEvents: [cloud],
+      density: "std", autoZoom: false, show5h: false, rangeFrom: 0, rangeTo: nowUnix, nowUnix,
+      pools: {
+        codex: { ...pool, name: "Codex" }, gemini: { ...pool, name: "Gemini" },
+        claude: { ...pool, name: "Claude" },
+      },
+    };
+    const render = extras => renderToStaticMarkup(createElement(QuotaChart, { ...props, ...extras }));
+    const svg = render({});
+    assert.ok(svg.includes("☁ Unlinked"));
+    const stripe = svg.match(/<rect x="([^"]+)" y="[^"]+" width="([^"]+)" height="[^"]+" fill="url\(#/);
+    assert.ok(stripe);
+    // Mid-cycle now falls halfway across the 898px plot, after its 46px left inset.
+    assert.ok(+stripe[1] < 495 && +stripe[1] + +stripe[2] <= 495);
+    assert.ok(!render({ viewMode: "overlay" }).includes("<svg"));
+    const mixed = render({
+      bucketEvents: [cloud, { ...cloud, model: "opus" }],
+      modelAliases: { opus: alias },
+    });
+    assert.ok(mixed.includes("Very long") && mixed.includes("…") && !mixed.includes(alias));
+  }
+});
+
 test("short gaps snap while tiny corrections and local debits keep their original points", () => {
   const series = [
     { t: 0, kind: "server_step", codexSmoothPct: 80 },

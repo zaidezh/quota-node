@@ -13,7 +13,7 @@ test("engine renders confidence states, official errors and legacy telemetry in 
     optimizeDeps: { noDiscovery: true },
   });
   t.after(() => server.close());
-  const { EngineStoragePage } = await server.ssrLoadModule("/src/components/NodeControlPages.tsx");
+  const { EngineStoragePage, MeshTransferPage } = await server.ssrLoadModule("/src/components/NodeControlPages.tsx");
   const { useI18n } = await server.ssrLoadModule("/src/i18n.ts");
   const model = {
     pool: "codex", prefill_bp: 1, decode_bps: 1, kappa_bp_per_ktok: 1,
@@ -25,6 +25,23 @@ test("engine renders confidence states, official errors and legacy telemetry in 
   };
   for (const lang of ["en", "zh"]) {
     const { t: labels } = useI18n(lang);
+    const renderMatrix = (enabled, status) => renderToStaticMarkup(createElement(MeshTransferPage, {
+      t: labels,
+      telemetry: {
+        ...telemetry, node: { display_name: "local", roles: [], claude_auto_start_cycle: enabled },
+        links: [], codec: { frames_tx: 0, frames_rx: 0 }, probe: { claude_cycle_ping: status },
+      },
+    }));
+    const legacyMatrix = renderMatrix(undefined, undefined);
+    assert.ok(legacyMatrix.includes(labels.claudeAutoStart));
+    assert.ok(legacyMatrix.includes('aria-checked="false"'));
+    assert.ok(legacyMatrix.includes(labels.cyclePing.disabled));
+    const status = { state: "attempted", last_model: "claude-haiku", last_outcome: "ok" };
+    const attempted = renderMatrix(true, status);
+    assert.ok(attempted.includes('aria-checked="true"'));
+    assert.ok(attempted.includes(labels.cyclePing.attempted + " · claude-haiku"));
+    assert.ok(renderMatrix(true, { ...status, last_outcome: "err: timeout" }).includes(labels.cyclePing.failed));
+    assert.ok(renderMatrix(true, { ...status, last_outcome: "interrupted" }).includes(labels.cyclePing.interrupted));
     const render = (fitting) => renderToStaticMarkup(createElement(EngineStoragePage, {
       t: labels, telemetry: { ...telemetry, fitting },
     }));

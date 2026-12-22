@@ -154,7 +154,7 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
         return Json(json!({ "ok": false, "error": format!("mode save failed: {e}") }));
     }
-    g.config = candidate;
+    g.replace_config(candidate);
     Json(json!({ "ok": true, "mode": m }))
 }
 
@@ -177,6 +177,7 @@ struct NodeConfigPatch {
     roles: Option<Vec<NodeRole>>,
     default_proxy: Option<String>,
     anchor_lease_sec: Option<f64>,
+    claude_auto_start_cycle: Option<bool>,
     cluster_psk: Option<String>,
 }
 
@@ -211,18 +212,38 @@ async fn put_node_config(
             candidate.cluster_psk = psk;
         }
     }
-    // P1-22: Persist candidate config BEFORE mutating runtime state and propagate real errors!
+    if let Some(enabled) = patch.claude_auto_start_cycle {
+        candidate.claude_auto_start_cycle = enabled;
+    }
+    let enabling = candidate.claude_auto_start_cycle && !g.config.claude_auto_start_cycle;
+    // Commit the latch first while the feature is still disabled. A crash
+    // between the two writes cannot start a command.
+    let previous = g.claude_ping.clone();
+    if enabling && g.rearm_ping().is_err() {
+        return Json(json!({"ok":false,"error":"could not persist Claude cycle latch"}));
+    }
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
+        if enabling {
+            if let Err(rollback) = g.save_ping(previous.clone()) {
+                g.claude_ping = previous;
+                return Json(
+                    json!({"ok":false,"error":format!("config save failed: {e}. Claude cycle latch rollback failed: {rollback}")}),
+                );
+            }
+        }
         return Json(json!({ "ok": false, "error": format!("config save failed: {e}") }));
     }
     let toggled = g.config.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
-    g.config = candidate;
+    g.replace_config(candidate);
     if toggled {
         g.config_generation = g.config_generation.saturating_add(1);
         ctx.config_generation.send_replace(g.config_generation);
     }
     let generation = *ctx.config_generation.borrow();
     drop(g);
+    if enabling {
+        let _ = ctx.force_tx.try_send(());
+    }
     let mut ready = ctx.probe_ready.clone();
     if ready.wait_for(|&v| v >= generation).await.is_err() {
         return Json(json!({"ok":false,"error":"probe worker stopped"}));
@@ -260,7 +281,7 @@ async fn post_upsert_link(
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
         return Json(json!({ "ok": false, "error": format!("link save failed: {e}") }));
     }
-    g.config = candidate;
+    g.replace_config(candidate);
     let eff_proxy = g.config.effective_proxy(&lk.proxy);
     g.link_stats.insert(
         lk.id.clone(),
@@ -297,7 +318,7 @@ async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<
     if let Err(e) = save_config(&ctx.config_path, &candidate) {
         return Json(json!({ "ok": false, "error": format!("link delete save failed: {e}") }));
     }
-    g.config = candidate;
+    g.replace_config(candidate);
     g.link_stats.remove(&id);
     Json(g.build_node_telemetry_json(now_unix()))
 }
@@ -603,7 +624,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
             if let Err(e) = save_config(&ctx.config_path, &candidate) {
                 return json!({ "ok": false, "error": format!("mode save failed: {e}") });
             }
-            g.config = candidate;
+            g.replace_config(candidate);
             json!({ "ok": true, "mode": norm })
         }
         ("POST", "/refresh") => {
@@ -786,6 +807,59 @@ async fn unix_ipc_requires_private_mode_before_accept() {
     );
     std::fs::remove_file(&path).unwrap();
     assert!(private_socket(listener, &path).is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_ping_only_rearms_on_explicit_enable_and_survives_config_round_trip() {
+    let dir = crate::regression::TestDir::new();
+    let mut ctx = crate::regression::test_api(dir.boot());
+    ctx.config_path = dir.0.join("node.toml");
+    let (force_tx, mut force_rx) = mpsc::channel(1);
+    ctx.force_tx = force_tx;
+    let legacy: crate::config::NodeConfig = toml::from_str("anchor_lease_sec = 100.0").unwrap();
+    assert!(!legacy.claude_auto_start_cycle);
+    let patch = |body| {
+        put_node_config(
+            State(ctx.clone()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+    };
+    let initial = patch(json!({"anchor_lease_sec":100})).await.0;
+    assert_eq!(initial["node"]["claude_auto_start_cycle"], false);
+    assert_eq!(initial["probe"]["claude_cycle_ping"]["state"], "disabled");
+    let enabled = patch(json!({"claude_auto_start_cycle":true})).await.0;
+    assert_eq!(enabled["probe"]["claude_cycle_ping"]["state"], "armed");
+    assert!(force_rx.try_recv().is_ok());
+    assert!(
+        crate::config::load_or_create_config(&ctx.config_path)
+            .unwrap()
+            .claude_auto_start_cycle
+    );
+    let used = crate::state::ClaudePingState {
+        armed: false,
+        attempted_at: 1000.,
+        last_outcome: Some("err: timeout".into()),
+        ..Default::default()
+    };
+    ctx.state.write().await.save_ping(used.clone()).unwrap();
+    for body in [
+        json!({"anchor_lease_sec":125}),
+        json!({"claude_auto_start_cycle":true}),
+        json!({"claude_auto_start_cycle":false}),
+    ] {
+        let result = patch(body).await.0;
+        assert!(result.get("node").is_some(), "{result}");
+        assert_eq!(ctx.state.read().await.claude_ping, used);
+        assert!(force_rx.try_recv().is_err());
+    }
+    let data = patch(json!({"claude_auto_start_cycle":true})).await.0;
+    assert!(data["probe"]["claude_cycle_ping"]["last_attempt_ts"].is_null());
+    assert_eq!(data["node"]["claude_auto_start_cycle"], true);
+    drop(ctx);
+    let st = dir.boot();
+    assert!(st.claude_ping.armed);
+    assert_eq!(st.claude_ping.attempted_at, 0.);
 }
 
 #[cfg(test)]

@@ -150,6 +150,8 @@ pub struct BucketDebitEvent {
     pub short_name: String,
     pub bp: f64,
     pub dur: f64,
+    #[serde(default)]
+    pub unlinked: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -740,6 +742,7 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
                 t,
                 pool: as_str(ev.get("pool")).unwrap_or_default(),
                 short_name: ultra_short_model_name(&model),
+                unlinked: as_bool(ev.get("unlinked")) || model == "__unlinked__",
                 model,
                 bp: as_f64(ev.get("bp")).unwrap_or(0.0),
                 dur: as_f64(ev.get("dur")).unwrap_or(0.0),
@@ -827,6 +830,25 @@ pub async fn trigger_force_refresh(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_preserves_cloud_flag_and_recognizes_sentinel_and_legacy_calls() {
+        let h = parse_history_bundle(
+            &json!({"bucket_events":[
+                {"t":1,"pool":"codex","model":"__unlinked__","bp":100},
+                {"t":2,"model":"cloud","unlinked":true},
+                {"t":3,"model":"gpt-5"}
+            ]}),
+            1.,
+        );
+        assert!(h.bucket_events[0].unlinked);
+        assert!(h.bucket_events[1].unlinked);
+        assert!(!h.bucket_events[2].unlinked);
+        assert_eq!(
+            serde_json::to_value(h).unwrap()["bucketEvents"][0]["unlinked"],
+            true
+        );
+    }
 
     #[test]
     fn live_anchor_fields_preserve_unknown_and_zero_across_the_bridge() {

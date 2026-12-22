@@ -459,6 +459,9 @@ impl AppendOnlyStore {
     }
 
     pub fn stage_curve(&mut self, curve: CurveRecord) {
+        if !curve.stats.valid_kappa() {
+            return;
+        }
         self.push_framed(&Self::encode_curve_body(&curve));
         if self.writable {
             self.curves.push(curve);
@@ -665,7 +668,10 @@ impl AppendOnlyStore {
                     return Err(invalid(format!("duplicate WAL ordinal {ord}")));
                 }
                 if let WalEvent::Curve(c) = &event {
-                    self.curves.push(c.clone());
+                    // Never republish an invalid legacy price during compaction.
+                    if c.stats.valid_kappa() {
+                        self.curves.push(c.clone());
+                    }
                 }
                 insert_event(&mut ordered, event)?;
             }
@@ -822,7 +828,10 @@ fn parse_body(
         return Some(None);
     }
     if kind == WAL_REC_CURVE && legacy_ord.is_none() {
-        return Some(Some(WalEvent::Curve(serde_json::from_slice(&b[p..]).ok()?)));
+        let mut curve: CurveRecord = serde_json::from_slice(&b[p..]).ok()?;
+        // Normalize before both state replay and the compaction copy.
+        curve.stats.normalize_kappa_weight();
+        return Some(Some(WalEvent::Curve(curve)));
     }
     if kind == WAL_REC_EXACT_ANCHOR && legacy_ord.is_none() {
         return Some(Some(WalEvent::Anchor(

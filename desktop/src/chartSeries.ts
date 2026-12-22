@@ -52,8 +52,12 @@ export function buildCodexStepPoints(
   return points;
 }
 
+export function isQuotaReset(dv: number): boolean {
+  return Math.round(dv * 10_000) >= 50_000;
+}
+
 export function isSeriesBreak(dt: number, dv: number, codex: boolean): boolean {
   // Both the horizontal hold and the vertical correction must survive gap filtering.
   if (codex && (dt === 0 || dv === 0)) return false;
-  return dv > 5 || dt > 4500 || (dt < 120 && dv < -4);
+  return isQuotaReset(dv) || dt > 4500 || (dt < 120 && dv < -4);
 }
