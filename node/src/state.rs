@@ -86,8 +86,37 @@ fn deciseconds(ts_sec: f64) -> i64 {
     (ts_sec * 10.0).round() as i64
 }
 
+// Compare against the first known reset in the cycle so poll jitter cannot accumulate.
+pub(crate) const RESET_ADVANCE_TOLERANCE_SEC: i64 = 300;
+
+pub(crate) fn is_reset_advance(prev_reset: i64, next_reset: i64) -> bool {
+    prev_reset > 0 && next_reset > prev_reset.saturating_add(RESET_ADVANCE_TOLERANCE_SEC)
+}
+
+fn live_cycle_reset(reset_ts_sec: i64, ts_ds: i64) -> i64 {
+    if reset_ts_sec > 0
+        && reset_ts_sec.saturating_mul(10) > ts_ds.saturating_sub(RESET_ADVANCE_TOLERANCE_SEC * 10)
+    {
+        reset_ts_sec
+    } else {
+        0
+    }
+}
+
 fn is_quota_reset(prev: f64, cur: f64) -> bool {
     (cur * 10_000.0).round() - (prev * 10_000.0).round() >= 50_000.0
+}
+
+fn cycle_transition(prev_reset: i64, prev_rem: f64, anchor: &AnchorRecord) -> (i64, bool) {
+    let next_reset = live_cycle_reset(anchor.reset_ts_sec, deciseconds(anchor.ts_sec));
+    let is_reset =
+        is_reset_advance(prev_reset, next_reset) || is_quota_reset(prev_rem, anchor.rem_pct);
+    let base = if is_reset || prev_reset == 0 {
+        next_reset
+    } else {
+        prev_reset
+    };
+    (base, is_reset)
 }
 
 #[derive(Default)]
@@ -1568,11 +1597,9 @@ impl NodeState {
         last: &mut SameTickCalRollback,
     ) -> bool {
         let idx = anchor.pool as usize;
-        let is_reset = last.previous.is_some_and(|(_, prev_rem, prev_reset)| {
-            (prev_reset > 0 && anchor.reset_ts_sec > prev_reset)
-                || is_quota_reset(prev_rem, anchor.rem_pct)
-        });
-        self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct, anchor.reset_ts_sec));
+        let (_, prev_rem, prev_reset) = last.previous.unwrap_or((anchor.ts_sec, anchor.rem_pct, 0));
+        let (cycle_reset, is_reset) = cycle_transition(prev_reset, prev_rem, anchor);
+        self.calibration[idx] = Some((anchor.ts_sec, anchor.rem_pct, cycle_reset));
         let Some((prev_t, prev_rem, _)) = last.previous.filter(|_| !is_reset) else {
             if is_reset {
                 last.fit = self.fitter.reset_solo_evidence(anchor.pool);
@@ -1593,7 +1620,7 @@ impl NodeState {
         if (drop_ubp <= 0 || !ready) && dt < CALIBRATION_LIMIT_SEC {
             // Refunds and small drops keep the same low water and all linked
             // tokens, including when a same-tick replacement reopens the window.
-            self.calibration[idx] = last.previous;
+            self.calibration[idx] = Some((prev_t, prev_rem, cycle_reset));
             for (model, amount) in last.reopen_tokens.drain() {
                 self.calibration_tokens[idx].add(deciseconds(prev_t), model, amount);
             }
@@ -2120,18 +2147,12 @@ impl NodeState {
     ) -> Option<(f64, f64)> {
         let span = hours * 3600.0;
         let window_start = now_u - span;
-        let earliest_tick = deciseconds(window_start - 1800.0);
-        // Include the entire first eligible tick so a losing tie cannot become
-        // the opening reading. Recovery can supply anchors out of time order.
+        // The active cycle can predate even the earliest eligible opening.
+        // Recovery can supply anchors out of time order, including losing ties.
         let mut anchors: Vec<_> = self
             .persisted_anchors
             .iter()
-            .filter(|a| {
-                a.pool == pool
-                    && !a.floor_only
-                    && a.ts_sec <= now_u + 2.0
-                    && deciseconds(a.ts_sec) >= earliest_tick
-            })
+            .filter(|a| a.pool == pool && !a.floor_only && a.ts_sec <= now_u + 2.0)
             .collect();
         anchors.sort_by(|a, b| b.rank().cmp(&a.rank()));
         anchors.dedup_by_key(|a| deciseconds(a.ts_sec));
@@ -2155,20 +2176,21 @@ impl NodeState {
             return None;
         }
 
-        let mut low_water = open.rem_pct;
-        let mut prev_reset = open.reset_ts_sec;
+        // Replay the prefix for reset detection only. The opening reading
+        // starts a fresh low water for measuring drops within this window.
+        let mut low_water = anchors[0].rem_pct;
+        let mut prev_reset = 0;
         let mut drop_pct = 0.0;
-        for a in &anchors[start + 1..] {
-            if (prev_reset > 0 && a.reset_ts_sec > prev_reset)
-                || is_quota_reset(low_water, a.rem_pct)
-            {
+        for (i, a) in anchors.iter().enumerate() {
+            let (base, is_reset) = cycle_transition(prev_reset, low_water, a);
+            prev_reset = base;
+            if is_reset || i == start {
                 low_water = a.rem_pct;
             } else if a.rem_pct < low_water {
-                drop_pct += low_water - a.rem_pct;
+                if i > start {
+                    drop_pct += low_water - a.rem_pct;
+                }
                 low_water = a.rem_pct;
-            }
-            if a.reset_ts_sec > 0 {
-                prev_reset = a.reset_ts_sec;
             }
         }
         if recent && include_pending {
@@ -2479,10 +2501,21 @@ impl NodeState {
             // including the last poll before a drop, and every causal boundary.
             if let Some(j) = previous[a.pool as usize].replace(i) {
                 let p = &anchors[j];
-                if deciseconds(a.ts_sec) <= deciseconds(p.ts_sec)
+                let tick = deciseconds(a.ts_sec);
+                let prev_tick = deciseconds(p.ts_sec);
+                let deadline = p.reset_ts_sec.saturating_mul(10);
+                if tick <= prev_tick
+                    // Keep both sides of AGY hour boundaries. Thinning within
+                    // an hour cannot create a gap above the 4500s cycle limit.
+                    || (a.pool != PoolCode::Codex
+                        && (a.ts_sec / 3600.0).floor() != (p.ts_sec / 3600.0).floor())
                     || a.rem_pct != p.rem_pct
                     || a.server_rem_int != p.server_rem_int
                     || a.reset_ts_sec != p.reset_ts_sec
+                    // Identical polls can straddle the deadline or lose a stale reset.
+                    || live_cycle_reset(a.reset_ts_sec, tick)
+                        != live_cycle_reset(p.reset_ts_sec, prev_tick)
+                    || (p.reset_ts_sec > 0 && prev_tick < deadline && tick >= deadline)
                     || a.reset_time != p.reset_time
                     || a.window_5h_pct != p.window_5h_pct
                     || a.credits != p.credits
@@ -2523,13 +2556,14 @@ impl NodeState {
         // Keep two hours of cycle context for AGY holds and glitches, plus
         // one older baseline per pool. Only visible ticks reach the chart.
         let context_start = first.saturating_sub(72_000);
-        let mut first_tick = first;
+        let mut first_pool_tick = [i64::MAX; 3];
         let mut baseline: [Option<&AnchorRecord>; 3] = [None; 3];
         let mut persisted_anchors = Vec::new();
         for a in self.persisted_anchors.iter().filter(|a| !a.floor_only) {
             let tick = deciseconds(a.ts_sec);
             if (context_start..=end).contains(&tick) {
-                first_tick = first_tick.min(tick);
+                let start = &mut first_pool_tick[a.pool as usize];
+                *start = (*start).min(tick);
                 persisted_anchors.push(a.clone());
             } else if (context_start.saturating_sub(864_000)..context_start).contains(&tick) {
                 let prev = &mut baseline[a.pool as usize];
@@ -2538,12 +2572,24 @@ impl NodeState {
                 }
             }
         }
-        let first_tick = baseline
-            .iter()
-            .flatten()
-            .map(|a| deciseconds(a.ts_sec))
-            .fold(first_tick, i64::min);
-        persisted_anchors.extend(baseline.into_iter().flatten().cloned());
+        for a in baseline.into_iter().flatten() {
+            first_pool_tick[a.pool as usize] = deciseconds(a.ts_sec);
+            persisted_anchors.push(a.clone());
+        }
+        // Older winners inform reset detection only, never attribution or chart bounds.
+        let mut initial_cycles = [None; 3];
+        let prefix = self.persisted_anchors.iter().filter(|a| {
+            let start = first_pool_tick[a.pool as usize];
+            start != i64::MAX && deciseconds(a.ts_sec) < start
+        });
+        for ((tick, idx), a) in history_winners(prefix) {
+            initial_cycles[idx] = Some(HistoryCycle::start(
+                initial_cycles[idx],
+                a.pool == PoolCode::Codex,
+                history_sample(tick, a),
+            ));
+        }
+        let first_tick = first_pool_tick.into_iter().fold(first, i64::min);
         let ticks = first_tick..=*visible.end();
         let (uncompacted_debits, wal_truncated) =
             snapshot_wal_debits(&self.uncompacted_debits, &ticks);
@@ -2586,6 +2632,7 @@ impl NodeState {
                 .cloned()
                 .collect(),
             persisted_anchors,
+            initial_cycles,
             ticks: visible,
             attribution_ticks: ticks,
         }
@@ -2636,6 +2683,7 @@ pub struct HistorySnapshot {
     wal_truncated: bool,
     series: Vec<Value>,
     persisted_anchors: Vec<AnchorRecord>,
+    initial_cycles: [Option<HistoryCycle>; 3],
     ticks: std::ops::RangeInclusive<i64>,
 }
 
@@ -2703,11 +2751,96 @@ fn reconcile_agy(intervals: &mut [DropInterval], credits: &[(i64, f64)]) {
     }
 }
 
+fn history_winners<'a>(
+    anchors: impl Iterator<Item = &'a AnchorRecord>,
+) -> BTreeMap<(i64, usize), &'a AnchorRecord> {
+    let mut winners = BTreeMap::new();
+    for a in anchors.filter(|a| !a.floor_only) {
+        let key = (deciseconds(a.ts_sec), a.pool as usize);
+        let winner = winners.entry(key).or_insert(a);
+        if a.rank() > winner.rank() {
+            *winner = a;
+        }
+    }
+    winners
+}
+
+type HistorySample = (i64, f64, i64);
+
+fn history_sample(tick: i64, a: &AnchorRecord) -> HistorySample {
+    let value = if a.pool == PoolCode::Codex {
+        a.server_rem_int.unwrap_or(a.rem_pct)
+    } else {
+        a.rem_pct
+    };
+    (tick, value, a.reset_ts_sec)
+}
+
+#[derive(Clone, Copy)]
+struct HistoryCycle {
+    base: i64,
+    deadline: i64,
+    tick: i64,
+    rem: f64,
+}
+
+impl HistoryCycle {
+    fn start(previous: Option<Self>, codex: bool, sample: HistorySample) -> Self {
+        if let Some(mut cycle) = previous {
+            if cycle.extend(codex, sample) {
+                return cycle;
+            }
+        }
+        let (tick, rem, reset) = sample;
+        let base = live_cycle_reset(reset, tick);
+        Self {
+            base,
+            deadline: base,
+            tick,
+            rem,
+        }
+    }
+
+    fn extend(&mut self, codex: bool, (tick, rem, reset): HistorySample) -> bool {
+        let reset = live_cycle_reset(reset, tick);
+        let advanced = is_reset_advance(self.base, reset);
+        if advanced
+            // A rise with the first known reset also signals a new cycle.
+            || (self.deadline == 0 && reset > 0 && rem > self.rem + 0.01)
+            || is_quota_reset(self.rem, rem)
+            || (codex && rem >= 99.5 && rem > self.rem + 1.5)
+            || (!codex && tick.saturating_sub(self.tick) > 45_000)
+        {
+            // A cycle-ending poll can tighten the old deadline, never extend it.
+            if reset > 0 && !advanced && (self.deadline == 0 || reset < self.deadline) {
+                self.deadline = reset;
+            }
+            return false;
+        }
+        // Correct a known deadline before testing this tick. The first
+        // reported deadline can cap credit but cannot split its own poll.
+        let had_deadline = self.deadline > 0;
+        if reset > 0 {
+            if !had_deadline {
+                self.base = reset;
+            }
+            self.deadline = reset;
+        }
+        if had_deadline && tick >= self.deadline.saturating_mul(10) {
+            return false;
+        }
+        self.tick = tick;
+        self.rem = rem;
+        true
+    }
+}
+
 // A held reservation is not a confirmation. Debit attribution spans the
 // entire half-open interval between changes in the unheld level.
 fn unlinked_events(
     pool: PoolCode,
-    samples: &[(i64, f64, i64)],
+    samples: &[HistorySample],
+    mut initial_cycle: Option<HistoryCycle>,
     rows: &BTreeMap<(i64, u64), DebitRow>,
     kappa_ubp_per_ktok: &HashMap<String, i64>,
     truncated: bool,
@@ -2717,27 +2850,20 @@ fn unlinked_events(
     const EPS: f64 = 1e-6;
     let codex = pool == PoolCode::Codex;
     let mut remaining = samples;
-    while let Some(&(_, _, mut cycle_reset)) = remaining.first() {
+    while let Some(&first) = remaining.first() {
+        // A new opening poll cannot revive a cycle that expired before the window.
+        let previous = initial_cycle
+            .take()
+            .filter(|c| c.deadline == 0 || first.0 < c.deadline.saturating_mul(10));
+        let mut state = HistoryCycle::start(previous, codex, first);
         let mut len = 1;
-        for pair in remaining.windows(2) {
-            let (t, v, _) = pair[0];
-            let (next_t, next_v, next_reset) = pair[1];
-            if (cycle_reset > 0
-                && (next_t >= cycle_reset.saturating_mul(10) || next_reset > cycle_reset))
-                // A rise with the first known reset also signals a new cycle.
-                || (cycle_reset <= 0 && next_reset > 0 && next_v > v + 0.01)
-                || is_quota_reset(v, next_v)
-                || (codex && next_v >= 99.5 && next_v > v + 1.5)
-                || (!codex && next_t - t > 45_000)
-            {
+        for &sample in &remaining[1..] {
+            if !state.extend(codex, sample) {
                 break;
-            }
-            // Missing reset metadata must not erase a known boundary.
-            if next_reset > 0 {
-                cycle_reset = cycle_reset.max(next_reset);
             }
             len += 1;
         }
+        let cycle_deadline = state.deadline;
         let (cycle, rest) = remaining.split_at(len);
         remaining = rest;
         let mut knots = Vec::with_capacity(cycle.len());
@@ -2775,8 +2901,8 @@ fn unlinked_events(
             let mut end = last
                 .saturating_add(FLUSH_DS + 1)
                 .min(remaining.first().map_or(i64::MAX, |next| next.0));
-            if cycle_reset > 0 {
-                end = end.min(cycle_reset.saturating_mul(10));
+            if cycle_deadline > 0 {
+                end = end.min(cycle_deadline.saturating_mul(10));
             }
             if end > last {
                 knots.push((end, level));
@@ -2862,22 +2988,9 @@ impl HistorySnapshot {
         }
         // Restore official points evicted by debit traffic. Combine simultaneous
         // pools into one chart sample, keeping the winning reading for each.
-        let mut anchors = BTreeMap::new();
-        for a in &self.persisted_anchors {
-            let key = (deciseconds(a.ts_sec), a.pool as usize);
-            let winner = anchors.entry(key).or_insert(a);
-            if a.rank() > winner.rank() {
-                *winner = a;
-            }
-        }
-        let mut official: [Vec<(i64, f64, i64)>; 3] = Default::default();
-        for ((ts, idx), a) in anchors {
-            let value = if a.pool == PoolCode::Codex {
-                a.server_rem_int.unwrap_or(a.rem_pct)
-            } else {
-                a.rem_pct
-            };
-            official[idx].push((ts, value, a.reset_ts_sec));
+        let mut official: [Vec<HistorySample>; 3] = Default::default();
+        for ((ts, idx), a) in history_winners(self.persisted_anchors.iter()) {
+            official[idx].push(history_sample(ts, a));
             if !self.ticks.contains(&ts) {
                 continue;
             }
@@ -2955,6 +3068,7 @@ impl HistorySnapshot {
             unlinked_events(
                 pool,
                 &official[pool as usize],
+                self.initial_cycles[pool as usize],
                 &rows,
                 &self.kappa_ubp_per_ktok,
                 truncated,
@@ -3380,6 +3494,180 @@ impl NodeState {
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
+    use crate::regression::{compact, reading, TestDir};
+
+    fn poll(st: &mut NodeState, pool: PoolCode, t: f64, rem: f64, reset_ts_sec: i64) {
+        let anchor = AnchorRecord {
+            reset_ts_sec,
+            ..reading(pool, t, rem)
+        };
+        assert!(st.record_anchor(anchor, false, true));
+    }
+
+    #[tokio::test]
+    async fn reset_jitter_keeps_plateau_debits_and_solo_evidence_across_compaction() {
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            let idx = pool as usize;
+            let tokens = if pool == PoolCode::Claude {
+                110_000
+            } else {
+                1_000_000
+            };
+            poll(&mut st, pool, 1000., 80., 10_000);
+            st.record_local_debit(1100., pool, "test", tokens, 10., 700);
+            poll(&mut st, pool, 1600., 79., 10_003);
+
+            // Most of the second drop's tokens precede the jittering plateau.
+            st.record_local_debit(1700., pool, "test", tokens * 9 / 10, 10., 700);
+            let before = st.fitter.clone();
+            for (t, reset) in [
+                (1800., 9997),
+                (1900., 10_003),
+                (2000., 0),
+                (2100., 9700),
+                (2200., 10_300),
+            ] {
+                poll(&mut st, pool, t, 79., reset);
+                assert_eq!(st.calibration[idx], Some((1600., 79., 10_000)));
+                assert_eq!(st.fitter, before);
+            }
+            st.record_local_debit(2300., pool, "test", tokens / 10, 10., 700);
+            poll(&mut st, pool, 4600., 78., 10_300);
+
+            let check = |s: &NodeState| {
+                let last = s.last_same_tick_cal[idx].as_ref().unwrap();
+                assert_eq!(last.window_model_ktok["test"], tokens as f64 / 1000.);
+                assert_eq!(s.fitter.profiles["test"].clean_solo_windows, 2);
+                assert_eq!(s.fitter.dirty_windows_rejected, 0);
+                assert!(s.cloud_bursts[idx].is_empty());
+                assert_eq!(
+                    s.official_window_burn_rate(pool, 1., 4600., false),
+                    Some((2., 2.))
+                );
+                let h = s.history_snapshot(1., 4600.).build_history_json().unwrap();
+                let events = h["bucket_events"].as_array().unwrap();
+                assert_eq!(events.len(), 3);
+                assert!(events.iter().all(|e| e["unlinked"] != true));
+            };
+            check(&st);
+            let fit = st.fitter.clone();
+            compact(st).await;
+            let replay = dir.boot();
+            check(&replay);
+            assert_eq!(replay.fitter, fit);
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_advance_uses_first_positive_poll_despite_creep_and_missing_metadata() {
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            for (t, rem, reset) in [
+                (1000., 90., 0),
+                (1100., 90., 10_000), // Learn the baseline while calibration is open.
+                (1600., 89., 10_200),
+                (2200., 88., 0),
+                (2800., 87., 10_400), // Two 200s advances cross the threshold.
+                (3400., 86., 10_401),
+                (4000., 85., 10_701), // 301s beyond the new baseline.
+                (4600., 84., 10_701),
+            ] {
+                poll(&mut st, pool, t, rem, reset);
+            }
+            let check = |s: &NodeState| {
+                // With no debits, all three paths must count exactly the same drops.
+                let expected = [1600., 2200., 3400., 4600.];
+                let bursts: Vec<_> = s.cloud_bursts[pool as usize].iter().map(|b| b.t).collect();
+                assert_eq!(bursts, expected);
+                assert_eq!(
+                    s.official_window_burn_rate(pool, 1., 4600., false),
+                    Some((4., 4.))
+                );
+                let h = s.history_snapshot(1., 4600.).build_history_json().unwrap();
+                let drops: Vec<_> = h["bucket_events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["unlinked"] == true)
+                    .map(|e| e["t"].as_f64().unwrap())
+                    .collect();
+                assert_eq!(drops, expected);
+            };
+            check(&st);
+            compact(st).await;
+            check(&dir.boot());
+        }
+    }
+
+    #[test]
+    fn expired_rollout_reset_does_not_discard_plateau_debits() {
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            let idx = pool as usize;
+            poll(&mut st, pool, 1000., 80., 0);
+            st.record_local_debit(1010., pool, "test", 10_000, 10., 700);
+            poll(&mut st, pool, 1060., 80., 600);
+            assert_eq!(st.calibration[idx], Some((1000., 80., 0)));
+            poll(&mut st, pool, 1120., 79., 605_400);
+            assert_eq!(st.calibration[idx], Some((1120., 79., 605_400)));
+            assert_eq!(
+                st.fitter.anchor_validation[idx].total_server_drop_ubp,
+                100_000
+            );
+            let history = st.history_snapshot(0., 1120.).build_history_json().unwrap();
+            assert!(history["bucket_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["unlinked"] == true && e["t"] == 1120.));
+
+            // Extend coverage so the same transition also feeds the hourly rate.
+            poll(&mut st, pool, 4600., 79., 605_400);
+            assert_eq!(
+                st.official_window_burn_rate(pool, 1., 4600., false),
+                Some((1., 1.))
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_rate_window_recovers_the_cycle_baseline_before_opening() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Gemini;
+        for (t, rem, reset) in [
+            (1000., 80., 10_000),
+            (1100., 80., 10_200),
+            (1200., 79., 10_400),
+            (4700., 78., 10_400),
+        ] {
+            poll(&mut st, pool, t, rem, reset);
+        }
+        assert_eq!(
+            st.official_window_burn_rate(pool, 1., 4700., false),
+            Some((1., 1.))
+        );
+    }
+
+    #[test]
+    fn same_tick_reset_replacement_uses_the_original_open_window() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Codex;
+        poll(&mut st, pool, 1000., 80., 0);
+        st.record_local_debit(1010., pool, "test", 1_000_000, 10., 700);
+        poll(&mut st, pool, 1060., 80., 10_000);
+        assert_eq!(st.calibration[0], Some((1000., 80., 10_000)));
+        poll(&mut st, pool, 1060., 79., 10_400);
+        assert_eq!(st.calibration[0], Some((1060., 79., 10_400)));
+        assert_eq!(st.fitter.profiles["test"].clean_solo_windows, 1);
+        poll(&mut st, pool, 1120., 90., 0);
+        assert_eq!(st.calibration[0], Some((1120., 90., 0)));
+    }
 
     #[test]
     fn scheduled_reset_separates_falling_samples_and_excludes_late_credit() {
@@ -3399,6 +3687,7 @@ mod attribution_tests {
                 unlinked_events(
                     pool,
                     &samples,
+                    None,
                     &rows,
                     &HashMap::new(),
                     false,
@@ -3423,7 +3712,8 @@ mod attribution_tests {
         let mut events = Vec::new();
         unlinked_events(
             pool,
-            &[(1000, 90., 180), (1600, 89.5, 0), (1700, 89.5, 360)],
+            &[(1000, 90., 180), (1600, 89.5, 0), (1700, 89.5, 481)],
+            None,
             &BTreeMap::from([((1750, debit.event_ordinal), debit)]),
             &HashMap::new(),
             false,
@@ -3451,6 +3741,7 @@ mod attribution_tests {
         unlinked_events(
             pool,
             &[(1000, 90., 0), (1600, 89.5, 0), (2100, 89., 0)],
+            None,
             &rows,
             &HashMap::new(),
             true,

@@ -39,7 +39,7 @@ impl Drop for TestDir {
     }
 }
 
-fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
+pub(crate) fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord {
     AnchorRecord {
         relay_ttl: None,
         floor_only: false,
@@ -161,12 +161,12 @@ async fn seeded_pool_events_match_stateless_reference_before_and_after_compactio
         let mut rng = StdRng::seed_from_u64(seed);
         let mut anchors = Vec::new();
         let mut debits = Vec::new();
-        let (mut tick, mut rem, mut reset) = (10_000_i64, 6_000_000, 1);
+        let (mut tick, mut rem, mut cycle_idx) = (10_000_i64, 6_000_000, 1);
         let reset_only = seed % 8 == 0;
         let count = rng.gen_range(4..=12);
         for i in 0..=count {
             let mut a = reading(pool, tick as f64 / 10.0, rem as f64 / 100_000.0);
-            a.reset_ts_sec = reset;
+            a.reset_ts_sec = cycle_idx * 18_000;
             anchors.push(a.clone());
             if i == count || rng.gen_bool(0.5) {
                 a.ts_sec += 0.03;
@@ -201,8 +201,8 @@ async fn seeded_pool_events_match_stateless_reference_before_and_after_compactio
                 rem -= [24_999, 25_000, 30_000, 55_000].choose(&mut rng).unwrap();
             }
             if reset_only || rng.gen_bool(0.2) {
-                reset += 1;
-                rem = 6_000_000 + reset * 200_000;
+                cycle_idx += 1;
+                rem = 6_000_000 + cycle_idx * 200_000;
             }
             tick += span;
         }
@@ -1653,6 +1653,163 @@ fn cloud_drops_with_anchors(
 }
 
 #[test]
+fn reset_expiry_uses_the_same_decisecond_for_calibration_rates_and_history() {
+    for (pool, key) in [
+        (PoolCode::Gemini, "gemini"),
+        (PoolCode::Claude, "claude_agy"),
+        (PoolCode::Codex, "codex"),
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for (t, v, reset_ts_sec) in [
+            (1000., 80., 0),
+            (1059.96, 80., 760), // Rounds to 1060.0, exactly 300s after reset.
+            (1120., 79., 10_000),
+            (4600., 79., 10_000), // Complete the official one-hour window.
+        ] {
+            let anchor = AnchorRecord {
+                reset_ts_sec,
+                ..reading(pool, t, v)
+            };
+            assert!(st.record_anchor(anchor, false, true));
+        }
+        let history = st.history_snapshot(1., 4600.).build_history_json().unwrap();
+        let events = history["bucket_events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["unlinked"], true);
+        assert_eq!(events[0]["t"], 1120.);
+        assert_eq!(events[0]["bp"], 100.);
+        assert_eq!(st.build_live_json(4600.)[key]["rate_1h"], 1.);
+        let bursts = &st.cloud_bursts[pool as usize];
+        assert_eq!(bursts.len(), 1);
+        assert_eq!((bursts[0].t, bursts[0].delta_pct), (1120., 1.));
+    }
+}
+
+#[test]
+fn agy_history_inherits_the_active_reset_before_its_context() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for (t, v, reset_ts_sec) in [
+            (1000., 80., 20_000),
+            (1600., 80., 20_200),
+            (5000., 80., 20_200),
+            (9000., 80., 20_200),
+            (9400., 60., 20_400),
+            (12600., 60., 20_400),
+        ] {
+            let anchor = AnchorRecord {
+                reset_ts_sec,
+                ..reading(pool, t, v)
+            };
+            assert!(st.record_anchor(anchor, false, true));
+        }
+        let history = |hours| {
+            st.history_snapshot(hours, 12600.)
+                .build_history_json()
+                .unwrap()
+        };
+        let full = history(0.);
+        assert!(full["bucket_events"].as_array().unwrap().is_empty());
+        assert_eq!(history(1.)["bucket_events"], full["bucket_events"]);
+    }
+}
+
+#[tokio::test]
+async fn agy_post_expiry_plateau_survives_compaction_and_restart() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for t in [100., 500., 600.] {
+            let anchor = AnchorRecord {
+                reset_ts_sec: 180,
+                ..reading(pool, t, 80.)
+            };
+            assert!(st.record_anchor(anchor, false, true));
+        }
+        st.record_debit("local", "linked", synthetic_debit(550., pool, 100_000))
+            .unwrap();
+        assert!(st.record_anchor(reading(pool, 700., 79.), false, true));
+        assert!(st.record_anchor(reading(PoolCode::Codex, 1_500_000., 80.), false, true));
+        let verify = |s: &NodeState| {
+            let h = s
+                .history_snapshot(0., 1_500_000.)
+                .build_history_json()
+                .unwrap();
+            let events = h["bucket_events"].as_array().unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["t"], 550.);
+            assert_eq!(events[0]["bp"], 100.);
+        };
+        verify(&st);
+        compact(st).await;
+        verify(&dir.boot());
+    }
+}
+
+#[test]
+fn scheduled_reset_jitter_uses_the_latest_deadline_for_falling_samples() {
+    for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+        let anchor = |t, v, reset_ts_sec| AnchorRecord {
+            reset_ts_sec,
+            ..reading(pool, t, v)
+        };
+        for middle in [None, Some(anchor(160., 80., 183))] {
+            let mut anchors = vec![anchor(100., 80., 180)];
+            anchors.extend(middle);
+            anchors.push(anchor(181., 79., 183));
+            assert_eq!(cloud_drops_with_anchors(pool, anchors, &[]), [(181., 100.)]);
+        }
+        for (first, last) in [(183, 180), (180, 0)] {
+            let anchors = vec![anchor(100., 80., first), anchor(181., 79., last)];
+            assert!(cloud_drops_with_anchors(pool, anchors, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn agy_trailing_credit_follows_each_deadline_correction() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        for (first, corrected) in [(180, 183), (183, 180)] {
+            let anchors: Vec<_> = [(100., 80., first), (160., 79., corrected), (170., 79., 0)]
+                .into_iter()
+                .map(|(t, v, reset_ts_sec)| AnchorRecord {
+                    reset_ts_sec,
+                    ..reading(pool, t, v)
+                })
+                .collect();
+            let cutoff = corrected as f64;
+            assert!(
+                cloud_drops_with_anchors(pool, anchors.clone(), &[(cutoff - 0.1, 100_000)])
+                    .is_empty()
+            );
+            assert_eq!(
+                cloud_drops_with_anchors(pool, anchors, &[(cutoff, 100_000)]),
+                [(160., 100.)]
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_quota_rise_tightens_the_previous_cycle_deadline() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let anchors = [(100., 80., 183), (160., 79., 183), (181., 100., 180)]
+            .into_iter()
+            .map(|(t, v, reset_ts_sec)| AnchorRecord {
+                reset_ts_sec,
+                ..reading(pool, t, v)
+            })
+            .collect();
+        assert_eq!(
+            cloud_drops_with_anchors(pool, anchors, &[(180., 100_000)]),
+            [(160., 100.)]
+        );
+    }
+}
+
+#[test]
 fn agy_scheduled_reset_blocks_credit_before_the_first_new_poll() {
     for pool in [PoolCode::Claude, PoolCode::Gemini] {
         let anchor = |t, v, reset_ts_sec| AnchorRecord {
@@ -1660,7 +1817,7 @@ fn agy_scheduled_reset_blocks_credit_before_the_first_new_poll() {
             ..reading(pool, t, v)
         };
         let before = vec![anchor(100., 90., 180), anchor(160., 89.5, 180)];
-        for after in [None, Some(anchor(200., 100., 360))] {
+        for after in [None, Some(anchor(200., 100., 481))] {
             let mut anchors = before.clone();
             anchors.extend(after);
             for t in [180., 190.] {
@@ -1672,7 +1829,7 @@ fn agy_scheduled_reset_blocks_credit_before_the_first_new_poll() {
             assert!(cloud_drops_with_anchors(pool, anchors, &[(179.9, 50_000)]).is_empty());
         }
         let mut advanced = before;
-        advanced.push(anchor(170., 89.5, 360));
+        advanced.push(anchor(170., 89.5, 481));
         assert_eq!(
             cloud_drops_with_anchors(pool, advanced, &[(175., 50_000)]),
             [(160., 50.)]
@@ -2084,6 +2241,35 @@ fn all_time_history_keeps_newest_events_even_for_unsorted_input() {
     // Replace that duplicate with a distinct event that evicts the RAM row.
     st.uncompacted_debits.last_mut().unwrap().event_ordinal = template.event_ordinal + 1;
     assert!(truncated(&st));
+}
+
+#[tokio::test]
+async fn age_pruning_keeps_agy_plateau_credit_across_hourly_buckets() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_anchor(reading(pool, 100., 80.), false, true);
+        st.record_debit("local", "linked", synthetic_debit(150., pool, 100_000))
+            .unwrap();
+        // Hourly winners alone would leave a 6300s gap from 200 to 6500.
+        for t in [200., 3600., 3700., 5200., 6500.] {
+            st.record_anchor(reading(pool, t, 80.), false, true);
+        }
+        st.record_anchor(reading(pool, 6600., 79.), false, true);
+        st.record_anchor(reading(PoolCode::Codex, 1_500_000., 80.), false, true);
+        let check = |s: &NodeState| {
+            let h = s.history_snapshot(0., 6600.).build_history_json().unwrap();
+            let events = h["bucket_events"].as_array().unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["t"], 150.);
+        };
+        check(&st);
+        let before = st.persisted_anchors.len();
+        compact(st).await;
+        let replay = dir.boot();
+        assert!(replay.persisted_anchors.len() < before);
+        check(&replay);
+    }
 }
 
 #[tokio::test]
