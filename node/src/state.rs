@@ -2639,6 +2639,70 @@ pub struct HistorySnapshot {
     ticks: std::ops::RangeInclusive<i64>,
 }
 
+struct DropInterval {
+    prev: i64,
+    cur: i64,
+    drop_bp: f64,
+    local_bp: f64,
+    surplus: f64,
+    deficit: f64,
+}
+
+const SETTLEMENT_DS: i64 = 1800;
+const FLUSH_DS: i64 = 4200;
+
+fn reconcile_agy(intervals: &mut [DropInterval], credits: &[(i64, f64)]) {
+    // Settle earlier spare credit first. Both pointers only move forward.
+    let mut first = 0;
+    for i in 0..intervals.len() {
+        let (earlier, rest) = intervals.split_at_mut(i);
+        let current = &mut rest[0];
+        while current.deficit > 0.0 && first < i {
+            let source = &mut earlier[first];
+            if source.cur.saturating_add(SETTLEMENT_DS) < current.cur || source.surplus <= 0.0 {
+                first += 1;
+                continue;
+            }
+            let take = current.deficit.min(source.surplus);
+            source.surplus -= take;
+            current.deficit -= take;
+        }
+    }
+
+    // Spend the earliest eligible debits first. The remaining surplus caps
+    // transfers, implicitly reserving later debits for this interval's own
+    // drop and settlements above. Each debit is visited only once.
+    let mut target = 0;
+    for i in 0..intervals.len() {
+        let (earlier, rest) = intervals.split_at_mut(i);
+        let source = &mut rest[0];
+        if source.surplus <= 0.0 {
+            continue;
+        }
+        let start = credits.partition_point(|&(t, _)| t < source.prev);
+        for &(ts, bp) in credits[start..]
+            .iter()
+            .take_while(|&&(t, _)| t < source.cur)
+        {
+            if source.surplus <= 0.0 || target == i {
+                break;
+            }
+            let mut available = bp.min(source.surplus);
+            while available > 0.0 && target < i {
+                let dest = &mut earlier[target];
+                if dest.cur.saturating_add(FLUSH_DS) < ts || dest.deficit <= 0.0 {
+                    target += 1;
+                    continue;
+                }
+                let take = available.min(dest.deficit);
+                available -= take;
+                source.surplus -= take;
+                dest.deficit -= take;
+            }
+        }
+    }
+}
+
 // A held reservation is not a confirmation. Debit attribution spans the
 // entire half-open interval between changes in the unheld level.
 fn unlinked_events(
@@ -2652,66 +2716,130 @@ fn unlinked_events(
 ) {
     const EPS: f64 = 1e-6;
     let codex = pool == PoolCode::Codex;
-    for cycle in samples.chunk_by(|&(t, v, reset), &(next_t, next_v, next_reset)| {
-        if codex {
-            next_v <= v + EPS
-        } else {
-            next_t - t <= 45_000
-                && !is_quota_reset(v, next_v)
-                && !(next_reset > reset && next_v > v + 0.01)
+    let mut remaining = samples;
+    while let Some(&(_, _, mut cycle_reset)) = remaining.first() {
+        let mut len = 1;
+        for pair in remaining.windows(2) {
+            let (t, v, _) = pair[0];
+            let (next_t, next_v, next_reset) = pair[1];
+            if (cycle_reset > 0
+                && (next_t >= cycle_reset.saturating_mul(10) || next_reset > cycle_reset))
+                // A rise with the first known reset also signals a new cycle.
+                || (cycle_reset <= 0 && next_reset > 0 && next_v > v + 0.01)
+                || is_quota_reset(v, next_v)
+                || (codex && next_v >= 99.5 && next_v > v + 1.5)
+                || (!codex && next_t - t > 45_000)
+            {
+                break;
+            }
+            // Missing reset metadata must not erase a known boundary.
+            if next_reset > 0 {
+                cycle_reset = cycle_reset.max(next_reset);
+            }
+            len += 1;
         }
-    }) {
+        let (cycle, rest) = remaining.split_at(len);
+        remaining = rest;
         let mut knots = Vec::with_capacity(cycle.len());
-        let mut suffix = f64::NEG_INFINITY;
-        for (i, &(ts, raw, _)) in cycle.iter().enumerate().rev() {
-            let endpoint = i == 0 || i + 1 == cycle.len();
-            let clean = if codex || endpoint {
-                raw
-            } else {
-                raw.min(cycle[i - 1].1.max(cycle[i + 1].1))
-            };
-            suffix = suffix.max(clean);
-            if codex || clean >= suffix - EPS {
-                knots.push((ts, if codex { clean } else { suffix }));
+        if codex {
+            // Concurrent rollouts can report an older integer after a drop.
+            let mut floor = f64::INFINITY;
+            for &(ts, raw, _) in cycle {
+                floor = floor.min(raw);
+                knots.push((ts, floor));
+            }
+        } else {
+            let mut suffix = f64::NEG_INFINITY;
+            for (i, &(ts, raw, _)) in cycle.iter().enumerate().rev() {
+                let clean = if i == 0 || i + 1 == cycle.len() {
+                    raw
+                } else {
+                    raw.min(cycle[i - 1].1.max(cycle[i + 1].1))
+                };
+                suffix = suffix.max(clean);
+                if clean >= suffix - EPS {
+                    knots.push((ts, suffix));
+                }
+            }
+            knots.reverse();
+        }
+        // Keep the first poll of each plateau.
+        knots.dedup_by(|a, b| (a.1 - b.1).abs() <= EPS);
+        if knots.len() < 2 {
+            continue;
+        }
+        if !codex && !truncated {
+            let &(last, level) = knots.last().unwrap();
+            // The next poll can lag the reset. Exclude the reset tick itself
+            // even if the next cycle has not been observed yet.
+            let mut end = last
+                .saturating_add(FLUSH_DS + 1)
+                .min(remaining.first().map_or(i64::MAX, |next| next.0));
+            if cycle_reset > 0 {
+                end = end.min(cycle_reset.saturating_mul(10));
+            }
+            if end > last {
+                knots.push((end, level));
             }
         }
-        // Keep the first poll of each plateau so debits before an unchanged
-        // poll still count toward the next confirmed drop.
-        knots.reverse();
-        knots.dedup_by(|a, b| (a.1 - b.1).abs() <= EPS);
+
+        let mut credits = Vec::new();
+        let mut intervals = Vec::with_capacity(knots.len() - 1);
         for pair in knots.windows(2) {
             let (prev, before) = pair[0];
             let (cur, after) = pair[1];
-            if !ticks.contains(&cur)
-                || after >= before
-                || (truncated && rows.first_key_value().is_none_or(|((t, _), _)| prev <= *t))
-            {
+            // Missing history can neither lend nor borrow. Keep complete
+            // context intervals even when their endpoints precede the chart.
+            if truncated && rows.first_key_value().is_none_or(|((t, _), _)| prev <= *t) {
                 continue;
             }
             let drop_bp = (before - after) * 100.0;
-            let local_bp: f64 = rows
+            let mut local_bp = 0.0;
+            for (&(ts, _), d) in rows
                 .range((prev, 0)..(cur, 0))
                 .filter(|(_, d)| d.pool == pool)
-                .map(|(_, d)| {
-                    // Credit the current fit for attribution only. Keep the
-                    // recorded debit unchanged for display.
-                    let kappa = kappa_ubp_per_ktok.get(&d.model).copied().unwrap_or(0);
-                    let fitted_bp =
-                        (d.equiv_out_tokens as f64 / 1000.0) * (kappa as f64 / UBP_PER_BP as f64);
-                    d.delta_bp.max(fitted_bp)
-                })
-                .sum();
-            let unexplained = drop_bp - local_bp;
+            {
+                // Use the current fit only for attribution, preserving the displayed debit.
+                let kappa = kappa_ubp_per_ktok.get(&d.model).copied().unwrap_or(0);
+                let fitted_bp =
+                    (d.equiv_out_tokens as f64 / 1000.0) * (kappa as f64 / UBP_PER_BP as f64);
+                let bp = d.delta_bp.max(fitted_bp);
+                local_bp += bp;
+                if !codex {
+                    credits.push((ts, bp));
+                }
+            }
+            intervals.push(DropInterval {
+                prev,
+                cur,
+                drop_bp,
+                local_bp,
+                surplus: (local_bp - drop_bp).max(0.0),
+                deficit: (drop_bp - local_bp).max(0.0),
+            });
+        }
+        if !codex {
+            reconcile_agy(&mut intervals, &credits);
+        }
+        for DropInterval {
+            prev,
+            cur,
+            drop_bp,
+            local_bp,
+            deficit,
+            ..
+        } in intervals
+        {
             let emit = if codex {
-                (unexplained >= 50.0 && local_bp < drop_bp * 0.55)
-                    || (drop_bp >= 150.0 && unexplained >= 80.0)
+                (deficit >= 50.0 && local_bp < drop_bp * 0.55)
+                    || (drop_bp >= 150.0 && deficit >= 80.0)
             } else {
-                unexplained + 1e-9 >= 15.0 && unexplained > drop_bp * 0.35 + 1e-9
+                deficit + 1e-9 >= 15.0 && deficit > drop_bp * 0.35 + 1e-9
             };
-            if emit {
+            if emit && ticks.contains(&cur) {
                 events.push(json!({
                     "t": cur as f64 / 10.0, "pool": pool.as_str(), "model": "__unlinked__",
-                    "bp": (unexplained * 100.0).round() / 100.0,
+                    "bp": (deficit * 100.0).round() / 100.0,
                     "dur": ((cur - prev) as f64 / 10.0).clamp(60.0, 3600.0), "unlinked": true,
                 }));
             }
@@ -3246,6 +3374,92 @@ impl NodeState {
             },
             "probe": probe,
         })
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_reset_separates_falling_samples_and_excludes_late_credit() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        for pool in [PoolCode::Gemini, PoolCode::Claude, PoolCode::Codex] {
+            st.record_local_debit(190., pool, "test", 1000, 1., 0);
+            let mut d = st.debits.back().unwrap().clone();
+            d.delta_bp = 100.;
+            let rows = BTreeMap::from([((1900, d.event_ordinal), d)]);
+            for samples in [
+                vec![(1000, 90., 180), (1600, 89.5, 180), (2000, 89., 0)],
+                vec![(1000, 90., 180), (1600, 89.5, 0), (1800, 89., 0)],
+                vec![(1000, 90., 0), (1600, 89.5, 160)],
+            ] {
+                let mut events = Vec::new();
+                unlinked_events(
+                    pool,
+                    &samples,
+                    &rows,
+                    &HashMap::new(),
+                    false,
+                    &(0..=2500),
+                    &mut events,
+                );
+                assert_eq!(events.len(), 1, "{pool:?} {samples:?}");
+                assert_eq!(events[0]["t"], 160.);
+                assert_eq!(events[0]["bp"], 50.);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_reset_does_not_hide_a_later_cycle_advance() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Claude;
+        st.record_local_debit(175., pool, "opus", 1000, 1., 0);
+        let mut debit = st.debits.back().unwrap().clone();
+        debit.delta_bp = 50.;
+        let mut events = Vec::new();
+        unlinked_events(
+            pool,
+            &[(1000, 90., 180), (1600, 89.5, 0), (1700, 89.5, 360)],
+            &BTreeMap::from([((1750, debit.event_ordinal), debit)]),
+            &HashMap::new(),
+            false,
+            &(0..=2000),
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["t"], 160.);
+        assert_eq!(events[0]["bp"], 50.);
+    }
+
+    #[test]
+    fn truncated_history_excludes_partial_interval_credit_and_trailing_debits() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Claude;
+        let mut rows = BTreeMap::new();
+        for t in [150., 220.] {
+            st.record_local_debit(t, pool, "opus", 1000, 1., 0);
+            let mut d = st.debits.back().unwrap().clone();
+            d.delta_bp = 100.;
+            rows.insert((deciseconds(t), d.event_ordinal), d);
+        }
+        let mut events = Vec::new();
+        unlinked_events(
+            pool,
+            &[(1000, 90., 0), (1600, 89.5, 0), (2100, 89., 0)],
+            &rows,
+            &HashMap::new(),
+            true,
+            &(0..=2500),
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["t"], 210.);
+        assert_eq!(events[0]["bp"], 50.);
     }
 }
 

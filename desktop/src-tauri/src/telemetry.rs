@@ -388,22 +388,35 @@ fn parse_peers(arr: Option<&Vec<Value>>) -> Vec<PeerNodeSummary> {
     out
 }
 
+// Keep precedence and fallback in sync with PoolCode::from_channel_and_model.
+fn flight_pool(flight: &ActiveFlightBrief) -> &'static str {
+    let channel = flight.channel.to_lowercase();
+    let model = flight.model.to_lowercase();
+    if matches!(channel.as_str(), "codex" | "c")
+        || model == "codex"
+        || ["gpt", "o3", "o4"]
+            .iter()
+            .any(|prefix| model.starts_with(prefix))
+    {
+        "codex"
+    } else if matches!(channel.as_str(), "claude" | "l")
+        || ["claude", "opus", "sonnet", "haiku"]
+            .iter()
+            .any(|alias| model.contains(alias))
+    {
+        "claude"
+    } else {
+        "gemini"
+    }
+}
+
 fn pool_flight_summary(
     flights: &[ActiveFlightBrief],
     pool_kind: &str, // "codex" | "gemini" | "claude"
 ) -> (usize, usize, Option<String>, Vec<ModelFlightCount>) {
     let matching: Vec<&ActiveFlightBrief> = flights
         .iter()
-        .filter(|f| {
-            let ch = f.channel.to_lowercase();
-            let ml = f.model.to_lowercase();
-            let is_claude = ml.contains("claude") || ml.contains("opus") || ml.contains("sonnet");
-            match pool_kind {
-                "codex" => ch == "codex" || ml.starts_with("gpt"),
-                "claude" => is_claude,
-                _ => (ch == "agy" || ch == "gemini" || ml.contains("gemini")) && !is_claude,
-            }
-        })
+        .filter(|f| flight_pool(f) == pool_kind)
         .collect();
     let local_cnt = matching.iter().filter(|f| f.peer_id.is_empty()).count();
     let peer_cnt = matching.iter().filter(|f| !f.peer_id.is_empty()).count();
@@ -440,16 +453,9 @@ fn account_flight_summary(
 ) -> (usize, Option<String>, Vec<ModelFlightCount>) {
     let matching: Vec<&ActiveFlightBrief> = flights
         .iter()
-        .filter(|f| {
-            let ch = f.channel.to_lowercase();
-            if channel == "codex" {
-                ch == "codex" || f.model.to_lowercase().starts_with("gpt")
-            } else {
-                ch == "agy"
-                    || ch == "gemini"
-                    || f.model.to_lowercase().contains("gemini")
-                    || f.model.to_lowercase().contains("claude")
-            }
+        .filter(|f| match channel {
+            "codex" => flight_pool(f) == "codex",
+            _ => flight_pool(f) != "codex",
         })
         .collect();
     let (summary_label, models) = summarize_models(&matching);
@@ -866,6 +872,35 @@ mod tests {
         assert_eq!(codex["estUncertaintyPct"], 0.0);
         assert_eq!(accounts[1]["pools"][0]["estUncertaintyPct"], 0.012);
         assert!(accounts[1]["pools"][1]["estUncertaintyPct"].is_null());
+    }
+
+    #[test]
+    fn flight_summaries_match_codec_for_codex_and_unknown_models() {
+        let rows = json!([
+            {"model":"CoDeX"}, {"channel":"agy","model":"GPT-5","peer_id":"peer"},
+            {"channel":"codex","model":"opus"}, {"model":"unknown"},
+            {"channel":"other","model":"codex-like","peer_id":"peer"}
+        ]);
+        let flights = parse_flights(rows.as_array());
+        let (local, peer, ..) = pool_flight_summary(&flights, "codex");
+        assert_eq!((local, peer), (2, 1));
+        let (local, peer, ..) = pool_flight_summary(&flights, "gemini");
+        assert_eq!((local, peer), (1, 1));
+        assert_eq!(account_flight_summary(&flights, "codex").0, 3);
+        assert_eq!(account_flight_summary(&flights, "agy").0, 2);
+    }
+
+    #[test]
+    fn claude_aliases_count_once_in_the_google_account() {
+        let rows = json!([
+            {"model":"HAIKU", "channel":"agy"}, {"model":"opus"},
+            {"model":"Sonnet"}, {"model":"claude"}
+        ]);
+        let flights = parse_flights(rows.as_array());
+        assert_eq!(pool_flight_summary(&flights, "claude").0, 4);
+        assert_eq!(pool_flight_summary(&flights, "gemini").0, 0);
+        assert_eq!(account_flight_summary(&flights, "agy").0, 4);
+        assert_eq!(account_flight_summary(&flights, "codex").0, 0);
     }
 
     #[test]

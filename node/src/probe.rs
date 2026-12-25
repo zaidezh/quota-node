@@ -1,14 +1,17 @@
 //! OS file notifications with periodic root discovery and active-flight expiry.
-//! Session records must carry a timestamp at or after the current activation.
+//! Billable records must carry a timestamp at or after the current activation.
 //! AGY and Codex check remote anchor leases independently before polling.
+
+mod cli;
 
 use crate::codec::PoolCode;
 use crate::config::NodeRole;
 use crate::state::{ActiveFlight, ClaudePingState, NodeState, PingPhase};
 use crate::storage::AnchorRecord;
+use cli::CliLogTracker;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -38,18 +41,23 @@ struct TailCursor {
     lines: JsonLines,
     identity: Option<FileIdentity>,
     model: String,
-    deferred_sniff_since: Option<f64>,
+    model_ts: f64,
+    model_is_default: bool,
+    deferred_sniff: bool,
+    scanning_history: bool,
     last_ev_type: String,
     last_has_tools: bool,
     last_ev_ts: f64,
+    last_terminal_ts: f64,
     prev_step_ts: f64,
     wal_activity_ts: f64,
-    /// Stable flight start timestamp (never reset on subsequent activity! P1-28)
+    /// Stable across activity within a single turn.
     flight_started_at: f64,
 }
 
 const MAX_FUTURE_SKEW_SEC: f64 = 2.0;
-const AGY_WAL_MAX_AGE_SEC: f64 = 600.0;
+const OPEN_TURN_SEC: f64 = 180.0;
+const AGY_WAL_MAX_AGE_SEC: f64 = 900.0;
 const MAX_LINE: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 struct JsonLines {
@@ -59,12 +67,16 @@ struct JsonLines {
 }
 
 fn extract_complete_lines(chunk: &[u8], buf: &mut JsonLines) -> Vec<String> {
+    extract_bounded_lines(chunk, buf, MAX_LINE)
+}
+
+fn extract_bounded_lines(chunk: &[u8], buf: &mut JsonLines, limit: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for part in chunk.split_inclusive(|&b| b == b'\n') {
         let complete = part.ends_with(b"\n");
         let bytes = part.strip_suffix(b"\n").unwrap_or(part);
         if !buf.skipping {
-            if buf.pending.len() + bytes.len() > MAX_LINE {
+            if buf.pending.len() + bytes.len() > limit {
                 buf.pending.clear();
                 buf.skipping = true;
                 buf.dropped += 1;
@@ -88,7 +100,19 @@ fn extract_complete_lines(chunk: &[u8], buf: &mut JsonLines) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn windows_file_id(file: &File) -> std::io::Result<(u32, u32, u32)> {
+type FsFileId = (u32, u32, u32);
+#[cfg(unix)]
+type FsFileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(file: &File) -> std::io::Result<(FsFileId, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(((meta.dev(), meta.ino()), meta.nlink() > 1))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> std::io::Result<(FsFileId, bool)> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle};
     // BY_HANDLE_FILE_INFORMATION uses DWORD fields and pairs of DWORDs for FILETIME.
     #[repr(C)]
@@ -113,29 +137,65 @@ fn windows_file_id(file: &File) -> std::io::Result<(u32, u32, u32)> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((info.volume, info.index_high, info.index_low))
+    Ok((
+        (info.volume, info.index_high, info.index_low),
+        info.links > 1,
+    ))
 }
 
 struct FileIdentity {
-    #[cfg(windows)]
-    win_id: (u32, u32, u32),
-    #[cfg(unix)]
-    dev_inode: (u64, u64),
+    id: FsFileId,
+    multi_linked: bool,
     prefix_len: usize,
     fingerprint: blake3::Hash,
 }
 
 impl TailCursor {
+    fn live_event(&mut self, obj: &Value, codex: bool, since: f64, now: f64) -> Option<f64> {
+        let ts = eligible_timestamp(obj, codex, since, now);
+        // A rescan or rotation may start at byte zero. Read historical declarations
+        // in order until the first live event, without ingesting old activity.
+        if self.scanning_history {
+            if ts.is_some() {
+                self.scanning_history = false;
+            } else if let Some(model) = declared_model(obj, codex) {
+                if let Some(ts) = record_timestamp(obj, codex, now) {
+                    self.set_model(model, ts);
+                }
+            }
+        }
+        ts
+    }
+
+    fn accepts_model(&self, ts: f64) -> bool {
+        self.model_is_default || ts >= self.model_ts
+    }
+
+    fn set_model(&mut self, model: &str, ts: f64) {
+        if self.accepts_model(ts) {
+            self.model = model.to_owned();
+            self.model_ts = ts;
+            self.model_is_default = false;
+        }
+    }
+
+    fn ends_cli_run(&self, last_send: f64) -> bool {
+        self.last_terminal_ts.is_finite() && self.last_terminal_ts > last_send
+    }
+
+    fn agy_terminal(&self) -> bool {
+        self.last_ev_type == "PLANNER_RESPONSE" && !self.last_has_tools
+    }
+
     fn agy_limit(&self) -> f64 {
-        if self.last_ev_type == "PLANNER_RESPONSE" && !self.last_has_tools {
+        if self.agy_terminal() {
             3.0
         } else {
-            35.0
+            OPEN_TURN_SEC
         }
     }
 
     fn agy_flight(&mut self, now_u: f64, wal_touched: bool) -> Option<(f64, bool)> {
-        // Check expiry before accepting a DB notification so it cannot revive an idle turn.
         let Some(started_at) = self.active_start(now_u, self.agy_limit()) else {
             // A clock rollback could make even the last transcript timestamp look fresh.
             self.reset_flight();
@@ -145,7 +205,11 @@ impl TailCursor {
             self.last_ev_type.as_str(),
             "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE"
         );
-        if wal_touched && inferring && now_u - started_at <= AGY_WAL_MAX_AGE_SEC {
+        // A checkpoint can extend a live turn, never resurrect an expired one.
+        if wal_touched
+            && (inferring || (self.last_ev_type == "PLANNER_RESPONSE" && self.last_has_tools))
+            && now_u - started_at <= AGY_WAL_MAX_AGE_SEC
+        {
             self.wal_activity_ts = self.wal_activity_ts.max(now_u);
         }
         Some((started_at, inferring))
@@ -197,59 +261,53 @@ impl TailCursor {
         baseline_since: Option<f64>,
         codex: bool,
     ) -> std::io::Result<u64> {
+        let (id, multi_linked) = file_id(file)?;
+        self.position_with_id(file, id, multi_linked, baseline_since, codex)
+    }
+
+    fn position_with_id(
+        &mut self,
+        file: &mut File,
+        id: FsFileId,
+        multi_linked: bool,
+        baseline_since: Option<f64>,
+        codex: bool,
+    ) -> std::io::Result<u64> {
         let meta = file.metadata()?;
         let len = meta.len();
         let last_modified = meta.modified().ok();
-        #[cfg(windows)]
-        let win_id = windows_file_id(file)?;
-        #[cfg(unix)]
-        let dev_inode = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
         let mut header = [0; 256];
         let prefix_len = len.min(256) as usize;
         file.rewind()?;
         file.read_exact(&mut header[..prefix_len])?;
         let identity = FileIdentity {
-            #[cfg(unix)]
-            dev_inode,
-            #[cfg(windows)]
-            win_id,
+            id,
+            multi_linked,
             prefix_len,
             fingerprint: blake3::hash(&header[..prefix_len]),
         };
-        let replaced = self.identity.as_ref().is_some_and(|old| {
-            #[cfg(unix)]
-            if old.dev_inode != dev_inode {
-                return true;
-            }
-            #[cfg(windows)]
-            if old.win_id != win_id {
-                return true;
-            }
-            false
+        let changed = self.identity.as_ref().is_some_and(|old| {
+            old.id != id
+                || len < self.offset
+                || prefix_len < old.prefix_len
+                || old.fingerprint != blake3::hash(&header[..old.prefix_len])
         });
-        let changed = replaced
-            || self.identity.as_ref().is_some_and(|old| {
-                len < self.offset
-                    || prefix_len < old.prefix_len
-                    || old.fingerprint != blake3::hash(&header[..old.prefix_len])
-            });
         if self.identity.is_none() || changed {
             *self = TailCursor {
                 model: if codex { "codex" } else { "gemini" }.to_owned(),
+                model_is_default: true,
+                scanning_history: baseline_since.is_none(),
                 ..Default::default()
             };
             if let Some(since) = baseline_since.filter(|_| len > 0) {
                 self.offset = len;
                 // Allow an hour of clock skew before deferring the model windows.
                 if last_modified.is_some_and(|t| unix_seconds(t) < since - 3600.0) {
-                    self.deferred_sniff_since = Some(since);
-                } else if let Some(model) =
-                    sniff_model_from_file(file, len, codex, since, now_unix())
+                    self.deferred_sniff = true;
+                } else if let Some((model, ts)) =
+                    sniff_model_from_file(file, len, codex, now_unix())
                 {
-                    self.model = model;
+                    self.set_model(&model, ts);
                 }
                 file.seek(SeekFrom::Start(len - 1))?;
                 let mut last = [0];
@@ -260,13 +318,9 @@ impl TailCursor {
         self.identity = Some(identity);
         self.last_modified = last_modified;
         let remaining = len - self.offset;
-        if baseline_since.is_none() && remaining > 0 {
-            if let Some(since) = self.deferred_sniff_since.take() {
-                if let Some(model) =
-                    sniff_model_from_file(file, self.offset, codex, since, now_unix())
-                {
-                    self.model = model;
-                }
+        if baseline_since.is_none() && remaining > 0 && std::mem::take(&mut self.deferred_sniff) {
+            if let Some((model, ts)) = sniff_model_from_file(file, self.offset, codex, now_unix()) {
+                self.set_model(&model, ts);
             }
         }
         file.seek(SeekFrom::Start(self.offset))?;
@@ -284,16 +338,21 @@ fn unix_seconds(time: SystemTime) -> f64 {
         .unwrap_or_else(|e| -e.duration().as_secs_f64())
 }
 
-fn eligible_timestamp(obj: &Value, codex: bool, since: f64, now: f64) -> Option<f64> {
+// A model declaration can predate activation. Only live events use the lower bound.
+fn record_timestamp(obj: &Value, codex: bool, now: f64) -> Option<f64> {
     let key = if codex { "timestamp" } else { "created_at" };
-    parse_iso_ts(obj.get(key)?.as_str()?)
-        .filter(|&ts| ts >= since && ts <= now + MAX_FUTURE_SKEW_SEC)
+    parse_iso_ts(obj.get(key)?.as_str()?).filter(|&ts| ts <= now + MAX_FUTURE_SKEW_SEC)
+}
+
+fn eligible_timestamp(obj: &Value, codex: bool, since: f64, now: f64) -> Option<f64> {
+    record_timestamp(obj, codex, now).filter(|&ts| ts >= since)
 }
 
 fn declared_model(obj: &Value, codex: bool) -> Option<&str> {
     let kind = obj.get("type")?.as_str()?;
     let valid = if codex {
         matches!(kind, "turn_context" | "session_meta" | "model")
+            || (kind == "event_msg" && obj["payload"]["type"] == "token_count")
     } else {
         matches!(kind, "PLANNER_RESPONSE" | "USER_INPUT")
     };
@@ -320,13 +379,14 @@ fn sniff_model_from_file(
     file: &mut File,
     len: u64,
     codex: bool,
-    since: f64,
     now: f64,
-) -> Option<String> {
+) -> Option<(String, f64)> {
     // Include the preceding byte so a record starting exactly at the
     // window boundary survives when the preceding byte is a newline.
     let start = len.saturating_sub(65536 + 1);
-    for (offset, size) in [(start, len - start), (0, len.min(32768))] {
+    let mut best = None;
+    let head = if start == 0 { len } else { len.min(32768) };
+    for (offset, size) in [(0, head), (start, len - start)] {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut buf = vec![0; size as usize];
         file.read_exact(&mut buf).ok()?;
@@ -334,7 +394,6 @@ fn sniff_model_from_file(
         if offset > 0 {
             lines.next(); // May start in the middle of a record.
         }
-        let mut found = None;
         for line in lines.filter(|line| line.ends_with(b"\n")) {
             let Ok(text) = std::str::from_utf8(line) else {
                 continue;
@@ -345,17 +404,21 @@ fn sniff_model_from_file(
             let Ok(obj) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
-            if eligible_timestamp(&obj, codex, since, now).is_some() {
-                if let Some(model) = declared_model(&obj, codex) {
-                    found = Some(model.to_owned());
-                }
+            let Some(ts) = record_timestamp(&obj, codex, now) else {
+                continue;
+            };
+            let Some(model) = declared_model(&obj, codex) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|&(_, best_ts)| ts >= best_ts) {
+                best = Some((model.to_owned(), ts));
             }
         }
-        if found.is_some() || start == 0 {
-            return found;
+        if start == 0 {
+            break;
         }
     }
-    None
+    best
 }
 
 fn is_forbidden(name: &str) -> bool {
@@ -377,6 +440,47 @@ fn parse_iso_ts(s: &str) -> Option<f64> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64) / 1e9)
+}
+
+// Work on UTF-16 units so non-ASCII names (even unpaired surrogates) survive.
+#[cfg(any(windows, test))]
+fn normalize_windows_key(mut name: Vec<u16>) -> Vec<u16> {
+    for unit in &mut name {
+        if *unit == b'/' as u16 {
+            *unit = b'\\' as u16;
+        } else if *unit <= 127 {
+            *unit = (*unit as u8).to_ascii_lowercase() as u16;
+        }
+    }
+    if name.iter().copied().take(8).eq(r"\\?\unc\".encode_utf16()) {
+        name.drain(2..8);
+    } else if name.iter().copied().take(4).eq(r"\\?\".encode_utf16()) {
+        name.drain(..4);
+    }
+    name
+}
+
+// A CLI send can precede creation of the entire session directory. Resolve
+// aliases up to the deepest existing ancestor and keep the key stable as
+// the missing suffix is created, including on case-insensitive Windows.
+fn canonical_path_key(path: &Path) -> PathBuf {
+    let key = path
+        .ancestors()
+        .find_map(|ancestor| {
+            let base = fs::canonicalize(ancestor).ok()?;
+            if ancestor == path {
+                return Some(base);
+            }
+            Some(base.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| path.to_owned());
+    #[cfg(windows)]
+    let key = {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let units = normalize_windows_key(key.as_os_str().encode_wide().collect());
+        PathBuf::from(std::ffi::OsString::from_wide(&units))
+    };
+    key
 }
 
 fn discover_roots() -> Vec<PathBuf> {
@@ -411,7 +515,7 @@ fn discover_roots_in(home: &Path) -> Vec<PathBuf> {
         (
             gemini.as_path(),
             "antigravity",
-            &["conversations", "brain"][..],
+            &["conversations", "brain", "log"][..],
         ),
     ] {
         let Ok(entries) = fs::read_dir(parent) else {
@@ -431,7 +535,7 @@ fn discover_roots_in(home: &Path) -> Vec<PathBuf> {
     }
     watch_roots.sort();
     let mut seen = HashSet::new();
-    watch_roots.retain(|root| seen.insert(fs::canonicalize(root).unwrap_or_else(|_| root.clone())));
+    watch_roots.retain(|root| seen.insert(canonical_path_key(root)));
     watch_roots
 }
 
@@ -523,36 +627,149 @@ pub async fn run_probe_loop(
 const TAIL_CHUNK: usize = 64 * 1024;
 const FULL_RECONCILE_EVERY_SWEEPS: u64 = 100;
 
+// Only successfully subscribed roots are known. Newly discovered or
+// unwatched log directories still need a scan to catch preexisting sends.
+fn should_scan_root(root: &Path, known: bool, sweep: bool, full: bool) -> bool {
+    !known || (sweep && (full || !cli::is_log_root(root)))
+}
+
 enum TailRead {
-    Opened(PathBuf, TailCursor, bool),
+    Duplicate(PathBuf),
+    Opened {
+        key: PathBuf,
+        raw_path: PathBuf,
+        cursor: TailCursor,
+        codex: bool,
+    },
     Chunk(Vec<u8>),
+}
+
+#[derive(Default)]
+struct TailIndex {
+    cursors: HashMap<PathBuf, TailCursor>,
+    // Ownership persists while a cursor is in transit to the parser: (key, raw_path, multi_linked).
+    file_owners: HashMap<FsFileId, (PathBuf, PathBuf, bool)>,
+    detached: HashMap<FsFileId, (u64, TailCursor)>,
+    detached_seq: u64,
+}
+
+impl TailIndex {
+    fn open(
+        &mut self,
+        key: &Path,
+        path: &Path,
+        baseline_since: Option<f64>,
+        codex: bool,
+    ) -> std::io::Result<Option<(File, TailCursor, u64)>> {
+        let mut file = File::open(path)?;
+        let (id, multi_linked) = file_id(&file)?;
+        let had_other_id = self
+            .cursors
+            .get(key)
+            .and_then(|c| c.identity.as_ref())
+            .is_some_and(|old| old.id != id);
+        let mut inherited = None;
+        if let Some((owner_key, owner_raw, owner_multi)) = self.file_owners.get_mut(&id) {
+            if owner_key != key {
+                if File::open(&*owner_raw)
+                    .and_then(|f| file_id(&f))
+                    .is_ok_and(|(current, _)| current == id)
+                {
+                    *owner_multi = true;
+                    return Ok(None);
+                }
+                if *owner_multi {
+                    // Defer takeover if the previous owner's cursor is still in transit in this batch.
+                    let Some(old_cur) = self.cursors.remove(owner_key) else {
+                        return Ok(None);
+                    };
+                    if !had_other_id {
+                        inherited = Some(old_cur);
+                    }
+                }
+            }
+        }
+        let mut cur = self.cursors.remove(key).unwrap_or_default();
+        if let Some(old_ident) = cur.identity.as_ref() {
+            let old = old_ident.id;
+            if old != id && self.file_owners.get(&old).is_some_and(|(k, _, _)| k == key) {
+                let (_, _, owner_multi) = self.file_owners.remove(&old).unwrap();
+                // Only stash genuinely multi-linked files so recycled single-link inodes never collide.
+                if owner_multi || old_ident.multi_linked {
+                    if self.detached.len() >= 64 {
+                        if let Some(&oldest) = self
+                            .detached
+                            .iter()
+                            .min_by_key(|(_, (seq, _))| *seq)
+                            .map(|(k, _)| k)
+                        {
+                            self.detached.remove(&oldest);
+                        }
+                    }
+                    self.detached_seq = self.detached_seq.wrapping_add(1);
+                    self.detached
+                        .insert(old, (self.detached_seq, std::mem::take(&mut cur)));
+                }
+            }
+        }
+        if let Some(old_cur) = inherited.or_else(|| {
+            (!had_other_id)
+                .then(|| self.detached.remove(&id).map(|(_, c)| c))
+                .flatten()
+        }) {
+            cur = old_cur;
+        }
+        let known_multi = multi_linked
+            || self
+                .file_owners
+                .get(&id)
+                .is_some_and(|(k, _, m)| k == key && *m);
+        self.file_owners
+            .insert(id, (key.to_owned(), path.to_owned(), known_multi));
+        let remaining =
+            match cur.position_with_id(&mut file, id, known_multi, baseline_since, codex) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.cursors.insert(key.to_owned(), cur);
+                    return Err(e);
+                }
+            };
+        Ok(Some((file, cur, remaining)))
+    }
 }
 
 // One producer walks the files in order. The bounded channel applies
 // backpressure before reading beyond a handful of chunks.
 fn stream_tails(
-    paths: Vec<PathBuf>,
-    mut cursors: HashMap<PathBuf, TailCursor>,
+    paths: BTreeMap<PathBuf, PathBuf>,
+    mut index: TailIndex,
     tx: mpsc::Sender<TailRead>,
-) -> HashMap<PathBuf, TailCursor> {
-    for path in paths {
-        let Some(name) = path.file_name().map(|s| s.to_string_lossy()) else {
+) -> TailIndex {
+    for (key, raw_path) in paths {
+        let Some(name) = raw_path.file_name().map(|s| s.to_string_lossy()) else {
             continue;
         };
         if is_forbidden(&name) {
             continue;
         }
-        let codex = name.starts_with("rollout-") && name.ends_with(".jsonl");
-        let Ok(mut file) = File::open(&path) else {
+        let codex =
+            name_starts_with(&name, "rollout-") && strip_name_suffix(&name, ".jsonl").is_some();
+        let Ok(opened) = index.open(&key, &raw_path, None, codex) else {
             continue;
         };
-        let mut cur = cursors.remove(&path).unwrap_or_default();
-        let Ok(mut remaining) = cur.position(&mut file, None, codex) else {
-            cursors.insert(path, cur);
+        let Some((mut file, cur, mut remaining)) = opened else {
+            if tx.blocking_send(TailRead::Duplicate(key)).is_err() {
+                break;
+            }
             continue;
         };
         if tx
-            .blocking_send(TailRead::Opened(path, cur, codex))
+            .blocking_send(TailRead::Opened {
+                key,
+                raw_path,
+                cursor: cur,
+                codex,
+            })
             .is_err()
         {
             break;
@@ -566,11 +783,11 @@ fn stream_tails(
             remaining -= n as u64;
             bytes.truncate(n);
             if tx.blocking_send(TailRead::Chunk(bytes)).is_err() {
-                return cursors;
+                return index;
             }
         }
     }
-    cursors
+    index
 }
 
 // Keep every idle interval below even the previous 120s peer lease.
@@ -687,8 +904,9 @@ async fn probe_worker(
     let mut official = tokio::task::JoinSet::new();
     let mut watcher = make_watcher(fs_tx.clone(), loss.clone());
     let mut roots = Vec::<PathBuf>::new();
-    let mut cursors = HashMap::<PathBuf, TailCursor>::new();
-    let mut active_files = Vec::new();
+    let mut tails = TailIndex::default();
+    let mut active_files = BTreeMap::new();
+    let mut cli = CliLogTracker::default();
     let mut enabled_since = state.read().await.boot_unix;
     let mut applied = None;
     let mut schedule = None;
@@ -708,7 +926,8 @@ async fn probe_worker(
             official.shutdown().await;
             state.write().await.cancel_ping();
             sweep_count = 0;
-            cursors.clear();
+            tails = TailIndex::default();
+            cli = CliLogTracker::default();
             active_files.clear();
             roots.clear();
             if applied.is_some() {
@@ -737,14 +956,19 @@ async fn probe_worker(
             let mut roots_to_scan = Vec::new();
             for root in current {
                 let known = roots.contains(&root);
-                if known && !sweep {
+                if !should_scan_root(&root, known, sweep, force_full_reconcile) {
                     continue;
                 }
                 // Subscribe before taking the baseline. Events racing the scan remain queued.
+                let mode = if cli::is_log_root(&root) {
+                    RecursiveMode::NonRecursive
+                } else {
+                    RecursiveMode::Recursive
+                };
                 let watched = !known
                     && watcher
                         .as_mut()
-                        .is_some_and(|w| w.watch(&root, RecursiveMode::Recursive).is_ok());
+                        .is_some_and(|w| w.watch(&root, mode).is_ok());
                 roots_to_scan.push(root.clone());
                 if watched {
                     roots.push(root);
@@ -752,39 +976,41 @@ async fn probe_worker(
             }
             if !roots_to_scan.is_empty() {
                 // Offload blocking directory scans & baseline file-handle inspections off Tokio async workers!
-                let mut moved_cursors = std::mem::take(&mut cursors);
+                let mut index = std::mem::take(&mut tails);
                 let scan_res = tokio::task::spawn_blocking(move || {
                     let mut found = Vec::new();
                     let now = SystemTime::now();
                     for root in roots_to_scan {
+                        if cli::is_log_root(&root) {
+                            found.extend(cli::recent_logs(&root, now));
+                            continue;
+                        }
                         for session in session_files(&root) {
                             if initial_scan_done {
                                 if session.needs_reconciliation(
-                                    &moved_cursors,
+                                    &index.cursors,
                                     force_full_reconcile,
                                     now,
                                 ) {
                                     found.push(session.path);
                                 }
                             } else {
-                                let SessionFile { path, codex, .. } = session;
-                                let mut cur = TailCursor::default();
-                                if File::open(&path)
-                                    .and_then(|mut f| {
-                                        cur.position(&mut f, Some(enabled_since), codex)
-                                    })
-                                    .is_ok()
+                                let SessionFile {
+                                    key, path, codex, ..
+                                } = session;
+                                if let Ok(Some((_, cur, _))) =
+                                    index.open(&key, &path, Some(enabled_since), codex)
                                 {
-                                    moved_cursors.insert(path, cur);
+                                    index.cursors.insert(key, cur);
                                 }
                             }
                         }
                     }
-                    (moved_cursors, found)
+                    (index, found)
                 })
                 .await;
-                if let Ok((updated_cursors, found)) = scan_res {
-                    cursors = updated_cursors;
+                if let Ok((updated, found)) = scan_res {
+                    tails = updated;
                     discovered.extend(found);
                 }
             }
@@ -827,37 +1053,54 @@ async fn probe_worker(
                         notification_count = dirty_paths.len() as u64;
                     }
                     Some(()) = force_rx.recv() => forced_refresh = true,
-                    _ = tokio::time::sleep(Duration::from_millis(800)), if !active_files.is_empty() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(800)), if !active_files.is_empty() || !cli.active.is_empty() => {}
                 }
             }
             if !enabled {
                 continue;
             }
             // Resolve AGY conversation db-wal events -> corresponding transcript.jsonl
-            let mut candidate_files: Vec<PathBuf> = active_files.clone();
+            // Canonical keys deduplicate sources. Only the original spelling is safe for I/O.
+            let mut candidate_files = std::mem::take(&mut active_files);
             let mut wal_touched = HashSet::new();
+            let mut logs = Vec::new();
             for p in dirty_paths {
                 let fname = p.file_name().unwrap_or_default().to_string_lossy();
                 if is_forbidden(&fname) {
                     continue;
                 }
-                if fname == "transcript.jsonl"
-                    || (fname.starts_with("rollout-") && fname.ends_with(".jsonl"))
+                if name_eq(&fname, "transcript.jsonl")
+                    || (name_starts_with(&fname, "rollout-")
+                        && strip_name_suffix(&fname, ".jsonl").is_some())
                 {
-                    candidate_files.push(p);
+                    candidate_files.insert(canonical_path_key(&p), p);
+                } else if cli::is_cli_log(&p) {
+                    logs.push(p);
                 } else if let Some(tr) = resolve_agy_transcript_from_db(&p) {
-                    wal_touched.insert(tr.clone());
-                    candidate_files.push(tr);
+                    let key = canonical_path_key(&tr);
+                    wal_touched.insert(key.clone());
+                    candidate_files.entry(key).or_insert(tr);
                 }
             }
-            candidate_files.sort();
-            candidate_files.dedup();
+            if !logs.is_empty() || cli.needs_refresh(now_unix()) {
+                cli = tokio::task::spawn_blocking(move || {
+                    cli.refresh(logs, enabled_since, now_unix());
+                    cli
+                })
+                .await
+                .unwrap_or_default();
+                for (key, run) in &cli.active {
+                    candidate_files
+                        .entry(key.clone())
+                        .or_insert_with(|| run.raw_path.clone());
+                }
+            }
 
             let mut new_flights = Vec::new();
-            let mut next_active_files = Vec::new();
+            let mut agy_ids = HashSet::new();
 
             let (tx, mut rx) = mpsc::channel(4);
-            let previous = std::mem::take(&mut cursors);
+            let previous = std::mem::take(&mut tails);
             let reader =
                 tokio::task::spawn_blocking(move || stream_tails(candidate_files, previous, tx));
             let mut opened = Vec::new();
@@ -867,13 +1110,23 @@ async fn probe_worker(
                     break;
                 }
                 let bytes = match item {
-                    TailRead::Opened(path, cur, codex) => {
-                        opened.push((path, cur, codex));
+                    TailRead::Duplicate(key) => {
+                        // A linked transcript must not emit a second CLI-only flight.
+                        cli.active.remove(&key);
+                        continue;
+                    }
+                    TailRead::Opened {
+                        key,
+                        raw_path,
+                        cursor,
+                        codex,
+                    } => {
+                        opened.push((key, raw_path, cursor, codex));
                         continue;
                     }
                     TailRead::Chunk(bytes) => bytes,
                 };
-                let (_, cur, is_codex) = opened.last_mut().expect("file opened before chunks");
+                let (key, _, cur, is_codex) = opened.last_mut().expect("file opened before chunks");
                 cur.offset += bytes.len() as u64;
                 bytes_read_batch += bytes.len() as u64;
                 let lines = extract_complete_lines(&bytes, &mut cur.lines);
@@ -888,63 +1141,91 @@ async fn probe_worker(
                     if *is_codex {
                         parse_codex_lines(&lines, cur, now_u, enabled_since, &mut st);
                     } else {
-                        parse_agy_lines(&lines, cur, now_u, enabled_since, &mut st);
+                        parse_agy_lines(&lines, cur, now_u, enabled_since, &mut st, cli.hint(key));
                     }
                 }
             }
             drop(rx);
-            cursors = reader.await.unwrap_or_default();
+            tails = reader.await.unwrap_or_default();
             if *config_rx.borrow() != generation {
                 break;
             }
-            for (path, cursor, is_codex) in opened {
-                let cur = cursors.entry(path.clone()).or_insert(cursor);
+            let now_u = now_unix();
+            let (origin_node, incarnation) = {
+                let st = state.read().await;
+                (st.config.node_id.clone(), st.incarnation)
+            };
+            let flight =
+                |flight_id, channel: &str, model: &str, started_at, inferring| ActiveFlight {
+                    flight_id,
+                    origin_node: origin_node.clone(),
+                    incarnation,
+                    is_local: true,
+                    pool: PoolCode::from_channel_and_model(channel, model),
+                    channel: channel.to_owned(),
+                    model: model.to_owned(),
+                    started_at,
+                    last_seen: now_u,
+                    inferring,
+                };
+            for (path, raw_path, cursor, is_codex) in opened {
+                let cur = tails.cursors.entry(path.clone()).or_insert(cursor);
                 let fname = path.file_name().unwrap().to_string_lossy();
-                let now_u = now_unix();
 
                 if is_codex {
                     let open = cur.last_ev_type != "event_msg:task_complete"
                         && cur.last_ev_type != "event_msg:turn_aborted";
-                    if let Some(started_at) = cur.active_start(now_u, 35.0).filter(|_| open) {
-                        let g = state.read().await;
-                        new_flights.push(ActiveFlight {
-                            flight_id: format!("local:codex:{}", fname),
-                            origin_node: g.config.node_id.clone(),
-                            incarnation: g.incarnation,
-                            is_local: true,
-                            pool: PoolCode::Codex,
-                            channel: "codex".to_string(),
-                            model: cur.model.clone(),
+                    if let Some(started_at) =
+                        cur.active_start(now_u, OPEN_TURN_SEC).filter(|_| open)
+                    {
+                        new_flights.push(flight(
+                            format!("local:codex:{fname}"),
+                            "codex",
+                            &cur.model,
                             started_at,
-                            last_seen: now_u,
-                            inferring: true,
-                        });
-                        next_active_files.push(path);
+                            true,
+                        ));
+                        active_files.insert(path, raw_path);
                     }
                 } else {
+                    cli.apply_stop(&path, cur);
+                    if cur.agy_terminal() {
+                        if cli
+                            .active
+                            .get(&path)
+                            .is_some_and(|run| !cur.ends_cli_run(run.last_send))
+                        {
+                            // Even the old response's display grace period must yield to a resume.
+                            continue;
+                        }
+                        cli.finish(&path);
+                    }
                     if let Some((started_at, inferring)) =
                         cur.agy_flight(now_u, wal_touched.contains(&path))
                     {
-                        let pool = PoolCode::from_channel_and_model("agy", &cur.model);
-                        let g = state.read().await;
-                        new_flights.push(ActiveFlight {
-                            flight_id: agy_flight_id(&path),
-                            origin_node: g.config.node_id.clone(),
-                            incarnation: g.incarnation,
-                            is_local: true,
-                            pool,
-                            channel: "agy".to_string(),
-                            model: cur.model.clone(),
-                            started_at,
-                            last_seen: now_u,
-                            inferring,
-                        });
-                        next_active_files.push(path);
+                        let flight_id = agy_flight_id(&path);
+                        if agy_ids.insert(flight_id.clone()) {
+                            let model = cli.flight_model(&path, Some(cur));
+                            new_flights
+                                .push(flight(flight_id, "agy", model, started_at, inferring));
+                            active_files.insert(path, raw_path);
+                        }
                     }
                 }
             }
 
-            active_files = next_active_files;
+            for (path, run) in &cli.active {
+                let started_at = run.started_at;
+                let flight_id = agy_flight_id(path);
+                let cur = tails.cursors.get(path);
+                if cur.is_some_and(|c| c.ends_cli_run(run.last_send))
+                    || !agy_ids.insert(flight_id.clone())
+                {
+                    continue;
+                }
+                let model = cli.flight_model(path, cur);
+                new_flights.push(flight(flight_id, "agy", model, started_at, true));
+            }
             let has_active_agy = new_flights
                 .iter()
                 .any(|flight| flight.pool != PoolCode::Codex);
@@ -985,6 +1266,7 @@ async fn probe_worker(
 }
 
 struct SessionFile {
+    key: PathBuf,
     path: PathBuf,
     codex: bool,
     metadata: Option<fs::Metadata>,
@@ -1000,7 +1282,7 @@ impl SessionFile {
         if force_full_reconcile {
             return true;
         }
-        let (Some(cur), Some(meta)) = (cursors.get(&self.path), &self.metadata) else {
+        let (Some(cur), Some(meta)) = (cursors.get(&self.key), &self.metadata) else {
             return true;
         };
         let Ok(modified) = meta.modified() else {
@@ -1018,8 +1300,8 @@ fn session_files(root: &Path) -> Vec<SessionFile> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    if name_eq(name, "conversations") {
-        // Database notifications trigger reads from the sibling brain directory.
+    if name_eq(name, "conversations") || cli::is_log_root(root) {
+        // Database notifications and CLI logs are handled separately.
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -1044,6 +1326,7 @@ fn session_files(root: &Path) -> Vec<SessionFile> {
                 Err(_) => None,
             };
             files.push(SessionFile {
+                key: canonical_path_key(&path),
                 path,
                 codex: false,
                 metadata,
@@ -1072,9 +1355,11 @@ fn session_files(root: &Path) -> Vec<SessionFile> {
             if !kind.is_file() {
                 continue;
             }
-            let codex = name.starts_with("rollout-") && name.ends_with(".jsonl");
-            if !is_forbidden(&name) && (codex || name == "transcript.jsonl") {
+            let codex =
+                name_starts_with(&name, "rollout-") && strip_name_suffix(&name, ".jsonl").is_some();
+            if !is_forbidden(&name) && (codex || name_eq(&name, "transcript.jsonl")) {
                 files.push(SessionFile {
+                    key: canonical_path_key(&entry.path()),
                     path: entry.path(),
                     codex,
                     metadata: entry.metadata().ok(),
@@ -1181,7 +1466,7 @@ fn parse_codex_lines(
         let Ok(obj) = serde_json::from_str::<Value>(s) else {
             continue;
         };
-        let Some(ev_t) = eligible_timestamp(&obj, true, boot_unix, now_u) else {
+        let Some(ev_t) = cur.live_event(&obj, true, boot_unix, now_u) else {
             continue;
         };
         let ot = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1198,15 +1483,18 @@ fn parse_codex_lines(
         if matches!(pt, "task_complete" | "turn_aborted") {
             cur.reset_flight();
         } else {
-            if ev_t - cur.last_ev_ts > 35.0 {
+            if (ot == "event_msg" && pt == "task_started") || ev_t - cur.last_ev_ts > OPEN_TURN_SEC
+            {
                 cur.reset_flight();
             }
             cur.flight_start(ev_t);
         }
         cur.last_ev_ts = cur.last_ev_ts.max(ev_t);
-        if let Some(model) = declared_model(&obj, true) {
-            cur.model = model.to_owned();
-        } else if ot == "event_msg" && pt == "token_count" {
+        let declared = declared_model(&obj, true);
+        if let Some(model) = declared {
+            cur.set_model(model, ev_t);
+        }
+        if ot == "event_msg" && pt == "token_count" {
             if let Some(anchor) = pl
                 .and_then(|p| p.get("rate_limits"))
                 .and_then(|rl| codex_anchor(rl, ev_t, &st.config.node_id))
@@ -1240,7 +1528,7 @@ fn parse_codex_lines(
                     st.record_local_debit(
                         ev_t,
                         PoolCode::Codex,
-                        &cur.model,
+                        declared.unwrap_or(&cur.model),
                         eout.round() as u64,
                         dt,
                         share_pm,
@@ -1257,6 +1545,7 @@ fn parse_agy_lines(
     now_u: f64,
     boot_unix: f64,
     st: &mut NodeState,
+    cli_hint: Option<(&str, f64)>,
 ) {
     let live_single_pr = lines
         .iter()
@@ -1272,26 +1561,31 @@ fn parse_agy_lines(
             continue;
         };
         let lt = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(ev_t) = eligible_timestamp(&obj, false, boot_unix, now_u) else {
+        let Some(ev_t) = cur.live_event(&obj, false, boot_unix, now_u) else {
             continue;
         };
-        let prev_ts = cur.last_ev_ts.max(cur.effective_wal_ts(ev_t));
-        if ev_t - prev_ts > cur.agy_limit() {
-            cur.reset_flight();
+        let has_tools = obj["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+        if lt == "PLANNER_RESPONSE" && !has_tools {
+            cur.last_terminal_ts = cur.last_terminal_ts.max(ev_t);
         }
-        cur.flight_start(ev_t);
-        cur.last_ev_type = lt.to_string();
-        cur.last_has_tools = obj
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        if let Some(m) = declared_model(&obj, false) {
-            cur.model = m.to_string();
+        if ev_t >= cur.last_ev_ts {
+            let prev_ts = cur.last_ev_ts.max(cur.effective_wal_ts(ev_t));
+            if lt == "USER_INPUT" || ev_t - prev_ts > cur.agy_limit() {
+                cur.reset_flight();
+            }
+            cur.flight_start(ev_t);
+            cur.last_ev_type = lt.to_owned();
+            cur.last_has_tools = has_tools;
+            cur.last_ev_ts = ev_t;
+            if lt == "PLANNER_RESPONSE" {
+                cur.wal_activity_ts = 0.0;
+            }
         }
-        cur.last_ev_ts = cur.last_ev_ts.max(ev_t);
+        let declared = declared_model(&obj, false);
+        if let Some(m) = declared {
+            cur.set_model(m, ev_t);
+        }
         if lt == "PLANNER_RESPONSE" {
-            cur.wal_activity_ts = 0.0;
             let in_u = obj
                 .get("input_tokens")
                 .and_then(|v| v.as_u64())
@@ -1305,7 +1599,16 @@ fn parse_agy_lines(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if in_u.saturating_add(ca).saturating_add(ou) > 0 {
-                let pool = PoolCode::from_channel_and_model("agy", &cur.model);
+                let model = declared
+                    .or_else(|| {
+                        cli_hint
+                            .filter(|&(_, ts)| {
+                                ts <= ev_t + MAX_FUTURE_SKEW_SEC && cur.accepts_model(ts)
+                            })
+                            .map(|(model, _)| model)
+                    })
+                    .unwrap_or(&cur.model);
+                let pool = PoolCode::from_channel_and_model("agy", model);
                 let input_weight = if pool == PoolCode::Claude { 0.25 } else { 0.16 };
                 let pre_eout = input_weight * in_u as f64 + 0.02 * ca as f64;
                 let eout = ou as f64 + pre_eout;
@@ -1313,20 +1616,13 @@ fn parse_agy_lines(
                 // Antigravity stamps created_at at step start and flushes PLANNER_RESPONSE
                 // on completion. Live tail lag approximates generation time. Cap stale replays.
                 let dt = (now_u - ev_t).clamp(1.5, 120.0);
-                cur.prev_step_ts = ev_t;
+                cur.prev_step_ts = cur.prev_step_ts.max(ev_t);
                 let checkout_ts = if live_single_pr && now_u >= ev_t && (now_u - ev_t) <= 1200.0 {
                     now_u
                 } else {
                     ev_t
                 };
-                st.record_local_debit(
-                    checkout_ts,
-                    pool,
-                    &cur.model,
-                    eout.round() as u64,
-                    dt,
-                    share_pm,
-                );
+                st.record_local_debit(checkout_ts, pool, model, eout.round() as u64, dt, share_pm);
             }
         }
     }
@@ -2508,6 +2804,7 @@ mod tests {
             ".gemini/antigravity/conversations",
             ".gemini/antigravity-cli/brain",
             ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-cli/log",
             ".gemini/antigravity-extra/brain",
         ]
         .map(|root| dir.0.join(root));
@@ -2607,6 +2904,530 @@ mod tests {
         assert!(session_files(&conversations).is_empty());
     }
 
+    #[test]
+    fn windows_key_normalization_handles_drive_and_unc_without_filesystem_access() {
+        let normalize = |s: &str| {
+            String::from_utf16(&normalize_windows_key(s.encode_utf16().collect())).unwrap()
+        };
+        for path in [r"C:\Foo\Bar", r"\\?\C:\foo\bar", "c:/FOO/bar"] {
+            assert_eq!(normalize(path), r"c:\foo\bar");
+        }
+        for path in [
+            r"\\Srv\Share\A",
+            r"\\?\UNC\srv\share\a",
+            "//?/unc/SRV/SHARE/A",
+        ] {
+            assert_eq!(normalize(path), r"\\srv\share\a");
+        }
+    }
+
+    #[test]
+    fn tail_reader_opens_original_path_and_indexes_by_key() {
+        let dir = crate::regression::TestDir::new();
+        let raw = dir.0.join("MixedCase").join("transcript.jsonl");
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        fs::write(&raw, "record\n").unwrap();
+        // A distinct, non-existent key makes accidental I/O through the key fail
+        // even when the test filesystem is case-insensitive.
+        let key = dir.0.join("key").join("transcript.jsonl");
+        let (tx, mut rx) = mpsc::channel(2);
+        stream_tails(
+            BTreeMap::from([(key.clone(), raw.clone())]),
+            TailIndex::default(),
+            tx,
+        );
+        let TailRead::Opened {
+            key: opened,
+            raw_path,
+            ..
+        } = rx.blocking_recv().unwrap()
+        else {
+            panic!("expected a transcript")
+        };
+        assert_eq!((opened, raw_path), (key, raw));
+        assert!(matches!(rx.blocking_recv(), Some(TailRead::Chunk(bytes)) if bytes == b"record\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_transcript_key_and_flight_id_survive_case_aliases_and_creation() {
+        let plain = canonical_path_key(Path::new(r"C:\Foo\Bar"));
+        for alias in [r"\\?\C:\foo\bar", "c:/FOO/bar"] {
+            assert_eq!(canonical_path_key(Path::new(alias)), plain);
+        }
+        let dir = crate::regression::TestDir::new();
+        let profile = dir.0.join("AntiGravity-Cli");
+        fs::create_dir_all(&profile).unwrap();
+        let alias = dir
+            .0
+            .join("antigravity-cli/BRAIN/ABC/.SYSTEM_GENERATED/LOGS/TRANSCRIPT.JSONL");
+        let before = canonical_path_key(&alias);
+        let tr = create_transcript(&profile, "abc");
+        let key = canonical_path_key(&tr);
+        assert_eq!(before, key);
+        assert_eq!(canonical_path_key(&alias), key);
+        assert_eq!(agy_flight_id(&before), agy_flight_id(&key));
+        let sessions = session_files(&profile.join("brain"));
+        assert_eq!(sessions[0].key, key);
+        assert_eq!(sessions[0].path, tr);
+    }
+
+    struct TestProbe {
+        state: Arc<RwLock<NodeState>>,
+        events: mpsc::Sender<PathBuf>,
+        task: tokio::task::JoinHandle<()>,
+        _config: tokio::sync::watch::Sender<u64>,
+    }
+
+    impl TestProbe {
+        async fn start(dir: &crate::regression::TestDir) -> Self {
+            let home = dir.0.clone();
+            let state = Arc::new(RwLock::new(dir.boot()));
+            let (_force, rx) = mpsc::channel(1);
+            let (_config, config_rx) = tokio::sync::watch::channel(1);
+            let (ready, mut wait) = tokio::sync::watch::channel(0);
+            let (send, mut receive) = mpsc::channel(1);
+            let task = tokio::spawn(probe_worker(
+                state.clone(),
+                rx,
+                config_rx,
+                ready,
+                move || discover_roots_in(&home),
+                move |tx, _| {
+                    send.try_send(tx).unwrap();
+                    Some(notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap())
+                },
+                Duration::from_secs(60),
+                now_unix,
+            ));
+            wait.changed().await.unwrap();
+            let events = receive.recv().await.unwrap();
+            Self {
+                state,
+                events,
+                task,
+                _config,
+            }
+        }
+
+        // Inject a notification independently of OS event ordering and wait
+        // until the corresponding flight and debit updates are visible.
+        async fn notify(&self, path: &Path) {
+            let before = self.state.read().await.probe_metrics.kernel_fs_events;
+            self.events.send(path.to_owned()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while self.state.read().await.probe_metrics.kernel_fs_events == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_resumes_cold_and_cached_gemini_terminals_as_one_claude_flight() {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let home = dir.0.clone();
+        let profile = home.join(".gemini/antigravity-cli");
+        let cid = "abcdef01-0000-4000-8000-000000000003";
+        let logs = profile.join("log");
+        fs::create_dir_all(&logs).unwrap();
+        let tr = create_transcript(&profile, cid);
+        let now = SystemTime::now();
+        let terminal = |age| {
+            serde_json::json!({
+                "created_at": chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(age)).to_rfc3339(),
+                "type": "PLANNER_RESPONSE", "model": "gemini-4-pro", "output_tokens": 42
+            })
+        };
+        fs::write(&tr, format!("{}\n", terminal(60))).unwrap();
+        let model = "claude-opus-5-5-medium";
+        let log_cid = if cfg!(windows) {
+            cid.to_ascii_uppercase()
+        } else {
+            cid.to_owned()
+        };
+        let send_text =
+            format!("Resolving model {model}\nSending user message to conversation {log_cid}\n");
+        let probe = TestProbe::start(&dir).await;
+        for (index, age) in [(0, 10), (1, 0)] {
+            let log = logs.join(format!("cli-resume-{index}.log"));
+            fs::write(&log, &send_text).unwrap();
+            set_modified(&log, now - Duration::from_secs(age));
+            let rev = probe.state.read().await.claude_activity_rev;
+            probe.notify(&log).await;
+            {
+                let st = probe.state.read().await;
+                assert_eq!(st.local_flights.len(), 1);
+                let f = &st.local_flights[0];
+                assert_eq!(f.flight_id, agy_flight_id(&canonical_path_key(&tr)));
+                assert_eq!(
+                    (f.pool, f.model.as_str(), f.inferring),
+                    (PoolCode::Claude, model, true)
+                );
+                assert!(st.claude_activity_rev > rev);
+                assert_eq!(st.debits.len(), index as usize);
+            }
+            if index == 0 {
+                // A newer transcript declaration wins until the next CLI model hint.
+                writeln!(
+                    File::options().append(true).open(&tr).unwrap(),
+                    "{}",
+                    terminal(2)
+                )
+                .unwrap();
+                #[cfg(windows)]
+                let event = tr.with_file_name("TRANSCRIPT.JSONL");
+                #[cfg(not(windows))]
+                let event = tr.clone();
+                probe.notify(&event).await;
+                let st = probe.state.read().await;
+                assert_eq!(st.debits.len(), 1);
+                assert_eq!(st.debits[0].pool, PoolCode::Gemini);
+            }
+        }
+        probe.task.abort();
+        let _ = probe.task.await;
+    }
+
+    #[tokio::test]
+    async fn cli_resume_preserves_billing_for_unread_transcript_records() {
+        let dir = crate::regression::TestDir::new();
+        let profile = dir.0.join(".gemini/antigravity-cli");
+        let cid = "00000000-0000-4000-8000-000000000004";
+        let log = profile.join("log/cli-resume.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let tr = create_transcript(&profile, cid);
+        let now = SystemTime::now();
+        let stamp = |age| {
+            chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(age)).to_rfc3339()
+        };
+        let gemini = "gemini-4-neon-high";
+        let claude = "claude-opus-5-5-medium";
+        let baseline =
+            serde_json::json!({"created_at":stamp(10),"type":"USER_INPUT","model":gemini});
+        fs::write(&tr, format!("{baseline}\n")).unwrap();
+        let probe = TestProbe::start(&dir).await;
+        let implicit =
+            serde_json::json!({"created_at":stamp(6),"type":"PLANNER_RESPONSE","output_tokens":20});
+        let explicit = serde_json::json!({"created_at":stamp(5),"type":"PLANNER_RESPONSE","model":gemini,"output_tokens":42});
+        fs::write(&tr, format!("{baseline}\n{implicit}\n{explicit}\n")).unwrap();
+        fs::write(
+            &log,
+            format!("Resolving model {claude}\nSending user message to conversation {cid}\n"),
+        )
+        .unwrap();
+        set_modified(&log, now);
+        // The log notification alone discovers both unread records.
+        probe.notify(&log).await;
+        let st = probe.state.read().await;
+        assert_eq!(st.debits.len(), 2);
+        for d in &st.debits {
+            assert_eq!((d.pool, d.model.as_str()), (PoolCode::Gemini, gemini));
+        }
+        assert_eq!(st.local_flights.len(), 1);
+        let f = &st.local_flights[0];
+        assert_eq!(
+            (f.pool, f.model.as_str(), f.inferring),
+            (PoolCode::Claude, claude, true)
+        );
+        drop(st);
+        probe.task.abort();
+        let _ = probe.task.await;
+    }
+
+    #[test]
+    fn model_less_responses_use_the_cli_switch_only_when_timely() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let gemini = "gemini-4-neon-high";
+        let claude = "claude-opus-5-5-medium";
+        cur.set_model(gemini, 100.);
+        let lines = [
+            r#"{"created_at":"1970-01-01T00:01:45Z","type":"PLANNER_RESPONSE","output_tokens":20}"#
+                .into(),
+            r#"{"created_at":"1970-01-01T00:01:52Z","type":"PLANNER_RESPONSE","output_tokens":42}"#
+                .into(),
+        ];
+        parse_agy_lines(&lines, &mut cur, 112., 90., &mut st, Some((claude, 110.)));
+        assert_eq!((cur.model.as_str(), cur.model_ts), (gemini, 100.));
+        assert_eq!(st.debits.len(), 2);
+        let older = &st.debits[0];
+        let newer = &st.debits[1];
+        assert_eq!(
+            (older.pool, older.model.as_str()),
+            (PoolCode::Gemini, gemini)
+        );
+        assert_eq!(
+            (newer.pool, newer.model.as_str()),
+            (PoolCode::Claude, claude)
+        );
+    }
+
+    #[tokio::test]
+    async fn intervening_terminal_preserves_the_latest_cli_send() {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let profile = dir.0.join(".gemini/antigravity-cli");
+        let cid = "00000000-0000-4000-8000-000000000006";
+        let tr = create_transcript(&profile, cid);
+        let log = profile.join("log/cli-main.log");
+        let other = profile.join("log/cli-other.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let probe = TestProbe::start(&dir).await;
+        let send = format!("Sending user message to conversation {cid}\n");
+        let base = UNIX_EPOCH + Duration::from_secs(now_unix() as u64 - 102);
+        let at = |t| base + Duration::from_secs(t);
+        fs::write(&log, &send).unwrap();
+        set_modified(&log, at(100));
+        probe.notify(&log).await;
+        // This log starts later, but the first log will have the newest send.
+        fs::write(&other, &send).unwrap();
+        set_modified(&other, at(100) + Duration::from_millis(500));
+        probe.notify(&other).await;
+        let terminal = serde_json::json!({"type":"PLANNER_RESPONSE","output_tokens":42,
+            "created_at":chrono::DateTime::<chrono::Utc>::from(at(101)).to_rfc3339()});
+        fs::write(&tr, format!("{terminal}\n")).unwrap();
+        File::options()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(send.as_bytes())
+            .unwrap();
+        set_modified(&log, at(102));
+        probe.notify(&log).await;
+        probe.task.abort();
+        let _ = probe.task.await;
+        let st = probe.state.read().await;
+        assert_eq!(st.debits.len(), 1);
+        assert_eq!(st.local_flights.len(), 1);
+        assert!(st.local_flights[0].inferring);
+        assert_eq!(st.local_flights[0].started_at, unix_seconds(at(100)));
+    }
+
+    #[test]
+    fn delayed_terminal_does_not_end_a_newer_cli_run() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let lines = [
+            r#"{"created_at":"1970-01-01T00:01:42Z","type":"USER_INPUT"}"#.into(),
+            r#"{"created_at":"1970-01-01T00:01:39Z","type":"PLANNER_RESPONSE"}"#.into(),
+        ];
+        parse_agy_lines(&lines, &mut cur, 102., 90., &mut st, None);
+        assert!(!cur.ends_cli_run(101.));
+        assert!(cur.ends_cli_run(98.));
+        assert_eq!(cur.last_ev_type, "USER_INPUT");
+        assert_eq!(cur.agy_flight(106., false), Some((102., true)));
+    }
+
+    #[tokio::test]
+    async fn first_model_less_response_uses_the_cli_hint() {
+        let dir = crate::regression::TestDir::new();
+        let profile = dir.0.join(".gemini/antigravity-cli");
+        let cid = "00000000-0000-4000-8000-000000000005";
+        let log = profile.join("log/cli-first.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::create_dir_all(profile.join("brain")).unwrap();
+        let probe = TestProbe::start(&dir).await;
+        fs::write(
+            &log,
+            format!("Resolving model claude-opus\nSending user message to conversation {cid}\n"),
+        )
+        .unwrap();
+        let tr = create_transcript(&profile, cid);
+        let row = serde_json::json!({"created_at":chrono::Utc::now().to_rfc3339(),
+            "type":"PLANNER_RESPONSE","output_tokens":42,"tool_calls":[{}]});
+        fs::write(&tr, format!("{row}\n")).unwrap();
+        probe.notify(&log).await;
+        probe.task.abort();
+        let _ = probe.task.await;
+        let st = probe.state.read().await;
+        assert_eq!(st.debits.len(), 1);
+        assert_eq!(st.debits[0].pool, PoolCode::Claude);
+        assert_eq!(st.debits[0].model, "claude-opus");
+    }
+
+    #[tokio::test]
+    async fn hard_linked_transcripts_emit_one_debit_and_one_flight() {
+        let dir = crate::regression::TestDir::new();
+        let tr = create_transcript(&dir.0, "first");
+        let alias = agy_transcript_path(&dir.0.join("brain/second"));
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::hard_link(&tr, &alias).unwrap();
+        let mut index = TailIndex::default();
+        for path in [&tr, &alias] {
+            let key = canonical_path_key(path);
+            if let Some((_, cur, _)) = index.open(&key, path, Some(1000.), false).unwrap() {
+                index.cursors.insert(key, cur);
+            }
+        }
+        assert_eq!(index.cursors.len(), 1);
+        assert_eq!(index.file_owners.len(), 1);
+
+        let probe = TestProbe::start(&dir).await;
+        let row = serde_json::json!({"created_at":chrono::Utc::now().to_rfc3339(),
+            "type":"PLANNER_RESPONSE","output_tokens":42,"tool_calls":[{}]});
+        fs::write(&tr, format!("{row}\n")).unwrap();
+        probe.notify(&tr).await;
+        probe.notify(&alias).await;
+        probe.task.abort();
+        let _ = probe.task.await;
+        let st = probe.state.read().await;
+        assert_eq!(st.debits.len(), 1);
+        assert_eq!(st.local_flights.len(), 1);
+        assert_eq!(
+            st.probe_metrics.bytes_tailed,
+            (row.to_string().len() + 1) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn surviving_hard_link_resumes_at_the_removed_owners_offset() {
+        check_surviving_hard_link(false).await;
+    }
+
+    #[tokio::test]
+    async fn surviving_hard_link_resumes_at_the_replaced_owners_offset() {
+        check_surviving_hard_link(true).await;
+    }
+
+    async fn check_surviving_hard_link(replace_owner: bool) {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let tr = create_transcript(&dir.0, "first");
+        let alias = agy_transcript_path(&dir.0.join("brain/second"));
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        let probe = TestProbe::start(&dir).await;
+        fs::hard_link(&tr, &alias).unwrap();
+        let row = |tokens| {
+            serde_json::json!({"created_at":chrono::Utc::now().to_rfc3339(),
+            "type":"PLANNER_RESPONSE","output_tokens":tokens})
+        };
+        fs::write(&tr, format!("{}\n", row(20))).unwrap();
+        probe.notify(&tr).await;
+        assert_eq!(probe.state.read().await.debits.len(), 1);
+        fs::remove_file(&tr).unwrap();
+        if replace_owner {
+            File::create(&tr).unwrap();
+            probe.notify(&tr).await;
+        }
+        writeln!(
+            File::options().append(true).open(&alias).unwrap(),
+            "{}",
+            row(42)
+        )
+        .unwrap();
+        probe.notify(&alias).await;
+        probe.task.abort();
+        let _ = probe.task.await;
+        let st = probe.state.read().await;
+        assert_eq!(st.debits.len(), 2);
+        assert_eq!(st.debits[1].equiv_out_tokens, 42);
+        assert_eq!(
+            st.probe_metrics.bytes_tailed,
+            fs::metadata(&alias).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn older_explicit_debit_uses_its_own_model_without_rewinding_live_model() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        cur.set_model("claude-opus", 110.);
+        let agy = r#"{"created_at":"1970-01-01T00:01:45Z","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","output_tokens":42}"#;
+        parse_agy_lines(
+            &[agy.into()],
+            &mut cur,
+            105.,
+            100.,
+            &mut st,
+            Some(("claude-opus", 110.)),
+        );
+        let d = st.debits.back().unwrap();
+        assert_eq!(
+            (d.pool, d.model.as_str()),
+            (PoolCode::Gemini, "gemini-4-neon-high")
+        );
+        assert_eq!((cur.model.as_str(), cur.model_ts), ("claude-opus", 110.));
+
+        let mut cur = TailCursor::default();
+        cur.set_model("gpt-new", 110.);
+        let codex = r#"{"timestamp":"1970-01-01T00:01:45Z","type":"event_msg","payload":{"type":"token_count","model":"gpt-old","info":{"last_token_usage":{"output_tokens":42}}}}"#;
+        parse_codex_lines(&[codex.into()], &mut cur, 105., 100., &mut st);
+        let d = st.debits.back().unwrap();
+        assert_eq!((d.pool, d.model.as_str()), (PoolCode::Codex, "gpt-old"));
+        assert_eq!((cur.model.as_str(), cur.model_ts), ("gpt-new", 110.));
+    }
+
+    #[tokio::test]
+    async fn cli_flight_precedes_transcript_and_merges_without_duplicate_debits() {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let home = dir.0.clone();
+        let profile = home.join(".gemini/antigravity-cli");
+        let cid = "00000000-0000-4000-8000-000000000002";
+        let log = profile.join("log/cli-test.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let probe = TestProbe::start(&dir).await;
+        let tr = agy_transcript_path(&profile.join("brain").join(cid));
+        let model = "claude-opus-5-5-medium";
+        for index in 0..4 {
+            let event = match index {
+                0 => {
+                    fs::write(&log,format!("Print mode: starting (model=\"{model}\")\nCreated conversation {cid}\nSending user message to conversation {cid}\n")).unwrap();
+                    &log
+                }
+                1 | 2 => {
+                    fs::create_dir_all(tr.parent().unwrap()).unwrap();
+                    let kind = if index == 1 {
+                        "USER_INPUT"
+                    } else {
+                        "PLANNER_RESPONSE"
+                    };
+                    let row = serde_json::json!({"created_at":chrono::Utc::now().to_rfc3339(),"type":kind,"output_tokens":42,"tool_calls":[{}]});
+                    writeln!(
+                        File::options().create(true).append(true).open(&tr).unwrap(),
+                        "{row}"
+                    )
+                    .unwrap();
+                    &tr
+                }
+                _ => {
+                    writeln!(
+                        File::options().append(true).open(&log).unwrap(),
+                        "Stopping conversation stream"
+                    )
+                    .unwrap();
+                    &log
+                }
+            };
+            probe.notify(event).await;
+            let st = probe.state.read().await;
+            if index == 3 {
+                assert!(st.local_flights.is_empty());
+            } else {
+                assert_eq!(st.local_flights.len(), 1);
+                let f = &st.local_flights[0];
+                assert_eq!(f.flight_id, agy_flight_id(&canonical_path_key(&tr)));
+                assert_eq!(
+                    (f.pool, f.model.as_str(), f.inferring),
+                    (PoolCode::Claude, model, index != 2)
+                );
+            }
+            assert_eq!(st.debits.len(), usize::from(index >= 2));
+            if let Some(d) = st.debits.back() {
+                assert_eq!((d.pool, d.model.as_str()), (PoolCode::Claude, model));
+            }
+        }
+        probe.task.abort();
+        let _ = probe.task.await;
+    }
+
     #[tokio::test]
     async fn cli_wal_and_transcript_events_capture_live_debits() {
         let dir = crate::regression::TestDir::new();
@@ -2616,28 +3437,8 @@ mod tests {
         let wal = cli.join("conversations/first.db-wal");
         let first = create_transcript(&cli, "first");
         let second = create_transcript(&cli, "second");
-        let state = Arc::new(RwLock::new(dir.boot()));
-        let (_force, rx) = mpsc::channel(1);
-        let (_config, config_rx) = tokio::sync::watch::channel(1);
-        let (ready, mut wait) = tokio::sync::watch::channel(0);
-        let (send, mut receive) = mpsc::channel(1);
-        let task = tokio::spawn(probe_worker(
-            state.clone(),
-            rx,
-            config_rx,
-            ready,
-            move || discover_roots_in(&home),
-            move |tx, _| {
-                // Inject just one notification per write, independent of OS event ordering.
-                send.try_send(tx).unwrap();
-                Some(notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap())
-            },
-            Duration::from_secs(60),
-            now_unix,
-        ));
-        wait.changed().await.unwrap();
-        let events = receive.recv().await.unwrap();
-        assert_eq!(state.read().await.probe_metrics.watched_dirs.len(), 2);
+        let probe = TestProbe::start(&dir).await;
+        assert_eq!(probe.state.read().await.probe_metrics.watched_dirs.len(), 2);
         for (index, path, event, model, pool) in [
             (0, &first, &wal, "claude-opus-5-5-medium", PoolCode::Claude),
             (1, &second, &second, "gemini-4-neon-high", PoolCode::Gemini),
@@ -2647,15 +3448,8 @@ mod tests {
                 "model": model, "output_tokens": 42
             });
             fs::write(path, format!("{row}\n")).unwrap();
-            events.send(event.clone()).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while state.read().await.probe_metrics.kernel_fs_events <= index {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            let st = state.read().await;
+            probe.notify(event).await;
+            let st = probe.state.read().await;
             assert_eq!(st.debits.len(), index as usize + 1);
             let debit = st.debits.back().unwrap();
             assert_eq!(
@@ -2663,8 +3457,8 @@ mod tests {
                 (model, pool, 42)
             );
         }
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        probe.task.abort();
+        assert!(probe.task.await.unwrap_err().is_cancelled());
     }
 
     fn set_modified(path: &Path, modified: SystemTime) {
@@ -2716,7 +3510,7 @@ mod tests {
         for baseline in [Some(since), None] {
             assert_eq!(cur.position(&mut file, baseline, false).unwrap(), 0);
             assert_eq!(cur.model, "gemini");
-            assert_eq!(cur.deferred_sniff_since, Some(since));
+            assert!(cur.deferred_sniff);
         }
 
         let response = serde_json::json!({
@@ -2728,16 +3522,31 @@ mod tests {
         )
         .unwrap();
         let remaining = cur.position(&mut file, None, false).unwrap();
-        assert_eq!(cur.deferred_sniff_since, None);
+        assert!(!cur.deferred_sniff);
         assert_eq!(cur.model, "claude");
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
         assert_eq!(remaining, bytes.len() as u64);
         let lines = extract_complete_lines(&bytes, &mut cur.lines);
         assert_eq!(lines, [response.to_string()]);
-        parse_agy_lines(&lines, &mut cur, since + 1.0, since, &mut st);
+        parse_agy_lines(&lines, &mut cur, since + 1.0, since, &mut st, None);
         assert_eq!(st.debits.len(), 1);
         assert_eq!(st.debits[0].pool, PoolCode::Claude);
+    }
+
+    #[test]
+    fn watched_logs_skip_regular_sweeps_but_scan_at_discovery_and_recovery() {
+        let logs = Path::new("profile/log");
+        assert!(should_scan_root(logs, false, true, false));
+        assert!(should_scan_root(logs, false, false, false));
+        assert!(!should_scan_root(logs, true, true, false));
+        assert!(should_scan_root(logs, true, true, true));
+        assert!(should_scan_root(
+            Path::new("profile/brain"),
+            true,
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -2751,7 +3560,7 @@ mod tests {
             .unwrap();
         let modified = cur.last_modified.unwrap();
         let cold = modified + Duration::from_secs(121);
-        let cursors = HashMap::from([(path.clone(), cur)]);
+        let cursors = HashMap::from([(canonical_path_key(&path), cur)]);
         let mut session = scan();
         assert!(!session.needs_reconciliation(&cursors, false, cold));
         assert!(session.needs_reconciliation(&cursors, true, cold));
@@ -2831,10 +3640,13 @@ mod tests {
         }
         let nested = root.join("new");
         fs::create_dir(&nested).unwrap();
+        let context = serde_json::json!({
+            "timestamp":"1970-01-01T00:16:38Z","type":"turn_context","payload":{"model":"gpt-5"}
+        });
         for parent in [&root, &nested] {
             fs::write(
                 parent.join("rollout-new.jsonl"),
-                row("1970-01-01T00:16:39Z") + &fresh,
+                format!("{context}\n{}{fresh}", row("1970-01-01T00:16:39Z")),
             )
             .unwrap();
         }
@@ -2853,6 +3665,7 @@ mod tests {
         assert_eq!(st.debits.len(), 4);
         assert_eq!(st.debits.iter().filter(|d| d.t == 1002.0).count(), 1);
         assert_eq!(st.debits.iter().filter(|d| d.t == 1003.0).count(), 1);
+        assert_eq!(st.debits.iter().filter(|d| d.model == "gpt-5").count(), 2);
     }
 
     #[tokio::test]
@@ -2918,9 +3731,19 @@ mod tests {
         let input = format!("{row}\n").repeat(24);
         fs::write(&path, &input).unwrap();
         let (tx, mut rx) = mpsc::channel(4);
-        let reader =
-            tokio::task::spawn_blocking(move || stream_tails(vec![path], HashMap::new(), tx));
-        let Some(TailRead::Opened(_, mut cur, false)) = rx.recv().await else {
+        let reader = tokio::task::spawn_blocking(move || {
+            stream_tails(
+                BTreeMap::from([(canonical_path_key(&path), path)]),
+                TailIndex::default(),
+                tx,
+            )
+        });
+        let Some(TailRead::Opened {
+            cursor: mut cur,
+            codex: false,
+            ..
+        }) = rx.recv().await
+        else {
             panic!()
         };
         let mut total = 0;
@@ -2933,13 +3756,76 @@ mod tests {
             total += bytes.len();
             chunks += 1;
             let lines = extract_complete_lines(&bytes, &mut cur.lines);
-            parse_agy_lines(&lines, &mut cur, 1000.0, 1000.0, &mut st);
+            parse_agy_lines(&lines, &mut cur, 1000.0, 1000.0, &mut st, None);
         }
         reader.await.unwrap();
         assert!(chunks > 24);
         assert_eq!(total, input.len());
         assert_eq!(st.debits.len(), 24);
         assert!(cur.lines.pending.is_empty());
+    }
+
+    #[test]
+    fn startup_uses_preboot_models_without_rebilling_history() {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let path = dir.0.join("session.jsonl");
+        let boot = 1000.0;
+        for (kind, model, pool) in [
+            ("session_meta", "gpt-5", PoolCode::Codex),
+            ("turn_context", "gpt-5", PoolCode::Codex),
+            (
+                "PLANNER_RESPONSE",
+                "claude-opus-5-5-medium",
+                PoolCode::Claude,
+            ),
+        ] {
+            let codex = pool == PoolCode::Codex;
+            let before = "1970-01-01T00:16:39Z";
+            let after = "1970-01-01T00:16:41Z";
+            let declaration = if codex {
+                serde_json::json!({"timestamp":before,"type":kind,"payload":{"model":model}})
+            } else {
+                serde_json::json!({"created_at":before,"type":kind,"model":model,"output_tokens":15})
+            };
+            let debit = |ts| {
+                if codex {
+                    serde_json::json!({"timestamp":ts,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":42}}}})
+                } else {
+                    serde_json::json!({"created_at":ts,"type":"PLANNER_RESPONSE","output_tokens":42})
+                }
+            };
+            fs::write(&path, format!("{declaration}\n{}\n", debit(before))).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let mut cur = TailCursor::default();
+            assert_eq!(cur.position(&mut file, Some(boot), codex).unwrap(), 0);
+            assert_eq!(cur.model, model);
+            assert_eq!(cur.flight_started_at, 0.);
+            writeln!(
+                File::options().append(true).open(&path).unwrap(),
+                "{}\n{}",
+                debit(before),
+                debit(after)
+            )
+            .unwrap();
+            cur.position(&mut file, None, codex).unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            let lines = extract_complete_lines(&bytes, &mut cur.lines);
+            let count = st.debits.len();
+            if codex {
+                parse_codex_lines(&lines, &mut cur, 1001., boot, &mut st);
+            } else {
+                parse_agy_lines(&lines, &mut cur, 1001., boot, &mut st, None);
+            }
+            assert_eq!(st.debits.len(), count + 1);
+            let d = st.debits.back().unwrap();
+            assert_eq!(
+                (d.pool, d.model.as_str(), d.equiv_out_tokens),
+                (pool, model, 42)
+            );
+        }
     }
 
     #[test]
@@ -2954,12 +3840,7 @@ mod tests {
         ] {
             let valid = "1970-01-01T00:16:40Z";
             let mut bad = String::new();
-            for ts in [
-                None,
-                Some("invalid"),
-                Some("1970-01-01T00:16:39Z"),
-                Some("1970-01-01T00:16:42.001Z"),
-            ] {
+            for ts in [None, Some("invalid"), Some("1970-01-01T00:16:42.001Z")] {
                 let mut row = serde_json::json!({"type":kind,"model":"claude"});
                 if let Some(ts) = ts {
                     row[stamp] = ts.into();
@@ -2976,7 +3857,6 @@ mod tests {
                     text.len() as u64,
                     codex,
                     1000.0,
-                    1000.0,
                 )
             };
             assert_eq!(sniff(&bad), None);
@@ -2985,11 +3865,27 @@ mod tests {
             } else {
                 serde_json::json!({(stamp):valid,"type":kind,"model":"current"})
             };
-            assert_eq!(sniff(&format!("{good}\n{bad}")).as_deref(), Some("current"));
+            assert_eq!(
+                sniff(&format!("{good}\n{bad}")),
+                Some(("current".into(), 1000.))
+            );
             let mut tail = format!("{good}\n{bad}");
             tail.push_str(&" ".repeat(65536 - tail.len()));
             let log = format!("{}\n{tail}", " ".repeat(40000));
-            assert_eq!(sniff(&log).as_deref(), Some("current"));
+            assert_eq!(sniff(&log), Some(("current".into(), 1000.)));
+            let older =
+                serde_json::json!({(stamp):"1970-01-01T00:16:39Z","type":kind,"model":"old"});
+            let tied = serde_json::json!({(stamp):valid,"type":kind,"model":"last"});
+            for padding in ["".to_string(), " ".repeat(100_000)] {
+                assert_eq!(
+                    sniff(&format!("{good}\n{padding}\n{older}\n")),
+                    Some(("current".into(), 1000.))
+                );
+                assert_eq!(
+                    sniff(&format!("{good}\n{padding}\n{tied}\n")),
+                    Some(("last".into(), 1000.))
+                );
+            }
         }
     }
 
@@ -3450,38 +4346,128 @@ mod tests {
     fn future_timestamp_does_not_poison_next_activity() {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
-        for parse in [parse_codex_lines, parse_agy_lines] {
+        for codex in [true, false] {
             let mut cur = TailCursor::default();
             let batch = ["2099-01-01T00:00:00Z", "1970-01-01T00:16:40Z"].map(|ts| {
                 serde_json::json!({"timestamp":ts,"created_at":ts,"type":"USER_INPUT"}).to_string()
             });
-            parse(&batch, &mut cur, 1000.0, 1000.0, &mut st);
+            if codex {
+                parse_codex_lines(&batch, &mut cur, 1000.0, 1000.0, &mut st);
+            } else {
+                parse_agy_lines(&batch, &mut cur, 1000.0, 1000.0, &mut st, None);
+            }
             assert_eq!(cur.last_ev_ts, 1000.0);
-            assert_eq!(cur.active_start(1000.0, 35.0), Some(1000.0));
+            assert_eq!(cur.active_start(1000.0, OPEN_TURN_SEC), Some(1000.0));
         }
     }
 
     #[test]
-    fn agy_wal_extends_only_live_inference_for_at_most_ten_minutes() {
+    fn agy_wal_extends_open_turns_for_at_most_fifteen_minutes() {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
         let mut cur = TailCursor::default();
         let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
-        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st, None);
         let active = Some((1000.0, true));
-        for now in (1030..=1600).step_by(30) {
+        for now in (1030..=1900).step_by(30) {
             assert_eq!(cur.agy_flight(now as f64, true), active);
         }
-        assert_eq!(cur.agy_flight(1600.1, true), None);
+        assert_eq!(cur.agy_flight(1900.1, true), None);
         assert_eq!(cur.last_ev_ts, 1000.0);
 
         let mut cur = TailCursor::default();
-        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st, None);
         assert_eq!(cur.agy_flight(1030.0, true), active);
         assert_eq!(cur.agy_flight(1060.0, true), active);
-        assert_eq!(cur.agy_flight(1095.0, false), active);
-        assert_eq!(cur.agy_flight(1095.1, false), None);
-        assert_eq!(cur.agy_flight(1096.0, true), None);
+        assert_eq!(cur.agy_flight(1240.0, false), active);
+        assert_eq!(cur.agy_flight(1240.1, false), None);
+        assert_eq!(cur.agy_flight(1241.0, true), None);
+    }
+
+    #[test]
+    fn wal_only_extends_still_live_inference_and_tool_steps() {
+        for kind in [
+            "USER_INPUT",
+            "GENERIC",
+            "SYSTEM_MESSAGE",
+            "PLANNER_RESPONSE",
+        ] {
+            let tools = kind == "PLANNER_RESPONSE";
+            let turn = || TailCursor {
+                last_ev_type: kind.into(),
+                last_has_tools: tools,
+                flight_started_at: 1000.,
+                last_ev_ts: 1000.,
+                ..Default::default()
+            };
+            let mut cur = turn();
+            for t in (1180..=1900).step_by(180) {
+                assert_eq!(cur.agy_flight(t as f64, true), Some((1000., !tools)));
+            }
+            assert_eq!(cur.agy_flight(1900.1, true), None);
+            for t in [1180.1, 1500.] {
+                let mut expired = turn();
+                assert_eq!(expired.agy_flight(t, true), None);
+                assert_eq!(expired.wal_activity_ts, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_turn_starts_clear_wal_and_restart_the_clock() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let mut cur = TailCursor::default();
+        let input = |t| {
+            serde_json::json!({
+                "created_at": chrono::DateTime::from_timestamp(t,0).unwrap().to_rfc3339(),
+                "type": "USER_INPUT"
+            })
+            .to_string()
+        };
+        parse_agy_lines(&[input(1000)], &mut cur, 1000., 1000., &mut st, None);
+        cur.agy_flight(1001., true);
+        parse_agy_lines(&[input(1002)], &mut cur, 1002., 1000., &mut st, None);
+        assert_eq!((cur.flight_started_at, cur.wal_activity_ts), (1002., 0.));
+        parse_agy_lines(&[input(1005)], &mut cur, 1005., 1000., &mut st, None);
+        assert_eq!((cur.flight_started_at, cur.wal_activity_ts), (1005., 0.));
+        cur.last_ev_type = "GENERIC".into();
+        cur.agy_flight(1006., true);
+        parse_agy_lines(&[input(1007)], &mut cur, 1007., 1000., &mut st, None);
+        assert_eq!((cur.flight_started_at, cur.wal_activity_ts), (1007., 0.));
+
+        let mut codex = TailCursor {
+            flight_started_at: 1000.,
+            last_ev_ts: 1005.,
+            wal_activity_ts: 1006.,
+            ..Default::default()
+        };
+        let start = r#"{"timestamp":"1970-01-01T00:16:47Z","type":"event_msg","payload":{"type":"task_started"}}"#;
+        parse_codex_lines(&[start.into()], &mut codex, 1007., 1000., &mut st);
+        assert_eq!(
+            (codex.flight_started_at, codex.wal_activity_ts),
+            (1007., 0.)
+        );
+    }
+
+    #[test]
+    fn long_codex_turn_keeps_start_until_completion_or_abort() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        for end in ["task_complete", "turn_aborted"] {
+            let mut cur = TailCursor::default();
+            for (ts, kind) in [(1000, "task_started"), (1180, "progress"), (1181, end)] {
+                let stamp = chrono::DateTime::from_timestamp(ts, 0)
+                    .unwrap()
+                    .to_rfc3339();
+                let row = serde_json::json!({"timestamp":stamp,"type":"event_msg","payload":{"type":kind}});
+                parse_codex_lines(&[row.to_string()], &mut cur, ts as f64, 1000., &mut st);
+                assert_eq!(
+                    cur.active_start(ts as f64, OPEN_TURN_SEC),
+                    (kind != end).then_some(1000.)
+                );
+            }
+        }
     }
 
     #[test]
@@ -3489,14 +4475,14 @@ mod tests {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
         let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
-        // A rollback can put the last WAL or even the transcript back within 35s.
+        // A rollback can put the last WAL or even the transcript back within the open-turn timeout.
         for wal in [1030.0, 1000.0] {
             let mut cur = TailCursor::default();
-            parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+            parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st, None);
             assert_eq!(cur.agy_flight(wal, true), Some((1000.0, true)));
-            assert_eq!(cur.agy_flight(wal + 35.1, false), None);
+            assert_eq!(cur.agy_flight(wal + 180.1, false), None);
             assert_eq!(cur.wal_activity_ts, 0.0);
-            assert_eq!(cur.agy_flight(wal + 34.9, true), None);
+            assert_eq!(cur.agy_flight(wal + 179.9, true), None);
         }
     }
 
@@ -3506,16 +4492,16 @@ mod tests {
         let mut st = dir.boot();
         let mut cur = TailCursor::default();
         let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
-        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st, None);
         let active = Some((1000.0, true));
         assert_eq!(cur.agy_flight(1030.0, true), active);
         let event = r#"{"created_at":"1970-01-01T00:17:20Z","type":"GENERIC"}"#;
-        parse_agy_lines(&[event.into()], &mut cur, 1040.0, 1000.0, &mut st);
+        parse_agy_lines(&[event.into()], &mut cur, 1040.0, 1000.0, &mut st, None);
         assert_eq!(cur.flight_started_at, 1000.0);
-        for now in (1060..=1600).step_by(30) {
+        for now in (1060..=1900).step_by(30) {
             assert_eq!(cur.agy_flight(now as f64, true), active);
         }
-        assert_eq!(cur.agy_flight(1600.1, true), None);
+        assert_eq!(cur.agy_flight(1900.1, true), None);
     }
 
     #[test]
@@ -3524,11 +4510,11 @@ mod tests {
         let mut st = dir.boot();
         let mut cur = TailCursor::default();
         let input = r#"{"created_at":"1970-01-01T00:16:40Z","type":"USER_INPUT"}"#;
-        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st);
+        parse_agy_lines(&[input.into()], &mut cur, 1000.0, 1000.0, &mut st, None);
         assert_eq!(cur.agy_flight(1030.0, true), Some((1000.0, true)));
         // The response was timestamped before the last WAL notification.
         let response = r#"{"created_at":"1970-01-01T00:17:09Z","type":"PLANNER_RESPONSE"}"#;
-        parse_agy_lines(&[response.into()], &mut cur, 1031.0, 1000.0, &mut st);
+        parse_agy_lines(&[response.into()], &mut cur, 1031.0, 1000.0, &mut st, None);
         assert_eq!(cur.agy_flight(1032.0, true), Some((1000.0, false)));
         assert_eq!(cur.wal_activity_ts, 0.0);
         assert_eq!(cur.agy_flight(1032.1, true), None);
@@ -3553,6 +4539,7 @@ mod tests {
                 1002.,
                 1000.,
                 &mut st,
+                None,
             );
             let debit = st.debits.back().unwrap();
             assert_eq!(debit.equiv_out_tokens, expected);
@@ -3574,7 +4561,14 @@ mod tests {
             "model": "gemini-pro",
             "output_tokens": 12000
         });
-        parse_agy_lines(&[response.to_string()], &mut cur, 1480.0, 1000.0, &mut st);
+        parse_agy_lines(
+            &[response.to_string()],
+            &mut cur,
+            1480.0,
+            1000.0,
+            &mut st,
+            None,
+        );
         assert_eq!((cur.last_ev_ts, cur.prev_step_ts), (1000.0, 1000.0));
         assert_eq!(st.debits.len(), 1);
         assert_eq!((st.debits[0].t, st.debits[0].elapsed_sec), (1480.0, 120.0));
@@ -3584,7 +4578,7 @@ mod tests {
     fn agy_turn_expiry_is_independent_of_batch_boundaries() {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
-        for (tools, limit_ms) in [(false, 3000), (true, 35000)] {
+        for (tools, limit_ms) in [(false, 3000), (true, 180_000)] {
             for offset in [-1000, -1, 0, 1, 1000] {
                 let now = 1001.0 + limit_ms as f64 / 1000.0;
                 let event_ms = 1_000_000 + limit_ms + offset;
@@ -3596,13 +4590,13 @@ mod tests {
                     }).to_string(),
                     serde_json::json!({
                         "created_at":chrono::DateTime::from_timestamp_millis(event_ms).unwrap().to_rfc3339(),
-                        "type":"USER_INPUT"
+                        "type":"GENERIC"
                     }).to_string()
                 ];
                 for size in [1, 2] {
                     let mut cur = TailCursor::default();
                     for lines in batch.chunks(size) {
-                        parse_agy_lines(lines, &mut cur, now, 1000.0, &mut st);
+                        parse_agy_lines(lines, &mut cur, now, 1000.0, &mut st, None);
                         if cur.last_ev_type == "PLANNER_RESPONSE" {
                             assert_eq!(cur.active_start(now, cur.agy_limit()), None);
                         }
@@ -3670,7 +4664,7 @@ mod tests {
             assert_eq!(n, bytes.len() as u64);
             cur.offset += n;
             let lines = extract_complete_lines(&bytes, &mut cur.lines);
-            parse_agy_lines(&lines, &mut cur, boot + 3.0, boot, st);
+            parse_agy_lines(&lines, &mut cur, boot + 3.0, boot, st, None);
         };
         poll(&mut st);
         assert!(st.debits.is_empty());
@@ -3878,7 +4872,14 @@ mod tests {
             );
             let activity =
                 serde_json::json!({"created_at":ts,"type":"USER_INPUT","model":"historical"});
-            parse_agy_lines(&[activity.to_string()], &mut cur, 1002.0, 1000.0, &mut st);
+            parse_agy_lines(
+                &[activity.to_string()],
+                &mut cur,
+                1002.0,
+                1000.0,
+                &mut st,
+                None,
+            );
             assert_eq!(cur.model, "current");
             assert_eq!((cur.flight_started_at, cur.last_ev_ts), (0.0, 0.0));
             assert!(cur.last_ev_type.is_empty());
@@ -3892,17 +4893,17 @@ mod tests {
         for codex in [true, false] {
             let mut cur = TailCursor::default();
             let batch = ["1970-01-01T00:16:40Z", "1970-01-01T00:16:42.100Z"].map(|ts| {
-                serde_json::json!({"timestamp":ts,"created_at":ts,"type":"USER_INPUT"}).to_string()
+                serde_json::json!({"timestamp":ts,"created_at":ts,"type":"GENERIC"}).to_string()
             });
             if codex {
                 parse_codex_lines(&batch, &mut cur, 1002.0, 1000.0, &mut st);
             } else {
-                parse_agy_lines(&batch, &mut cur, 1002.0, 1000.0, &mut st);
+                parse_agy_lines(&batch, &mut cur, 1002.0, 1000.0, &mut st, None);
             }
             assert_eq!(cur.last_ev_ts, 1002.1);
-            assert_eq!(cur.active_start(1002.0, 35.0), Some(1000.0));
+            assert_eq!(cur.active_start(1002.0, OPEN_TURN_SEC), Some(1000.0));
             assert_eq!(cur.flight_started_at, 1000.0);
-            assert_eq!(cur.active_start(1040.0, 35.0), None);
+            assert_eq!(cur.active_start(1183.0, OPEN_TURN_SEC), None);
         }
     }
 

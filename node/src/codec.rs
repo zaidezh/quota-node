@@ -57,6 +57,7 @@ impl PoolCode {
         let ml = model.to_lowercase();
         if ch == "c"
             || ch == "codex"
+            || ml == "codex"
             || ml.starts_with("gpt")
             || ml.starts_with("o3")
             || ml.starts_with("o4")
@@ -1337,6 +1338,29 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_pool_recognizes_model_only_codex_and_defaults_to_gemini() {
+        for (channel, model, expected) in [
+            ("", "CoDeX", PoolCode::Codex),
+            ("agy", "GPT-5", PoolCode::Codex),
+            ("codex", "opus", PoolCode::Codex),
+            ("", "unknown", PoolCode::Gemini),
+            ("other", "codex-like", PoolCode::Gemini),
+        ] {
+            assert_eq!(PoolCode::from_channel_and_model(channel, model), expected);
+        }
+    }
+
+    #[test]
+    fn agy_claude_family_aliases_share_one_pool() {
+        for model in ["claude", "Opus", "sonnet", "HAIKU"] {
+            assert_eq!(
+                PoolCode::from_channel_and_model("agy", model),
+                PoolCode::Claude
+            );
+        }
+    }
 
     #[test]
     fn test_independent_fresh_nodes_decode_exact_anchor_and_dynamic_models() {

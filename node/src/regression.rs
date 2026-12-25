@@ -1622,6 +1622,245 @@ fn history_attribution_keeps_pure_cloud_drop_at_codex_plateau_end() {
     assert_eq!(events[0]["dur"], 400.);
 }
 
+fn cloud_drops(pool: PoolCode, readings: &[(f64, f64)], debits: &[(f64, i64)]) -> Vec<(f64, f64)> {
+    let anchors = readings.iter().map(|&(t, v)| reading(pool, t, v)).collect();
+    cloud_drops_with_anchors(pool, anchors, debits)
+}
+
+fn cloud_drops_with_anchors(
+    pool: PoolCode,
+    anchors: Vec<AnchorRecord>,
+    debits: &[(f64, i64)],
+) -> Vec<(f64, f64)> {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    st.persisted_anchors = anchors;
+    for &(t, ubp) in debits {
+        st.record_debit("local", "linked", synthetic_debit(t, pool, ubp))
+            .unwrap();
+    }
+    let h = st
+        .history_snapshot(0., 100_000.)
+        .build_history_json()
+        .unwrap();
+    h["bucket_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["unlinked"] == true)
+        .map(|e| (e["t"].as_f64().unwrap(), e["bp"].as_f64().unwrap()))
+        .collect()
+}
+
+#[test]
+fn agy_scheduled_reset_blocks_credit_before_the_first_new_poll() {
+    for pool in [PoolCode::Claude, PoolCode::Gemini] {
+        let anchor = |t, v, reset_ts_sec| AnchorRecord {
+            reset_ts_sec,
+            ..reading(pool, t, v)
+        };
+        let before = vec![anchor(100., 90., 180), anchor(160., 89.5, 180)];
+        for after in [None, Some(anchor(200., 100., 360))] {
+            let mut anchors = before.clone();
+            anchors.extend(after);
+            for t in [180., 190.] {
+                assert_eq!(
+                    cloud_drops_with_anchors(pool, anchors.clone(), &[(t, 50_000)]),
+                    [(160., 50.)]
+                );
+            }
+            assert!(cloud_drops_with_anchors(pool, anchors, &[(179.9, 50_000)]).is_empty());
+        }
+        let mut advanced = before;
+        advanced.push(anchor(170., 89.5, 360));
+        assert_eq!(
+            cloud_drops_with_anchors(pool, advanced, &[(175., 50_000)]),
+            [(160., 50.)]
+        );
+    }
+}
+
+#[test]
+fn codex_near_full_reset_starts_a_new_cycle_without_a_reset_time_change() {
+    let pool = PoolCode::Codex;
+    for reset_ts_sec in [0, 1000] {
+        let anchors = [(100., 98.), (150., 97.), (200., 100.), (250., 99.)]
+            .into_iter()
+            .map(|(t, v)| AnchorRecord {
+                reset_ts_sec,
+                ..reading(pool, t, v)
+            })
+            .collect();
+        assert_eq!(
+            cloud_drops_with_anchors(pool, anchors, &[]),
+            [(150., 100.), (250., 100.)]
+        );
+    }
+}
+
+#[test]
+fn agy_early_debit_in_a_long_interval_can_cover_only_one_eligible_drop() {
+    for pool in [PoolCode::Claude, PoolCode::Gemini] {
+        let samples = [(100., 90.), (160., 89.5), (700., 89.)];
+        assert!(cloud_drops(pool, &samples, &[(170., 50_000), (690., 50_000)]).is_empty());
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(170., 20_000), (690., 100_000)]),
+            [(160., 30.)]
+        );
+        let two = [(100., 90.), (130., 89.5), (160., 89.), (700., 88.5)];
+        assert_eq!(
+            cloud_drops(pool, &two, &[(170., 50_000), (690., 100_000)]),
+            [(160., 50.)]
+        );
+    }
+}
+
+#[test]
+fn codex_concurrent_rollouts_keep_first_drop_and_ignore_stale_bounce() {
+    let pool = PoolCode::Codex;
+    let samples = [(100., 20.), (200., 19.), (205., 20.), (214., 19.)];
+    assert!(cloud_drops(pool, &samples, &[(150., 100_000), (210., 500)]).is_empty());
+    assert_eq!(cloud_drops(pool, &samples, &[]), [(200., 100.)]);
+    // Idle gaps do not split Codex cycles. A five-point rise does.
+    assert_eq!(
+        cloud_drops(
+            pool,
+            &[
+                (100., 63.),
+                (200., 62.),
+                (9000., 61.),
+                (9100., 66.),
+                (9200., 65.)
+            ],
+            &[]
+        ),
+        [(200., 100.), (9000., 100.), (9200., 100.)]
+    );
+
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    st.persisted_anchors = samples
+        .iter()
+        .map(|&(t, v)| {
+            let mut a = reading(pool, t, v);
+            if t >= 205. {
+                a.reset_ts_sec = 1000;
+            }
+            a
+        })
+        .collect();
+    let h = st.history_snapshot(0., 250.).build_history_json().unwrap();
+    assert_eq!(h["bucket_events"][1]["t"], 214.);
+    assert_eq!(h["bucket_events"][1]["bp"], 100.);
+}
+
+#[test]
+fn agy_settlement_credit_is_bounded_and_spent_once() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let samples = [(100., 90.), (160., 89.5), (185., 89.), (210., 88.5)];
+        assert!(cloud_drops(pool, &samples[..3], &[(159., 100_000)]).is_empty());
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(159., 100_000)]),
+            [(210., 50.)]
+        );
+        for (end, expected) in [(340., vec![]), (340.1, vec![(340.1, 50.)])] {
+            assert_eq!(
+                cloud_drops(
+                    pool,
+                    &[(100., 90.), (160., 89.5), (end, 89.)],
+                    &[(159., 100_000)]
+                ),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_late_flush_reserves_own_drop_and_only_spends_spare_credit_once() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let samples = [(100., 90.), (160., 89.5), (200., 89.), (375., 88.5)];
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(340., 50_000)]),
+            [(160., 50.), (200., 50.)]
+        );
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(340., 100_000)]),
+            [(200., 50.)]
+        );
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(340., 120_000)]),
+            [(200., 30.)]
+        );
+        // A later settlement takes precedence over borrowing from that interval.
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(190., 100_000)]),
+            [(160., 50.)]
+        );
+    }
+}
+
+#[test]
+fn agy_pre_cutoff_settlement_counts_but_future_tail_does_not() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let pool = PoolCode::Claude;
+    for (t, v) in [(100., 90.), (150., 89.5), (175., 89.), (200., 88.5)] {
+        st.record_anchor(reading(pool, t, v), false, true);
+    }
+    for (t, ubp) in [(149., 100_000), (220., 50_000)] {
+        st.record_debit("local", "linked", synthetic_debit(t, pool, ubp))
+            .unwrap();
+    }
+    let h = st
+        .history_snapshot(50. / 3600., 210.)
+        .build_history_json()
+        .unwrap();
+    assert!(h["recent_debits"].as_array().unwrap().is_empty());
+    let events = h["bucket_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["t"], 200.);
+    assert_eq!(events[0]["bp"], 50.);
+}
+
+#[test]
+fn agy_final_flush_obeys_each_drop_deadline_and_next_cycle() {
+    for pool in [PoolCode::Gemini, PoolCode::Claude] {
+        let samples = [(100., 90.), (160., 89.5), (700., 89.5)];
+        for t in [160., 340., 520., 580.] {
+            assert!(cloud_drops(pool, &samples, &[(t, 50_000)]).is_empty());
+        }
+        assert_eq!(
+            cloud_drops(pool, &samples, &[(580.1, 50_000)]),
+            [(160., 50.)]
+        );
+        assert_eq!(
+            cloud_drops(
+                pool,
+                &[(100., 90.), (160., 89.5), (200., 89.)],
+                &[(590., 100_000)]
+            ),
+            [(160., 50.)]
+        );
+        assert_eq!(
+            cloud_drops(
+                pool,
+                &[(100., 90.), (160., 89.5), (200., 100.)],
+                &[(200., 50_000)]
+            ),
+            [(160., 50.)]
+        );
+        assert_eq!(
+            cloud_drops(
+                pool,
+                &[(100., 90.), (160., 89.5), (700., 89.)],
+                &[(590., 100_000)]
+            ),
+            [(160., 50.)]
+        );
+    }
+}
+
 #[test]
 fn history_attribution_counts_agy_debit_before_unchanged_settlement_poll() {
     for pool in [PoolCode::Claude, PoolCode::Gemini] {
