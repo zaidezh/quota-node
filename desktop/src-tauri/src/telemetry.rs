@@ -803,8 +803,8 @@ pub async fn fetch_fast_telemetry(
     (snap, None)
 }
 
-pub async fn push_peer_sync_mode(client: &reqwest::Client, mode: &str) {
-    if let Err(error) = request(
+pub async fn push_peer_sync_mode(client: &reqwest::Client, mode: &str) -> Result<(), String> {
+    request(
         client,
         "POST",
         "/peer/mode",
@@ -812,9 +812,11 @@ pub async fn push_peer_sync_mode(client: &reqwest::Client, mode: &str) {
         1200,
     )
     .await
-    {
+    .map(|_| ())
+    .map_err(|error| {
         eprintln!("peer mode update failed: {error}");
-    }
+        error
+    })
 }
 
 pub async fn trigger_force_refresh(

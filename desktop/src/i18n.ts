@@ -20,6 +20,14 @@ export interface I18nDict {
   solid: string;
   detailed: string;
   compact: string;
+  stacked: string;
+  mini: string;
+  iconOnly: string;
+  trayOnly: string;
+  maxBarState: string;
+  maxBarHint: string;
+  hideToTray: string;
+  restoreBar: string;
   callsUnit: string;
   shortWindow5h: string;
   connectingBus: string;
@@ -216,6 +224,14 @@ const ZH: I18nDict = {
   solid: "实色",
   detailed: "3行详尽",
   compact: "2行极简",
+  stacked: "3行叠条",
+  mini: "迷你细条",
+  iconOnly: "迷你图标",
+  trayOnly: "仅托盘",
+  maxBarState: "底栏最大状态",
+  maxBarHint: "任务栏变窄时自动逐级压缩；仅托盘彻底隐藏底栏",
+  hideToTray: "隐藏底栏（仅托盘）",
+  restoreBar: "恢复底栏显示",
   callsUnit: "次",
   shortWindow5h: "5h短窗",
   connectingBus: "连接遥测总线…",
@@ -423,6 +439,14 @@ const EN: I18nDict = {
   solid: "SOLID",
   detailed: "3-ROW",
   compact: "2-ROW",
+  stacked: "STACK",
+  mini: "MINI",
+  iconOnly: "ICON",
+  trayOnly: "TRAY",
+  maxBarState: "MAX BAR",
+  maxBarHint: "Auto-compresses when taskbar narrows; Tray hides bar completely",
+  hideToTray: "Hide bar (Tray only)",
+  restoreBar: "Restore taskbar bar",
   callsUnit: "",
   shortWindow5h: "5h",
   connectingBus: "CONNECTING...",

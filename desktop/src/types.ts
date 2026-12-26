@@ -5,9 +5,11 @@ export interface SparkPoint {
 
 export type PeerSyncMode = "low_bw" | "realtime" | "eco";
 export type AppLang = "zh" | "en";
+export type TaskbarVisualTier = "detailed" | "compact" | "stacked" | "mini" | "icon";
+export type TaskbarMaxMode = TaskbarVisualTier | "tray";
 
 export interface UserConfig {
-  mode: "detailed" | "compact";
+  mode: TaskbarMaxMode;
   placement: "right" | "left_start" | "left_edge" | "auto";
   refreshSec: number;
   material: "solid" | "acrylic";
@@ -17,6 +19,7 @@ export interface UserConfig {
   googleName: string;
   claudeName?: string;
   modelAliases?: Record<string, string>;
+  rev?: number;
 }
 
 export interface ModelFlightCount {

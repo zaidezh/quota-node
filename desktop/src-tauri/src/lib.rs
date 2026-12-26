@@ -3,16 +3,16 @@ mod ipc_client;
 mod telemetry;
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use config::UserConfig;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use config::{UserConfig, UserConfigPatch};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_deskband11lib::{
     taskbar_window_builder, HostEvent, TaskbarContentHostOptions, TaskbarContentPlacement,
@@ -22,6 +22,8 @@ use telemetry::{CachedExtras, HistoryBundle, TelemetrySnapshot};
 
 const FLYOUT_HEIGHT_DETAILED: f64 = 368.0;
 const FLYOUT_HEIGHT_COMPACT: f64 = 376.0;
+const TRAY_ID: &str = "main-tray";
+const WIN_TOOLTIP_MAX_UTF16: usize = 124;
 
 thread_local! {
     static ACTIVE_BAR_HANDLE: RefCell<Option<TaskbarWindowHandle<tauri::Wry>>> = const { RefCell::new(None) };
@@ -69,6 +71,7 @@ struct WinMsg {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    fn GetCurrentThreadId() -> u32;
 }
 
 #[cfg(windows)]
@@ -90,6 +93,12 @@ extern "system" {
     fn WindowFromPoint(pt: WinPoint) -> isize;
     fn GetParent(hwnd: isize) -> isize;
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    fn FindWindowExW(
+        hwnd_parent: isize,
+        hwnd_child_after: isize,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+    ) -> isize;
     fn SetWindowsHookExW(
         id_hook: i32,
         lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
@@ -97,12 +106,40 @@ extern "system" {
         dw_thread_id: u32,
     ) -> isize;
     fn CallNextHookEx(hhk: isize, n_code: i32, wparam: usize, lparam: isize) -> isize;
+    fn UnhookWindowsHookEx(hhk: isize) -> i32;
     fn GetMessageW(lp_msg: *mut WinMsg, hwnd: isize, min: u32, max: u32) -> i32;
+    fn PeekMessageW(lp_msg: *mut WinMsg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+    fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetDoubleClickTime() -> u32;
 }
 
 static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static BAR_GEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_APP: OnceLock<AppHandle> = OnceLock::new();
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_DESIRED: AtomicBool = AtomicBool::new(false);
+static HOOK_LIFECYCLE_LOCK: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_REV: AtomicU64 = AtomicU64::new(0);
+static MATERIAL_REV: AtomicU64 = AtomicU64::new(0);
+static PEER_MODE_REV: AtomicU64 = AtomicU64::new(0);
+static MENU_REV: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn system_double_click_ms() -> u64 {
+    let raw = unsafe { GetDoubleClickTime() } as u64;
+    if raw == 0 {
+        500
+    } else {
+        raw.min(5000)
+    }
+}
+
+#[cfg(not(windows))]
+fn system_double_click_ms() -> u64 {
+    500
+}
 
 #[cfg(windows)]
 fn sync_bar_hit_rect(win: &WebviewWindow) {
@@ -114,6 +151,59 @@ fn sync_bar_hit_rect(win: &WebviewWindow) {
     if tray != 0 {
         TRAY_HWND.store(tray, Ordering::Relaxed);
     }
+}
+
+#[cfg(windows)]
+fn get_visible_window_rect(hwnd: isize) -> Option<WinRect> {
+    if hwnd == 0 || unsafe { IsWindowVisible(hwnd) } == 0 {
+        return None;
+    }
+    let mut rect = WinRect::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+/// Discovers the visible taskbar (`Shell_TrayWnd` on primary, `Shell_SecondaryTrayWnd` on secondary monitors)
+/// intersecting `monitor_rect` so auto-hide taskbars on ANY monitor are respected.
+#[cfg(windows)]
+fn get_taskbar_rect_for_monitor(monitor_rect: WinRect) -> Option<WinRect> {
+    let primary_cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    let primary = unsafe { FindWindowW(primary_cls.as_ptr(), std::ptr::null()) };
+    if primary != 0 {
+        TRAY_HWND.store(primary, Ordering::Relaxed);
+        if let Some(r) = get_visible_window_rect(primary) {
+            if rects_intersect(r, monitor_rect) {
+                return Some(r);
+            }
+        }
+    }
+
+    let sec_cls: Vec<u16> = "Shell_SecondaryTrayWnd\0".encode_utf16().collect();
+    let mut prev: isize = 0;
+    for _ in 0..32 {
+        let hwnd = unsafe { FindWindowExW(0, prev, sec_cls.as_ptr(), std::ptr::null()) };
+        if hwnd == 0 {
+            break;
+        }
+        prev = hwnd;
+        if let Some(r) = get_visible_window_rect(hwnd) {
+            if rects_intersect(r, monitor_rect) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn get_taskbar_rect_for_monitor(_monitor_rect: WinRect) -> Option<WinRect> {
+    None
 }
 
 #[cfg(windows)]
@@ -150,7 +240,7 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam:
                     if let Some(app) = HOOK_APP.get() {
                         let app_c = app.clone();
                         let _ = app.run_on_main_thread(move || {
-                            do_toggle_flyout(&app_c);
+                            do_toggle_flyout_with_anchor(&app_c, None);
                         });
                     }
                 }
@@ -163,14 +253,89 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam:
 #[cfg(windows)]
 fn start_taskbar_click_hook(app: AppHandle) {
     let _ = HOOK_APP.set(app);
-    std::thread::spawn(|| unsafe {
+    let Ok(mut handle_slot) = HOOK_LIFECYCLE_LOCK.lock() else {
+        return;
+    };
+    HOOK_DESIRED.store(true, Ordering::SeqCst);
+    if let Some(existing) = handle_slot.as_ref() {
+        if existing.is_finished() {
+            if let Some(old) = handle_slot.take() {
+                let _ = old.join();
+            }
+        } else {
+            // An existing worker is still active (or still initializing with HOOK_DESIRED = true);
+            // never spawn a second concurrent worker or overwrite its JoinHandle.
+            return;
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let join_handle = std::thread::spawn(move || unsafe {
         const WH_MOUSE_LL: i32 = 14;
-        let hmod = GetModuleHandleW(std::ptr::null());
-        let _hook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, hmod, 0);
+        const PM_NOREMOVE: u32 = 0x0000;
         let mut msg = WinMsg::default();
-        while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
+        // Force Win32 message queue creation BEFORE publishing tid so PostThreadMessageW never misses.
+        PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        // Dekker SeqCst publish tid BEFORE checking HOOK_DESIRED: either we see false or stopper sees tid & posts WM_QUIT.
+        if HOOK_THREAD_ID
+            .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let _ = tx.send(false);
+            return;
+        }
+        if !HOOK_DESIRED.load(Ordering::SeqCst) {
+            let _ = HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            let _ = tx.send(false);
+            return;
+        }
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, hmod, 0);
+        if hook == 0 {
+            let _ = HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            let _ = tx.send(false);
+            return;
+        }
+        let _ = tx.send(true);
+        if HOOK_DESIRED.load(Ordering::SeqCst) {
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                if !HOOK_DESIRED.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        UnhookWindowsHookEx(hook);
+        let _ = HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
     });
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+    *handle_slot = Some(join_handle);
 }
+
+#[cfg(not(windows))]
+fn start_taskbar_click_hook(_app: AppHandle) {}
+
+#[cfg(windows)]
+fn stop_taskbar_click_hook() {
+    let Ok(mut handle_slot) = HOOK_LIFECYCLE_LOCK.lock() else {
+        return;
+    };
+    HOOK_DESIRED.store(false, Ordering::SeqCst);
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        const WM_QUIT: u32 = 0x0012;
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+    // Wait for worker thread to finish UnhookWindowsHookEx before clearing slot so rapid restart cannot overlap hooks.
+    if let Some(h) = handle_slot.take() {
+        let _ = h.join();
+    }
+    HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+fn stop_taskbar_click_hook() {}
 
 #[cfg(windows)]
 #[link(name = "dwmapi")]
@@ -302,13 +467,75 @@ fn style_dark_titlebar(win: &WebviewWindow) {
 #[cfg(not(windows))]
 fn style_dark_titlebar(_win: &WebviewWindow) {}
 
+#[derive(Default, Debug)]
+struct TrayClickState {
+    pending_seq: u64,
+    consume_next_left_up: bool,
+    press_closed_flyout: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LeftUpAction {
+    ConsumedDoubleClickRelease,
+    ScheduleSingleClick(u64),
+    ClosedExistingFlyout,
+}
+
+impl TrayClickState {
+    fn on_left_down(&mut self, flyout_was_open: bool) {
+        // Clear any leftover double-click release guard (e.g. drag-off) and record whether this press closed an open flyout.
+        self.consume_next_left_up = false;
+        self.press_closed_flyout = flyout_was_open;
+    }
+
+    fn on_left_up(&mut self, closing_existing_flyout: bool) -> LeftUpAction {
+        let was_close = self.press_closed_flyout || closing_existing_flyout;
+        self.press_closed_flyout = false;
+        if self.consume_next_left_up {
+            self.consume_next_left_up = false;
+            return LeftUpAction::ConsumedDoubleClickRelease;
+        }
+        if was_close {
+            self.pending_seq = self.pending_seq.wrapping_add(1);
+            return LeftUpAction::ClosedExistingFlyout;
+        }
+        self.pending_seq = self.pending_seq.wrapping_add(1);
+        LeftUpAction::ScheduleSingleClick(self.pending_seq)
+    }
+
+    fn on_left_double_click(&mut self) {
+        // Cancel any pending single-click toggle and explicitly consume the trailing WM_LBUTTONUP.
+        self.pending_seq = self.pending_seq.wrapping_add(1);
+        self.consume_next_left_up = true;
+        self.press_closed_flyout = false;
+    }
+
+    fn should_fire_pending(&self, seq: u64) -> bool {
+        self.pending_seq == seq && !self.consume_next_left_up
+    }
+}
+
 struct AppState {
     latest: Arc<Mutex<TelemetrySnapshot>>,
     extras: Arc<Mutex<CachedExtras>>,
     config: Arc<Mutex<UserConfig>>,
+    config_apply_lock: Mutex<()>,
+    config_emit_lock: Mutex<()>,
+    last_emitted_config_rev: AtomicU64,
+    config_persist_lock: Mutex<()>,
+    last_persisted_config_rev: AtomicU64,
+    tray_ipc_lock: Mutex<()>,
+    last_applied_menu_rev: AtomicU64,
+    peer_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    last_synced_peer_rev: Arc<AtomicU64>,
+    peer_boot_synced: Arc<AtomicBool>,
+    peer_sync_in_flight: Arc<AtomicBool>,
     client: reqwest::Client,
     last_flyout_blur: Mutex<Option<Instant>>,
     last_flyout_show: Mutex<Option<Instant>>,
+    tray_click: Mutex<TrayClickState>,
+    last_tray_anchor: Mutex<Option<WinRect>>,
+    last_tray_tooltip: Mutex<String>,
     bar_label: Mutex<Option<String>>,
 }
 
@@ -337,7 +564,12 @@ fn apply_flyout_material(win: &WebviewWindow, mode: &str) {
     let _ = win.emit("material-changed", mode);
 }
 
-fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
+fn teardown_taskbar_controller(app: &AppHandle, uninstall_hook: bool) {
+    BAR_GEN.fetch_add(1, Ordering::AcqRel);
+    BAR_HWND.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = app.state::<AppState>().bar_label.lock() {
+        *g = None;
+    }
     ACTIVE_BAR_HANDLE.with(|cell| {
         if let Some(old) = cell.borrow_mut().take() {
             if let Some(old_win) = old.window() {
@@ -346,6 +578,23 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
             old.stop();
         }
     });
+    if uninstall_hook {
+        stop_taskbar_click_hook();
+    }
+}
+
+fn sync_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
+    if cfg.is_tray_only() {
+        teardown_taskbar_controller(app, true);
+        return;
+    }
+    start_taskbar_click_hook(app.clone());
+    spawn_taskbar_controller(app, cfg);
+}
+
+fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
+    teardown_taskbar_controller(app, false);
+    let my_gen = BAR_GEN.fetch_add(1, Ordering::AcqRel) + 1;
 
     let seq = BAR_SEQ.with(|c| {
         let next = *c.borrow() + 1;
@@ -353,13 +602,15 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
         next
     });
     let base_label = format!("taskbar-s{seq}");
-    let width = cfg.preferred_bar_width();
+    let width = cfg.preferred_bar_width().max(40.0);
     let placement = placement_from_str(&cfg.placement);
 
     let handle_for_ev = app.clone();
     let res = TaskbarWindowController::new(app, base_label, move |app, label| {
-        if let Ok(mut g) = app.state::<AppState>().bar_label.lock() {
-            *g = Some(label.to_string());
+        if BAR_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = app.state::<AppState>().bar_label.lock() {
+                *g = Some(label.to_string());
+            }
         }
         let win = taskbar_window_builder(app, label, WebviewUrl::App("index.html?view=bar".into()))
             .position(-32000.0, -32000.0)
@@ -368,7 +619,9 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
         // Disable DWM show/reparent animations without cloaking so WebView2 initializes its surface cleanly.
         set_window_cloaked(&win, false);
         #[cfg(windows)]
-        sync_bar_hit_rect(&win);
+        if BAR_GEN.load(Ordering::Acquire) == my_gen {
+            sync_bar_hit_rect(&win);
+        }
         Ok(win)
     })
     .options(TaskbarContentHostOptions {
@@ -383,6 +636,9 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
     })
     .on_event(move |win, ev| match ev {
         HostEvent::Attached | HostEvent::ContentBoundsChanged { .. } => {
+            if BAR_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             notify_webview_position(win);
             #[cfg(windows)]
             sync_bar_hit_rect(win);
@@ -390,7 +646,13 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
             let app_c = handle_for_ev.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(220));
+                if BAR_GEN.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
                 let _ = app_c.run_on_main_thread(move || {
+                    if BAR_GEN.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
                     notify_webview_position(&win_c);
                     #[cfg(windows)]
                     sync_bar_hit_rect(&win_c);
@@ -402,9 +664,13 @@ fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
     .start();
 
     if let Ok(h) = res {
-        ACTIVE_BAR_HANDLE.with(|cell| {
-            *cell.borrow_mut() = Some(h);
-        });
+        if BAR_GEN.load(Ordering::Acquire) == my_gen {
+            ACTIVE_BAR_HANDLE.with(|cell| {
+                *cell.borrow_mut() = Some(h);
+            });
+        } else {
+            h.stop();
+        }
     }
 }
 
@@ -428,9 +694,291 @@ fn hide_flyout_win(app: &AppHandle, flyout: &WebviewWindow) {
     emit_flyout_state(app, false);
 }
 
+fn tray_rect_to_win_rect(
+    rect: &Rect,
+    fallback_pos: PhysicalPosition<f64>,
+    scale: f64,
+) -> Option<WinRect> {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (left, top) = match rect.position {
+        Position::Physical(p) => (p.x, p.y),
+        Position::Logical(p) => (
+            (p.x * safe_scale).round() as i32,
+            (p.y * safe_scale).round() as i32,
+        ),
+    };
+    let (w, h) = match rect.size {
+        Size::Physical(s) => (s.width as i32, s.height as i32),
+        Size::Logical(s) => (
+            (s.width * safe_scale).round() as i32,
+            (s.height * safe_scale).round() as i32,
+        ),
+    };
+    if w > 0 && h > 0 {
+        Some(WinRect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        })
+    } else if fallback_pos.x.is_finite()
+        && fallback_pos.y.is_finite()
+        && (fallback_pos.x.abs() > 0.5 || fallback_pos.y.abs() > 0.5)
+    {
+        let cx = fallback_pos.x.round() as i32;
+        let cy = fallback_pos.y.round() as i32;
+        let half = (12.0 * safe_scale).round() as i32;
+        Some(WinRect {
+            left: cx - half,
+            top: cy - half,
+            right: cx + half,
+            bottom: cy + half,
+        })
+    } else {
+        None
+    }
+}
+
+fn remember_tray_anchor(
+    app: &AppHandle,
+    rect: &Rect,
+    pos: PhysicalPosition<f64>,
+) -> Option<WinRect> {
+    let scale = app
+        .available_monitors()
+        .ok()
+        .and_then(|mons| {
+            let px = pos.x.round() as i32;
+            let py = pos.y.round() as i32;
+            mons.into_iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                px >= p.x && px < p.x + s.width as i32 && py >= p.y && py < p.y + s.height as i32
+            })
+        })
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let anchor = tray_rect_to_win_rect(rect, pos, scale);
+    if let Some(r) = anchor {
+        if let Ok(mut g) = app.state::<AppState>().last_tray_anchor.lock() {
+            *g = Some(r);
+        }
+    }
+    anchor
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskbarEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+fn rects_intersect(a: WinRect, b: WinRect) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn usable_area_and_edge(
+    monitor_rect: WinRect,
+    work_area: WinRect,
+    taskbar_rect: Option<WinRect>,
+) -> (WinRect, TaskbarEdge) {
+    let mut usable = work_area;
+    if let Some(tb) = taskbar_rect.filter(|r| {
+        r.right > r.left && r.bottom > r.top && rects_intersect(*r, monitor_rect)
+    }) {
+        let tb_w = tb.right - tb.left;
+        let tb_h = tb.bottom - tb.top;
+        let mon_mid_x = monitor_rect.left + (monitor_rect.right - monitor_rect.left) / 2;
+        let mon_mid_y = monitor_rect.top + (monitor_rect.bottom - monitor_rect.top) / 2;
+        let tb_mid_x = tb.left + tb_w / 2;
+        let tb_mid_y = tb.top + tb_h / 2;
+
+        let edge = if tb_w >= tb_h {
+            if tb_mid_y < mon_mid_y {
+                TaskbarEdge::Top
+            } else {
+                TaskbarEdge::Bottom
+            }
+        } else if tb_mid_x < mon_mid_x {
+            TaskbarEdge::Left
+        } else {
+            TaskbarEdge::Right
+        };
+
+        // Exclude revealed taskbar bounds even when auto-hide leaves work_area == monitor_rect.
+        match edge {
+            TaskbarEdge::Bottom => {
+                if tb.top > usable.top {
+                    usable.bottom = usable.bottom.min(tb.top);
+                }
+            }
+            TaskbarEdge::Top => {
+                if tb.bottom < usable.bottom {
+                    usable.top = usable.top.max(tb.bottom);
+                }
+            }
+            TaskbarEdge::Left => {
+                if tb.right < usable.right {
+                    usable.left = usable.left.max(tb.right);
+                }
+            }
+            TaskbarEdge::Right => {
+                if tb.left > usable.left {
+                    usable.right = usable.right.min(tb.left);
+                }
+            }
+        }
+        return (usable, edge);
+    }
+
+    let edge = if work_area.top > monitor_rect.top {
+        TaskbarEdge::Top
+    } else if work_area.left > monitor_rect.left {
+        TaskbarEdge::Left
+    } else if work_area.right < monitor_rect.right {
+        TaskbarEdge::Right
+    } else {
+        TaskbarEdge::Bottom
+    };
+    (usable, edge)
+}
+
+/// Pure, unit-testable flyout bounds calculation (physical pixels).
+/// Guarantees zero taskbar overlap by bounding flyout dimensions to the usable work area
+/// and docking against the detected taskbar edge (including top/side/auto-hide/overflow cases).
+fn compute_flyout_rect(
+    anchor: Option<WinRect>,
+    from_tray: bool,
+    monitor_rect: WinRect,
+    work_area: WinRect,
+    taskbar_rect: Option<WinRect>,
+    desired_fw: i32,
+    desired_fh: i32,
+    placement: &str,
+) -> WinRect {
+    let (usable, edge) = usable_area_and_edge(monitor_rect, work_area, taskbar_rect);
+    let usable_w = (usable.right - usable.left).max(1);
+    let usable_h = (usable.bottom - usable.top).max(1);
+    let fw = desired_fw.max(1).min(usable_w);
+    let fh = desired_fh.max(1).min(usable_h);
+
+    let max_x = (usable.right - fw).max(usable.left);
+    let max_y = (usable.bottom - fh).max(usable.top);
+
+    let (x, y) = match edge {
+        TaskbarEdge::Bottom | TaskbarEdge::Top => {
+            let x = if let Some(r) = anchor {
+                let anchor_w = r.right - r.left;
+                let raw_x = if !from_tray && anchor_w >= fw {
+                    r.left
+                } else {
+                    (r.left + r.right - fw) / 2
+                };
+                raw_x.clamp(usable.left, max_x)
+            } else if matches!(placement, "left_start" | "left_edge") {
+                usable.left
+            } else {
+                max_x
+            };
+            let y = match edge {
+                TaskbarEdge::Top => usable.top,
+                _ => max_y,
+            };
+            (x, y)
+        }
+        TaskbarEdge::Left | TaskbarEdge::Right => {
+            let x = if edge == TaskbarEdge::Left {
+                usable.left
+            } else {
+                max_x
+            };
+            let y = if let Some(r) = anchor {
+                ((r.top + r.bottom - fh) / 2).clamp(usable.top, max_y)
+            } else {
+                max_y
+            };
+            (x, y)
+        }
+    };
+
+    WinRect {
+        left: x,
+        top: y,
+        right: x + fw,
+        bottom: y + fh,
+    }
+}
+
+struct MonitorBounds {
+    full: WinRect,
+    work: WinRect,
+    scale: f64,
+}
+
+fn find_monitor_bounds(
+    app: &AppHandle,
+    flyout: &WebviewWindow,
+    anchor: Option<WinRect>,
+) -> Option<MonitorBounds> {
+    let mon = if let Some(r) = anchor {
+        let cx = (r.left + r.right) / 2;
+        let cy = (r.top + r.bottom) / 2;
+        app.available_monitors()
+            .ok()
+            .and_then(|mons| {
+                mons.into_iter().find(|m| {
+                    let pos = m.position();
+                    let size = m.size();
+                    cx >= pos.x
+                        && cx < pos.x + size.width as i32
+                        && cy >= pos.y
+                        && cy < pos.y + size.height as i32
+                })
+            })
+            .or_else(|| app.primary_monitor().ok().flatten())
+            .or_else(|| flyout.current_monitor().ok().flatten())
+    } else {
+        app.primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| flyout.current_monitor().ok().flatten())
+    };
+
+    mon.map(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let wa = m.work_area();
+        MonitorBounds {
+            full: WinRect {
+                left: pos.x,
+                top: pos.y,
+                right: pos.x + size.width as i32,
+                bottom: pos.y + size.height as i32,
+            },
+            work: WinRect {
+                left: wa.position.x,
+                top: wa.position.y,
+                right: wa.position.x + wa.size.width as i32,
+                bottom: wa.position.y + wa.size.height as i32,
+            },
+            scale: m.scale_factor(),
+        }
+    })
+}
+
 /// Atomically position & size the flyout in ONE Win32 SetWindowPos call, then show cleanly via Tauri (zero jitter, synced state).
-fn position_and_show_flyout(app: &AppHandle, flyout: &WebviewWindow) {
-    let scale = flyout.scale_factor().unwrap_or(1.0);
+fn position_and_show_flyout(
+    app: &AppHandle,
+    flyout: &WebviewWindow,
+    explicit_anchor: Option<(WinRect, bool)>,
+) {
     let cfg = app
         .state::<AppState>()
         .config
@@ -438,62 +986,78 @@ fn position_and_show_flyout(app: &AppHandle, flyout: &WebviewWindow) {
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let bar_rect = app
-        .state::<AppState>()
-        .bar_label
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .and_then(|lbl| app.get_webview_window(&lbl))
-        .and_then(|w| get_window_screen_rect(&w));
+    let (anchor, from_tray) = if let Some((rect, is_tray)) = explicit_anchor {
+        (Some(rect), is_tray)
+    } else {
+        let bar_rect = app
+            .state::<AppState>()
+            .bar_label
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|lbl| app.get_webview_window(&lbl))
+            .and_then(|w| get_window_screen_rect(&w));
+        if let Some(r) = bar_rect {
+            (Some(r), false)
+        } else {
+            let tray_cached = app
+                .state::<AppState>()
+                .last_tray_anchor
+                .lock()
+                .ok()
+                .and_then(|g| *g);
+            (tray_cached, tray_cached.is_some())
+        }
+    };
+
+    let monitor_info = find_monitor_bounds(app, flyout, anchor);
+    let scale = monitor_info
+        .as_ref()
+        .map(|m| m.scale)
+        .unwrap_or_else(|| flyout.scale_factor().unwrap_or(1.0));
 
     let logical_h = if cfg.mode == "compact" {
         FLYOUT_HEIGHT_COMPACT
     } else {
         FLYOUT_HEIGHT_DETAILED
     };
-    let fh = (logical_h * scale).round() as i32;
+    let desired_fh = (logical_h * scale).round() as i32;
 
-    let fw = if let Some(r) = bar_rect {
-        (r.right - r.left).max((388.0 * scale).round() as i32)
+    let min_fw = (cfg.preferred_flyout_width() * scale).round() as i32;
+    let desired_fw = if !from_tray {
+        if let Some(r) = anchor {
+            (r.right - r.left).max(min_fw)
+        } else {
+            min_fw
+        }
     } else {
-        (cfg.preferred_bar_width().max(388.0) * scale).round() as i32
+        min_fw
     };
 
-    let monitor = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| flyout.current_monitor().ok().flatten());
-
-    let (target_x, target_y) = if let Some(mon) = monitor {
-        let wa = mon.work_area();
-        let wa_left = wa.position.x;
-        let wa_top = wa.position.y;
-        let wa_right = wa.position.x + wa.size.width as i32;
-        let wa_bottom = wa.position.y + wa.size.height as i32;
-
-        let x = if let Some(r) = bar_rect {
-            r.left.clamp(wa_left, (wa_right - fw).max(wa_left))
-        } else if cfg.placement == "right" {
-            (wa_right - fw).max(wa_left)
-        } else {
-            wa_left
-        };
-
-        let y = if let Some(r) = bar_rect {
-            if r.top >= wa_bottom - 4 {
-                (r.top - fh).max(wa_top)
-            } else {
-                (wa_bottom - fh).max(wa_top)
-            }
-        } else {
-            (wa_bottom - fh).max(wa_top)
-        };
-        (x, y)
+    let target = if let Some(m) = monitor_info {
+        let taskbar_rect = get_taskbar_rect_for_monitor(m.full);
+        compute_flyout_rect(
+            anchor,
+            from_tray,
+            m.full,
+            m.work,
+            taskbar_rect,
+            desired_fw,
+            desired_fh,
+            &cfg.placement,
+        )
     } else {
-        (0, 0)
+        WinRect {
+            left: 0,
+            top: 0,
+            right: desired_fw,
+            bottom: desired_fh,
+        }
     };
+    let target_x = target.left;
+    let target_y = target.top;
+    let fw = (target.right - target.left).max(1);
+    let fh = (target.bottom - target.top).max(1);
 
     #[cfg(windows)]
     if let Ok(hwnd) = flyout.hwnd() {
@@ -523,7 +1087,7 @@ fn position_and_show_flyout(app: &AppHandle, flyout: &WebviewWindow) {
     let _ = flyout.set_focus();
 }
 
-fn do_toggle_flyout(app: &AppHandle) {
+fn do_toggle_flyout_with_anchor(app: &AppHandle, explicit_anchor: Option<(WinRect, bool)>) {
     let Some(flyout) = app.get_webview_window("flyout") else {
         return;
     };
@@ -538,7 +1102,7 @@ fn do_toggle_flyout(app: &AppHandle) {
 
     if let Ok(guard) = app.state::<AppState>().last_flyout_blur.lock() {
         if let Some(ts) = *guard {
-            if ts.elapsed() < Duration::from_millis(200) {
+            if ts.elapsed() < Duration::from_millis(220) {
                 return;
             }
         }
@@ -548,7 +1112,21 @@ fn do_toggle_flyout(app: &AppHandle) {
         *guard = Some(Instant::now());
     }
 
-    position_and_show_flyout(app, &flyout);
+    position_and_show_flyout(app, &flyout, explicit_anchor);
+    emit_flyout_state(app, true);
+}
+
+fn do_show_flyout_with_anchor(app: &AppHandle, explicit_anchor: Option<(WinRect, bool)>) {
+    let Some(flyout) = app.get_webview_window("flyout") else {
+        return;
+    };
+    if is_flyout_visible(&flyout) {
+        return;
+    }
+    if let Ok(mut guard) = app.state::<AppState>().last_flyout_show.lock() {
+        *guard = Some(Instant::now());
+    }
+    position_and_show_flyout(app, &flyout, explicit_anchor);
     emit_flyout_state(app, true);
 }
 
@@ -589,6 +1167,782 @@ fn do_open_dashboard(app: &AppHandle) {
     }
 }
 
+fn shorten_tooltip_name(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "openai pro" || lower == "openai" {
+        return "GPT".to_string();
+    }
+    if lower == "google ultra" || lower == "google" {
+        return "GEM".to_string();
+    }
+    if lower == "claude" {
+        return "CLD".to_string();
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let chars: Vec<char> = first.chars().collect();
+    if chars.len() <= max_chars {
+        first.to_string()
+    } else {
+        chars[..max_chars].iter().collect()
+    }
+}
+
+fn fmt_reset_brief(hours: Option<f64>) -> String {
+    let Some(h) = hours.filter(|v| v.is_finite() && *v > 0.0) else {
+        return String::new();
+    };
+    let d = (h / 24.0).floor() as u64;
+    let rem_h = (h % 24.0).floor() as u64;
+    if d > 0 {
+        format!(" ({d}d{rem_h}h)")
+    } else if rem_h >= 1 {
+        format!(" ({rem_h}h)")
+    } else {
+        format!(" ({}m)", (h * 60.0).round().max(1.0) as u64)
+    }
+}
+
+fn truncate_utf16(s: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out
+}
+
+/// Compact, Windows-127-UTF16-safe dynamic tray hover summary.
+fn format_tray_tooltip(snapshot: &TelemetrySnapshot, cfg: &UserConfig) -> String {
+    let is_en = cfg.lang == "en";
+    if snapshot.accounts.is_empty() {
+        let text = if snapshot.source == "none" {
+            if is_en {
+                "Quota Bar · Connecting...\nClick: Panel | Double-Click: Dashboard"
+            } else {
+                "Quota Bar · 正在连接遥测总线…\n左键面板 · 双击仪表盘 · 右键设置"
+            }
+        } else if is_en {
+            "Quota Bar · No quota data yet"
+        } else {
+            "Quota Bar · 暂无额度数据"
+        };
+        return truncate_utf16(text, WIN_TOOLTIP_MAX_UTF16);
+    }
+
+    let flights = snapshot.active_flights.len();
+    let online_peers = snapshot.peers.iter().filter(|p| p.online).count();
+    let mut header = if snapshot.source == "none" {
+        if is_en {
+            "Quota · Offline".to_string()
+        } else {
+            "Quota · 离线".to_string()
+        }
+    } else if flights > 0 {
+        if is_en {
+            format!("Quota · {flights} active")
+        } else {
+            format!("Quota · {flights}在途")
+        }
+    } else if is_en {
+        "Quota · Idle".to_string()
+    } else {
+        "Quota · 空闲".to_string()
+    };
+    if online_peers > 0 {
+        if is_en {
+            header.push_str(&format!(" · {online_peers}P"));
+        } else {
+            header.push_str(&format!(" · {online_peers}联动"));
+        }
+    }
+
+    let mut lines = Vec::with_capacity(4);
+    lines.push(header);
+
+    for acc in &snapshot.accounts {
+        for (idx, pool) in acc.pools.iter().enumerate() {
+            if lines.len() >= 4 {
+                break;
+            }
+            let raw_name = if idx == 0 {
+                acc.name.as_str()
+            } else if !pool.label.trim().is_empty() {
+                pool.label.as_str()
+            } else {
+                "Claude"
+            };
+            let name = shorten_tooltip_name(raw_name, 5);
+            let pct = match pool.rem_pct {
+                Some(v) if v.is_finite() => format!("{v:.1}%"),
+                _ => "--%".to_string(),
+            };
+            let local_r = pool.rate_live.unwrap_or(0.0);
+            let remote_r = pool.rate_remote.unwrap_or(0.0);
+            let tail = if local_r >= 0.005 {
+                format!(" -{local_r:.1}/h")
+            } else if pool.in_flight {
+                " ···".to_string()
+            } else if remote_r >= 0.005 {
+                format!(" ☁-{remote_r:.1}")
+            } else if pool.peer_in_flight {
+                " ☁···".to_string()
+            } else {
+                fmt_reset_brief(pool.hours_until_reset)
+            };
+            lines.push(format!("{name} {pct}{tail}"));
+        }
+    }
+
+    truncate_utf16(&lines.join("\n"), WIN_TOOLTIP_MAX_UTF16)
+}
+
+fn patch_snapshot_account_names(snap: &mut TelemetrySnapshot, cfg: &UserConfig) {
+    let eff_claude = cfg.effective_claude_name();
+    let mut changed = false;
+    for acc in &mut snap.accounts {
+        if acc.id == "openai" {
+            if acc.name != cfg.openai_name {
+                acc.name = cfg.openai_name.clone();
+                changed = true;
+            }
+        } else if acc.id == "google" {
+            if acc.name != cfg.google_name {
+                acc.name = cfg.google_name.clone();
+                changed = true;
+            }
+            if let Some(p1) = acc.pools.get_mut(1) {
+                if p1.label != eff_claude {
+                    p1.label = eff_claude.clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed && snap.fetched_at_ms > 0 {
+        snap.fetched_at_ms = snap.fetched_at_ms.saturating_add(1);
+    }
+}
+
+/// Strictly serialized, latest-wins tooltip sync off the main thread.
+/// Always formats from the latest snapshot + latest config so in-flight polls can never restore stale language/names.
+fn schedule_tray_tooltip_sync(app: &AppHandle) {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_c.state::<AppState>();
+        let _ipc_guard = match st.tray_ipc_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut snap = st
+            .latest
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| TelemetrySnapshot::empty(None));
+        patch_snapshot_account_names(&mut snap, &cfg);
+        let next = format_tray_tooltip(&snap, &cfg);
+
+        let unchanged = st
+            .last_tray_tooltip
+            .lock()
+            .map(|g| *g == next)
+            .unwrap_or(false);
+        if unchanged {
+            return;
+        }
+        if let Some(tray) = app_c.tray_by_id(TRAY_ID) {
+            if tray.set_tooltip(Some(next.clone())).is_ok() {
+                if let Ok(mut g) = st.last_tray_tooltip.lock() {
+                    *g = next;
+                }
+            }
+        }
+    });
+}
+
+fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<tauri::Wry>> {
+    let en = cfg.lang == "en";
+
+    let i_toggle = MenuItem::with_id(
+        app,
+        "toggle",
+        if en {
+            "Toggle Quick Panel"
+        } else {
+            "展开 / 收起面板"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let i_dash = MenuItem::with_id(
+        app,
+        "open_dash",
+        if en {
+            "Open Full Dashboard"
+        } else {
+            "打开完整仪表盘"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let i_refresh = MenuItem::with_id(
+        app,
+        "refresh",
+        if en {
+            "Refresh Quota Now"
+        } else {
+            "立即对账刷新"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+
+    let m_detailed = CheckMenuItem::with_id(
+        app,
+        "mode_detailed",
+        if en {
+            "Max Bar: 3-Row Detailed (488px)"
+        } else {
+            "最大状态：3行详尽 (488px)"
+        },
+        true,
+        cfg.mode == "detailed",
+        None::<&str>,
+    )?;
+    let m_compact = CheckMenuItem::with_id(
+        app,
+        "mode_compact",
+        if en {
+            "Max Bar: 2-Row Compact (324px)"
+        } else {
+            "最大状态：2行极简 (324px)"
+        },
+        true,
+        cfg.mode == "compact",
+        None::<&str>,
+    )?;
+    let m_stacked = CheckMenuItem::with_id(
+        app,
+        "mode_stacked",
+        if en {
+            "Max Bar: 3-Row Stacked (184px)"
+        } else {
+            "最大状态：3行叠条 (184px)"
+        },
+        true,
+        cfg.mode == "stacked",
+        None::<&str>,
+    )?;
+    let m_mini = CheckMenuItem::with_id(
+        app,
+        "mode_mini",
+        if en {
+            "Max Bar: Mini Slim Bars (96px)"
+        } else {
+            "最大状态：迷你细条 (96px)"
+        },
+        true,
+        cfg.mode == "mini",
+        None::<&str>,
+    )?;
+    let m_icon = CheckMenuItem::with_id(
+        app,
+        "mode_icon",
+        if en {
+            "Max Bar: Mini Icon (48px)"
+        } else {
+            "最大状态：迷你图标 (48px)"
+        },
+        true,
+        cfg.mode == "icon",
+        None::<&str>,
+    )?;
+    let m_tray = CheckMenuItem::with_id(
+        app,
+        "mode_tray",
+        if en {
+            "Tray Only (Hide Taskbar Bar)"
+        } else {
+            "仅托盘 · 隐藏底栏"
+        },
+        true,
+        cfg.mode == "tray",
+        None::<&str>,
+    )?;
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
+
+    // Submenu: Taskbar Dock Placement
+    let p_right = CheckMenuItem::with_id(
+        app,
+        "pos_right",
+        if en {
+            "Before Notification Area (Default)"
+        } else {
+            "右侧托盘前（默认）"
+        },
+        true,
+        cfg.placement == "right",
+        None::<&str>,
+    )?;
+    let p_ls = CheckMenuItem::with_id(
+        app,
+        "pos_left_start",
+        if en {
+            "Left Near Start Button"
+        } else {
+            "左侧靠开始菜单"
+        },
+        true,
+        cfg.placement == "left_start",
+        None::<&str>,
+    )?;
+    let p_le = CheckMenuItem::with_id(
+        app,
+        "pos_left_edge",
+        if en { "Far Left Edge" } else { "最左端" },
+        true,
+        cfg.placement == "left_edge",
+        None::<&str>,
+    )?;
+    let p_auto = CheckMenuItem::with_id(
+        app,
+        "pos_auto",
+        if en { "Auto" } else { "自动" },
+        true,
+        cfg.placement == "auto",
+        None::<&str>,
+    )?;
+    let sub_pos = Submenu::with_items(
+        app,
+        if en { "Taskbar Dock" } else { "底栏位置" },
+        true,
+        &[&p_right, &p_ls, &p_le, &p_auto],
+    )?;
+
+    // Submenu: Refresh Tick
+    let t_1 = CheckMenuItem::with_id(app, "tick_1", "1s", true, cfg.refresh_sec == 1, None::<&str>)?;
+    let t_2 = CheckMenuItem::with_id(app, "tick_2", "2s", true, cfg.refresh_sec == 2, None::<&str>)?;
+    let t_5 = CheckMenuItem::with_id(app, "tick_5", "5s", true, cfg.refresh_sec == 5, None::<&str>)?;
+    let t_10 = CheckMenuItem::with_id(app, "tick_10", "10s", true, cfg.refresh_sec == 10, None::<&str>)?;
+    let custom_tick_item = if !matches!(cfg.refresh_sec, 1 | 2 | 5 | 10) {
+        let lbl = if en {
+            format!("Custom ({}s)", cfg.refresh_sec)
+        } else {
+            format!("自定义 ({}s)", cfg.refresh_sec)
+        };
+        Some(CheckMenuItem::with_id(
+            app,
+            "tick_custom",
+            lbl,
+            false,
+            true,
+            None::<&str>,
+        )?)
+    } else {
+        None
+    };
+    let sub_tick = if let Some(ref custom) = custom_tick_item {
+        let sep_tick = PredefinedMenuItem::separator(app)?;
+        Submenu::with_items(
+            app,
+            if en { "Refresh Tick" } else { "刷新周期" },
+            true,
+            &[&t_1, &t_2, &t_5, &t_10, &sep_tick, custom],
+        )?
+    } else {
+        Submenu::with_items(
+            app,
+            if en { "Refresh Tick" } else { "刷新周期" },
+            true,
+            &[&t_1, &t_2, &t_5, &t_10],
+        )?
+    };
+
+    // Submenu: Material
+    let mat_solid = CheckMenuItem::with_id(
+        app,
+        "mat_solid",
+        if en { "Solid" } else { "实色" },
+        true,
+        cfg.material == "solid",
+        None::<&str>,
+    )?;
+    let mat_acrylic = CheckMenuItem::with_id(
+        app,
+        "mat_acrylic",
+        if en { "Acrylic Glass" } else { "磨砂" },
+        true,
+        cfg.material == "acrylic",
+        None::<&str>,
+    )?;
+    let sub_mat = Submenu::with_items(
+        app,
+        if en { "Panel Material" } else { "浮窗材质" },
+        true,
+        &[&mat_solid, &mat_acrylic],
+    )?;
+
+    // Submenu: Peer Sync Protocol
+    let s_low = CheckMenuItem::with_id(
+        app,
+        "sync_low_bw",
+        if en { "Low-BW (Default)" } else { "低流量（默认）" },
+        true,
+        cfg.peer_sync_mode == "low_bw",
+        None::<&str>,
+    )?;
+    let s_rt = CheckMenuItem::with_id(
+        app,
+        "sync_realtime",
+        if en { "Turbo Realtime" } else { "极速实时" },
+        true,
+        cfg.peer_sync_mode == "realtime",
+        None::<&str>,
+    )?;
+    let s_eco = CheckMenuItem::with_id(
+        app,
+        "sync_eco",
+        if en { "Eco Saver" } else { "超省流" },
+        true,
+        cfg.peer_sync_mode == "eco",
+        None::<&str>,
+    )?;
+    let sub_sync = Submenu::with_items(
+        app,
+        if en { "Mesh Sync" } else { "联动协议" },
+        true,
+        &[&s_low, &s_rt, &s_eco],
+    )?;
+
+    // Submenu: Language
+    let l_zh = CheckMenuItem::with_id(app, "lang_zh", "中文", true, cfg.lang != "en", None::<&str>)?;
+    let l_en = CheckMenuItem::with_id(app, "lang_en", "English", true, cfg.lang == "en", None::<&str>)?;
+    let sub_lang = Submenu::with_items(
+        app,
+        if en { "Language" } else { "界面语言" },
+        true,
+        &[&l_zh, &l_en],
+    )?;
+
+    let sep3 = PredefinedMenuItem::separator(app)?;
+    let i_quit = MenuItem::with_id(
+        app,
+        "quit",
+        if en { "Quit Quota Bar" } else { "退出 Quota Bar" },
+        true,
+        None::<&str>,
+    )?;
+
+    Menu::with_items(
+        app,
+        &[
+            &i_toggle, &i_dash, &i_refresh, &sep1, &m_detailed, &m_compact, &m_stacked, &m_mini,
+            &m_icon, &m_tray, &sep2, &sub_pos, &sub_tick, &sub_mat, &sub_sync, &sub_lang, &sep3,
+            &i_quit,
+        ],
+    )
+}
+
+/// Strictly serialized, monotonic latest-wins tray menu rebuild off the main thread.
+fn schedule_tray_menu_sync(app: &AppHandle) {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_c.state::<AppState>();
+        let _ipc_guard = match st.tray_ipc_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let target_rev = MENU_REV.load(Ordering::Acquire);
+        if st.last_applied_menu_rev.load(Ordering::Acquire) >= target_rev {
+            return;
+        }
+        let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+        if let (Some(tray), Ok(menu)) = (app_c.tray_by_id(TRAY_ID), build_tray_menu(&app_c, &cfg)) {
+            if tray.set_menu(Some(menu)).is_ok() {
+                st.last_applied_menu_rev.store(target_rev, Ordering::Release);
+            }
+        }
+    });
+}
+
+fn flush_config_persist_sync(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let _persist_guard = match st.config_persist_lock.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let target_rev = CONFIG_REV.load(Ordering::Acquire);
+    if st.last_persisted_config_rev.load(Ordering::Acquire) >= target_rev {
+        return;
+    }
+    let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+    if let Err(err) = config::save_config(&cfg) {
+        eprintln!("config save failed: {err}");
+        return;
+    }
+    st.last_persisted_config_rev
+        .store(target_rev, Ordering::Release);
+}
+
+fn schedule_config_persist(app: &AppHandle) {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        flush_config_persist_sync(&app_c);
+    });
+}
+
+fn emit_latest_telemetry(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let _emit_guard = match st.config_emit_lock.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let snap = st.latest.lock().ok().map(|g| g.clone());
+    if let Some(s) = snap {
+        let _ = app.emit("telemetry-update", &s);
+    }
+}
+
+fn emit_latest_config_and_telemetry(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let _emit_guard = match st.config_emit_lock.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let target_rev = CONFIG_REV.load(Ordering::Acquire);
+    if st.last_emitted_config_rev.load(Ordering::Acquire) >= target_rev {
+        return;
+    }
+    let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+    let snap = st.latest.lock().ok().map(|g| g.clone());
+    let _ = app.emit("config-updated", &cfg);
+    if let Some(s) = snap {
+        let _ = app.emit("telemetry-update", &s);
+    }
+    st.last_emitted_config_rev
+        .store(target_rev, Ordering::Release);
+}
+
+fn canonical_peer_sync_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "turbo" | "realtime" => "turbo",
+        "eco" => "eco",
+        _ => "low_bw",
+    }
+}
+
+fn peer_sync_modes_match(daemon_mode: &str, desktop_mode: &str) -> bool {
+    canonical_peer_sync_mode(daemon_mode) == canonical_peer_sync_mode(desktop_mode)
+}
+
+/// Strictly serialized, latest-wins daemon peer-sync-mode push (covers boot sync, live mutations, and reconnect recovery).
+/// Advances acknowledged revision ONLY after daemon confirms Ok(()).
+fn schedule_peer_mode_sync(app: &AppHandle, force_reconcile: bool) {
+    let st_ref = app.state::<AppState>();
+    if st_ref
+        .peer_sync_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_c.state::<AppState>();
+        let peer_lock = st.peer_sync_lock.clone();
+        let last_synced = st.last_synced_peer_rev.clone();
+        let boot_synced = st.peer_boot_synced.clone();
+        let in_flight = st.peer_sync_in_flight.clone();
+        let client = st.client.clone();
+
+        let _guard = peer_lock.lock().await;
+        let mut force_once = force_reconcile;
+        let mut last_ok = false;
+        loop {
+            let target_rev = PEER_MODE_REV.load(Ordering::Acquire);
+            let already_done = !force_once
+                && if target_rev == 0 {
+                    boot_synced.load(Ordering::Acquire)
+                } else {
+                    last_synced.load(Ordering::Acquire) >= target_rev
+                };
+            if already_done {
+                break;
+            }
+            force_once = false;
+            let latest_mode = app_c
+                .state::<AppState>()
+                .config
+                .lock()
+                .map(|g| g.peer_sync_mode.clone())
+                .unwrap_or_else(|_| "low_bw".to_string());
+            match telemetry::push_peer_sync_mode(&client, &latest_mode).await {
+                Ok(()) => {
+                    last_ok = true;
+                    boot_synced.store(true, Ordering::Release);
+                    if target_rev > 0 {
+                        last_synced.store(target_rev, Ordering::Release);
+                    }
+                    if PEER_MODE_REV.load(Ordering::Acquire) == target_rev {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    last_ok = false;
+                    // Leave revision unacknowledged so reconnect reconciliation retries automatically.
+                    break;
+                }
+            }
+        }
+        in_flight.store(false, Ordering::Release);
+        // If a newer peer-mode change arrived right before we cleared in_flight and the daemon was reachable, re-trigger once.
+        let latest_rev = PEER_MODE_REV.load(Ordering::Acquire);
+        if last_ok && latest_rev > 0 && last_synced.load(Ordering::Acquire) < latest_rev {
+            schedule_peer_mode_sync(&app_c, false);
+        }
+    });
+}
+
+fn mutate_config<F>(app: &AppHandle, mutator: F) -> Result<UserConfig, String>
+where
+    F: FnOnce(&mut UserConfig),
+{
+    let state = app.state::<AppState>();
+    // Strictly in-memory mutation only under config_apply_lock (zero disk I/O, zero IPC, zero event emit).
+    let (new_config, layout_rev, material_rev, peer_changed) = {
+        let _apply_guard = state
+            .config_apply_lock
+            .lock()
+            .map_err(|_| "config apply lock poisoned")?;
+
+        let (next, l_rev, m_rev, pc) = {
+            let mut guard = state.config.lock().map_err(|_| "lock poisoned")?;
+            let mut next = guard.clone();
+            mutator(&mut next);
+            next.sanitize();
+            let lc = guard.mode != next.mode
+                || (!next.is_tray_only() && guard.placement != next.placement);
+            let mc = guard.material != next.material;
+            let pc = guard.peer_sync_mode != next.peer_sync_mode;
+            let rev = CONFIG_REV.fetch_add(1, Ordering::AcqRel) + 1;
+            next.rev = rev;
+            *guard = next.clone();
+
+            let l_rev = if lc {
+                Some(LAYOUT_REV.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            };
+            let m_rev = if mc {
+                Some(MATERIAL_REV.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                None
+            };
+            if pc {
+                PEER_MODE_REV.fetch_add(1, Ordering::AcqRel);
+            }
+            MENU_REV.fetch_add(1, Ordering::AcqRel);
+            (next, l_rev, m_rev, pc)
+        };
+
+        if let Ok(mut snap_g) = state.latest.lock() {
+            patch_snapshot_account_names(&mut snap_g, &next);
+        }
+        (next, l_rev, m_rev, pc)
+    };
+
+    // All side effects run off config_apply_lock with monotonic latest-wins serialization.
+    emit_latest_config_and_telemetry(app);
+    schedule_config_persist(app);
+    schedule_tray_tooltip_sync(app);
+    schedule_tray_menu_sync(app);
+
+    if peer_changed {
+        schedule_peer_mode_sync(app, false);
+    }
+
+    if let Some(expected_mat_rev) = material_rev {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if MATERIAL_REV.load(Ordering::Acquire) != expected_mat_rev {
+                return;
+            }
+            let latest_mat = app_c
+                .state::<AppState>()
+                .config
+                .lock()
+                .map(|g| g.material.clone())
+                .unwrap_or_else(|_| "solid".to_string());
+            if let Some(fly) = app_c.get_webview_window("flyout") {
+                apply_flyout_material(&fly, &latest_mat);
+            }
+        });
+    }
+
+    if let Some(expected_layout_rev) = layout_rev {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if LAYOUT_REV.load(Ordering::Acquire) != expected_layout_rev {
+                return;
+            }
+            let latest_cfg = app_c
+                .state::<AppState>()
+                .config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if let Some(fly) = app_c.get_webview_window("flyout") {
+                hide_flyout_win(&app_c, &fly);
+            }
+            sync_taskbar_controller(&app_c, &latest_cfg);
+        });
+    }
+
+    Ok(new_config)
+}
+
+fn apply_config_change(app: &AppHandle, new_config: UserConfig) -> Result<UserConfig, String> {
+    mutate_config(app, move |cfg| {
+        *cfg = new_config;
+    })
+}
+
+fn apply_config_patch(app: &AppHandle, patch: UserConfigPatch) -> Result<UserConfig, String> {
+    mutate_config(app, move |cfg| {
+        cfg.apply_patch(patch);
+    })
+}
+
+fn trigger_tray_refresh(app: &AppHandle) {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_c.state::<AppState>();
+        let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let ex = st.extras.lock().map(|g| g.clone()).unwrap_or_default();
+        let (mut snap, new_ex) = telemetry::trigger_force_refresh(&st.client, &cfg, &ex).await;
+        if let Some(e) = new_ex {
+            if let Ok(mut eg) = st.extras.lock() {
+                *eg = e;
+            }
+        }
+        let fresh_cfg = st.config.lock().map(|g| g.clone()).unwrap_or(cfg);
+        patch_snapshot_account_names(&mut snap, &fresh_cfg);
+        if let Ok(mut g) = st.latest.lock() {
+            *g = snap.clone();
+        }
+        emit_latest_telemetry(&app_c);
+        schedule_tray_tooltip_sync(&app_c);
+    });
+}
+
 #[tauri::command]
 fn get_telemetry(state: State<'_, AppState>) -> TelemetrySnapshot {
     state
@@ -609,70 +1963,20 @@ fn get_config(state: State<'_, AppState>) -> UserConfig {
 }
 
 #[tauri::command]
-async fn update_config(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mut new_config: UserConfig,
-) -> Result<UserConfig, String> {
-    new_config.sanitize();
-    let (layout_changed, material_changed, peer_mode_changed) = {
-        let mut guard = state.config.lock().map_err(|_| "lock poisoned")?;
-        let lc = guard.mode != new_config.mode || guard.placement != new_config.placement;
-        let mc = guard.material != new_config.material;
-        let pc = guard.peer_sync_mode != new_config.peer_sync_mode;
-        *guard = new_config.clone();
-        (lc, mc, pc)
-    };
-    config::save_config(&new_config);
-    let _ = app.emit("config-updated", &new_config);
-    if peer_mode_changed {
-        let cl = state.client.clone();
-        let pm = new_config.peer_sync_mode.clone();
-        tauri::async_runtime::spawn(async move {
-            telemetry::push_peer_sync_mode(&cl, &pm).await;
-        });
-    }
+async fn update_config(app: AppHandle, new_config: UserConfig) -> Result<UserConfig, String> {
+    apply_config_change(&app, new_config)
+}
 
-    if let Ok(mut snap_g) = state.latest.lock() {
-        for acc in &mut snap_g.accounts {
-            if acc.id == "openai" {
-                acc.name = new_config.openai_name.clone();
-            } else if acc.id == "google" {
-                acc.name = new_config.google_name.clone();
-            }
-        }
-        let _ = app.emit("telemetry-update", &*snap_g);
-    }
-
-    if material_changed {
-        let app_c = app.clone();
-        let mat = new_config.material.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(fly) = app_c.get_webview_window("flyout") {
-                apply_flyout_material(&fly, &mat);
-            }
-        });
-    }
-
-    if layout_changed {
-        let app_c = app.clone();
-        let cfg_c = new_config.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(fly) = app_c.get_webview_window("flyout") {
-                hide_flyout_win(&app_c, &fly);
-            }
-            spawn_taskbar_controller(&app_c, &cfg_c);
-        });
-    }
-
-    Ok(new_config)
+#[tauri::command]
+async fn patch_config(app: AppHandle, patch: UserConfigPatch) -> Result<UserConfig, String> {
+    apply_config_patch(&app, patch)
 }
 
 #[tauri::command]
 async fn toggle_flyout(app: AppHandle) {
     let app_c = app.clone();
     let _ = app.run_on_main_thread(move || {
-        do_toggle_flyout(&app_c);
+        do_toggle_flyout_with_anchor(&app_c, None);
     });
 }
 
@@ -717,7 +2021,7 @@ async fn force_refresh(
 ) -> Result<TelemetrySnapshot, String> {
     let cfg = state.config.lock().map(|g| g.clone()).unwrap_or_default();
     let ex = state.extras.lock().map(|g| g.clone()).unwrap_or_default();
-    let (snap, new_ex) = telemetry::trigger_force_refresh(&state.client, &cfg, &ex).await;
+    let (mut snap, new_ex) = telemetry::trigger_force_refresh(&state.client, &cfg, &ex).await;
     if let Some(error) = &snap.error {
         return Err(error.clone());
     }
@@ -726,10 +2030,13 @@ async fn force_refresh(
             *eg = e;
         }
     }
+    let fresh_cfg = state.config.lock().map(|g| g.clone()).unwrap_or(cfg);
+    patch_snapshot_account_names(&mut snap, &fresh_cfg);
     if let Ok(mut guard) = state.latest.lock() {
         *guard = snap.clone();
     }
-    let _ = app.emit("telemetry-update", &snap);
+    emit_latest_telemetry(&app);
+    schedule_tray_tooltip_sync(&app);
     Ok(snap)
 }
 
@@ -744,6 +2051,7 @@ pub fn run() {
     let shared_cfg = Arc::new(Mutex::new(initial_cfg.clone()));
     let shared_latest = Arc::new(Mutex::new(TelemetrySnapshot::empty(None)));
     let shared_extras = Arc::new(Mutex::new(CachedExtras::default()));
+    let initial_tip = format_tray_tooltip(&TelemetrySnapshot::empty(None), &initial_cfg);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_deskband11lib::init())
@@ -751,9 +2059,23 @@ pub fn run() {
             latest: shared_latest.clone(),
             extras: shared_extras.clone(),
             config: shared_cfg.clone(),
+            config_apply_lock: Mutex::new(()),
+            config_emit_lock: Mutex::new(()),
+            last_emitted_config_rev: AtomicU64::new(0),
+            config_persist_lock: Mutex::new(()),
+            last_persisted_config_rev: AtomicU64::new(0),
+            tray_ipc_lock: Mutex::new(()),
+            last_applied_menu_rev: AtomicU64::new(0),
+            peer_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_synced_peer_rev: Arc::new(AtomicU64::new(0)),
+            peer_boot_synced: Arc::new(AtomicBool::new(false)),
+            peer_sync_in_flight: Arc::new(AtomicBool::new(false)),
             client: client.clone(),
             last_flyout_blur: Mutex::new(None),
             last_flyout_show: Mutex::new(None),
+            tray_click: Mutex::new(TrayClickState::default()),
+            last_tray_anchor: Mutex::new(None),
+            last_tray_tooltip: Mutex::new(initial_tip.clone()),
             bar_label: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
@@ -761,6 +2083,7 @@ pub fn run() {
             get_history,
             get_config,
             update_config,
+            patch_config,
             toggle_flyout,
             hide_flyout,
             open_dashboard,
@@ -777,7 +2100,7 @@ pub fn run() {
                 WebviewUrl::App("index.html?view=flyout".into()),
             )
             .title("Quota Monitor")
-            .inner_size(initial_cfg.preferred_bar_width(), FLYOUT_HEIGHT_DETAILED)
+            .inner_size(initial_cfg.preferred_flyout_width(), FLYOUT_HEIGHT_DETAILED)
             .visible(false)
             .decorations(false)
             .transparent(true)
@@ -811,105 +2134,215 @@ pub fn run() {
                 }
             });
 
-            // 2. Windows 11 Inline Taskbar Master Card
-            #[cfg(windows)]
-            start_taskbar_click_hook(handle.clone());
-            spawn_taskbar_controller(app.handle(), &initial_cfg);
+            // 2. Windows 11 Inline Taskbar Master Card (skipped cleanly when user selected pure tray mode)
+            sync_taskbar_controller(app.handle(), &initial_cfg);
 
-            // 3. System Tray Fallback & Quick Controls (100% pure Tauri — no external browser)
-            let i_toggle = MenuItem::with_id(app, "toggle", "展开 / 收起面板", true, None::<&str>)?;
-            let i_dash = MenuItem::with_id(app, "open_dash", "打开完整仪表盘", true, None::<&str>)?;
-            let i_refresh = MenuItem::with_id(app, "refresh", "立即对账刷新", true, None::<&str>)?;
-            let i_sep1 = PredefinedMenuItem::separator(app)?;
-            let i_pos_r = MenuItem::with_id(
-                app,
-                "pos_right",
-                "位置：右侧托盘前（默认）",
-                true,
-                None::<&str>,
-            )?;
-            let i_pos_ls = MenuItem::with_id(
-                app,
-                "pos_left_start",
-                "位置：左侧靠开始菜单",
-                true,
-                None::<&str>,
-            )?;
-            let i_pos_le =
-                MenuItem::with_id(app, "pos_left_edge", "位置：最左端", true, None::<&str>)?;
-            let i_sep2 = PredefinedMenuItem::separator(app)?;
-            let i_quit = MenuItem::with_id(app, "quit", "退出 Quota Bar", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &i_toggle, &i_dash, &i_refresh, &i_sep1, &i_pos_r, &i_pos_ls, &i_pos_le,
-                    &i_sep2, &i_quit,
-                ],
-            )?;
-
-            let tray_builder = TrayIconBuilder::with_id("main-tray")
-                .tooltip("Quota Bar · 左键展开面板 / 右键菜单")
+            // 3. Enhanced System Tray: dynamic live tooltip, single/double/middle-click gestures, quick settings menu
+            let menu = build_tray_menu(app.handle(), &initial_cfg)?;
+            let tray_builder = TrayIconBuilder::with_id(TRAY_ID)
+                .tooltip(initial_tip)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| {
                     let id = event.id().as_ref();
                     match id {
-                        "toggle" => do_toggle_flyout(app),
+                        "toggle" => {
+                            let explicit = {
+                                let st = app.state::<AppState>();
+                                let tray_only = st
+                                    .config
+                                    .lock()
+                                    .map(|g| g.is_tray_only())
+                                    .unwrap_or(false);
+                                if tray_only {
+                                    st.last_tray_anchor
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| *g)
+                                        .map(|r| (r, true))
+                                } else {
+                                    None
+                                }
+                            };
+                            do_toggle_flyout_with_anchor(app, explicit);
+                        }
                         "open_dash" => do_open_dashboard(app),
-                        "refresh" => {
-                            let app_c = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let st = app_c.state::<AppState>();
-                                let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
-                                let ex = st.extras.lock().map(|g| g.clone()).unwrap_or_default();
-                                let (snap, new_ex) =
-                                    telemetry::trigger_force_refresh(&st.client, &cfg, &ex).await;
-                                if let Some(e) = new_ex {
-                                    if let Ok(mut eg) = st.extras.lock() {
-                                        *eg = e;
-                                    }
-                                }
-                                if let Ok(mut g) = st.latest.lock() {
-                                    *g = snap.clone();
-                                }
-                                let _ = app_c.emit("telemetry-update", &snap);
+                        "refresh" => trigger_tray_refresh(app),
+                        "mode_detailed"
+                        | "mode_compact"
+                        | "mode_stacked"
+                        | "mode_mini"
+                        | "mode_icon"
+                        | "mode_tray" => {
+                            let next_mode = id.trim_start_matches("mode_").to_string();
+                            let _ = mutate_config(app, move |cfg| {
+                                cfg.mode = next_mode;
                             });
                         }
-                        "pos_right" | "pos_left_start" | "pos_left_edge" => {
-                            let next_pos = match id {
-                                "pos_left_start" => "left_start",
-                                "pos_left_edge" => "left_edge",
-                                _ => "right",
-                            };
-                            let cfg_opt = {
-                                let st = app.state::<AppState>();
-                                let mut res = None;
-                                if let Ok(mut g) = st.config.lock() {
-                                    g.placement = next_pos.to_string();
-                                    config::save_config(&g);
-                                    res = Some(g.clone());
-                                }
-                                res
-                            };
-                            if let Some(cfg_c) = cfg_opt {
-                                let _ = app.emit("config-updated", &cfg_c);
-                                spawn_taskbar_controller(app, &cfg_c);
+                        "pos_right" | "pos_left_start" | "pos_left_edge" | "pos_auto" => {
+                            let next_pos = id.trim_start_matches("pos_").to_string();
+                            let _ = mutate_config(app, move |cfg| {
+                                cfg.placement = next_pos;
+                            });
+                        }
+                        "tick_1" | "tick_2" | "tick_5" | "tick_10" => {
+                            if let Ok(sec) = id.trim_start_matches("tick_").parse::<u64>() {
+                                let _ = mutate_config(app, move |cfg| {
+                                    cfg.refresh_sec = sec;
+                                });
                             }
                         }
+                        "mat_solid" | "mat_acrylic" => {
+                            let next_mat = id.trim_start_matches("mat_").to_string();
+                            let _ = mutate_config(app, move |cfg| {
+                                cfg.material = next_mat;
+                            });
+                        }
+                        "sync_low_bw" | "sync_realtime" | "sync_eco" => {
+                            let next_sync = id.trim_start_matches("sync_").to_string();
+                            let _ = mutate_config(app, move |cfg| {
+                                cfg.peer_sync_mode = next_sync;
+                            });
+                        }
+                        "lang_zh" | "lang_en" => {
+                            let next_lang = id.trim_start_matches("lang_").to_string();
+                            let _ = mutate_config(app, move |cfg| {
+                                cfg.lang = next_lang;
+                            });
+                        }
                         "quit" => {
+                            flush_config_persist_sync(app);
                             app.exit(0);
                         }
                         _ => {}
                     }
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        do_toggle_flyout(tray.app_handle());
+                    let app = tray.app_handle();
+                    match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Down,
+                            position,
+                            rect,
+                            ..
+                        } => {
+                            let _ = remember_tray_anchor(app, &rect, position);
+                            let flyout_open = app
+                                .get_webview_window("flyout")
+                                .map(|w| is_flyout_visible(&w))
+                                .unwrap_or(false);
+                            let recently_blurred = app
+                                .state::<AppState>()
+                                .last_flyout_blur
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .map(|ts| ts.elapsed() < Duration::from_millis(260))
+                                .unwrap_or(false);
+                            if let Ok(mut tc) = app.state::<AppState>().tray_click.lock() {
+                                tc.on_left_down(flyout_open || recently_blurred);
+                            }
+                        }
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            position,
+                            rect,
+                            ..
+                        } => {
+                            let anchor = remember_tray_anchor(app, &rect, position);
+                            let flyout_currently_open = app
+                                .get_webview_window("flyout")
+                                .map(|w| is_flyout_visible(&w))
+                                .unwrap_or(false);
+                            let recently_blurred = app
+                                .state::<AppState>()
+                                .last_flyout_blur
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .map(|ts| ts.elapsed() < Duration::from_millis(260))
+                                .unwrap_or(false);
+                            let closing_existing = flyout_currently_open || recently_blurred;
+
+                            let action = app
+                                .state::<AppState>()
+                                .tray_click
+                                .lock()
+                                .map(|mut tc| tc.on_left_up(closing_existing))
+                                .unwrap_or(LeftUpAction::ConsumedDoubleClickRelease);
+
+                            match action {
+                                LeftUpAction::ConsumedDoubleClickRelease => {}
+                                LeftUpAction::ClosedExistingFlyout => {
+                                    if flyout_currently_open {
+                                        if let Some(flyout) = app.get_webview_window("flyout") {
+                                            if let Ok(mut g) =
+                                                app.state::<AppState>().last_flyout_blur.lock()
+                                            {
+                                                *g = Some(Instant::now());
+                                            }
+                                            hide_flyout_win(app, &flyout);
+                                        }
+                                    }
+                                }
+                                LeftUpAction::ScheduleSingleClick(seq) => {
+                                    let app_c = app.clone();
+                                    let wait_ms = system_double_click_ms();
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                        let still_pending = app_c
+                                            .state::<AppState>()
+                                            .tray_click
+                                            .lock()
+                                            .map(|tc| tc.should_fire_pending(seq))
+                                            .unwrap_or(false);
+                                        if still_pending {
+                                            let app_m = app_c.clone();
+                                            let _ = app_c.run_on_main_thread(move || {
+                                                let confirmed = app_m
+                                                    .state::<AppState>()
+                                                    .tray_click
+                                                    .lock()
+                                                    .map(|tc| tc.should_fire_pending(seq))
+                                                    .unwrap_or(false);
+                                                if confirmed {
+                                                    do_show_flyout_with_anchor(
+                                                        &app_m,
+                                                        anchor.map(|r| (r, true)),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            position,
+                            rect,
+                            ..
+                        } => {
+                            let _ = remember_tray_anchor(app, &rect, position);
+                            if let Ok(mut tc) = app.state::<AppState>().tray_click.lock() {
+                                tc.on_left_double_click();
+                            }
+                            do_open_dashboard(app);
+                        }
+                        TrayIconEvent::Click {
+                            button: MouseButton::Middle,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } => {
+                            trigger_tray_refresh(app);
+                        }
+                        TrayIconEvent::Enter { position, rect, .. }
+                        | TrayIconEvent::Move { position, rect, .. } => {
+                            let _ = remember_tray_anchor(app, &rect, position);
+                        }
+                        _ => {}
                     }
                 });
 
@@ -920,12 +2353,8 @@ pub fn run() {
             };
             let _tray = tray_builder.build(app)?;
 
-            // Sync saved peer_sync_mode to daemon on boot
-            let boot_cl = client.clone();
-            let boot_pm = initial_cfg.peer_sync_mode.clone();
-            tauri::async_runtime::spawn(async move {
-                telemetry::push_peer_sync_mode(&boot_cl, &boot_pm).await;
-            });
+            // Sync saved peer_sync_mode to daemon on boot through the serialized revision gate
+            schedule_peer_mode_sync(app.handle(), true);
 
             // 4A. Dedicated background Sparkline refresher (every 20s) — NEVER blocks the 1s live channel!
             let ex_client = client.clone();
@@ -952,19 +2381,40 @@ pub fn run() {
                     let tick_start = tokio::time::Instant::now();
                     let cfg = poll_cfg.lock().map(|g| g.clone()).unwrap_or_default();
                     let ex = poll_extras.lock().map(|g| g.clone()).unwrap_or_default();
-                    let (snap, opt_ex) =
+                    let (mut snap, opt_ex) =
                         telemetry::fetch_fast_telemetry(&poll_client, &cfg, &ex).await;
                     if let Some(new_ex) = opt_ex {
                         if let Ok(mut eg) = poll_extras.lock() {
                             *eg = new_ex;
                         }
                     }
+                    let fresh_cfg = poll_cfg.lock().map(|g| g.clone()).unwrap_or(cfg);
+                    patch_snapshot_account_names(&mut snap, &fresh_cfg);
+                    let need_peer_reconcile = snap.source == "live_mem" && {
+                        let st = poll_handle.state::<AppState>();
+                        let target_rev = PEER_MODE_REV.load(Ordering::Acquire);
+                        let unsynced = if target_rev == 0 {
+                            !st.peer_boot_synced.load(Ordering::Acquire)
+                        } else {
+                            st.last_synced_peer_rev.load(Ordering::Acquire) < target_rev
+                        };
+                        let drifted = !snap.peer_sync_mode.is_empty()
+                            && !peer_sync_modes_match(
+                                &snap.peer_sync_mode,
+                                &fresh_cfg.peer_sync_mode,
+                            );
+                        unsynced || drifted
+                    };
                     if let Ok(mut guard) = poll_latest.lock() {
                         *guard = snap.clone();
                     }
-                    let _ = poll_handle.emit("telemetry-update", &snap);
+                    emit_latest_telemetry(&poll_handle);
+                    schedule_tray_tooltip_sync(&poll_handle);
+                    if need_peer_reconcile {
+                        schedule_peer_mode_sync(&poll_handle, true);
+                    }
 
-                    let period = Duration::from_secs(cfg.refresh_sec.clamp(1, 30));
+                    let period = Duration::from_secs(fresh_cfg.refresh_sec.clamp(1, 30));
                     let next_tick = tick_start + period;
                     let now_t = tokio::time::Instant::now();
                     if next_tick > now_t {
@@ -975,6 +2425,311 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Quota Bar");
+        .build(tauri::generate_context!())
+        .expect("error while building Quota Bar")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
+                flush_config_persist_sync(app);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use telemetry::{AccountCardData, ActiveFlightBrief, PeerNodeSummary, QuotaPoolData};
+
+    fn make_pool(
+        id: &str,
+        label: &str,
+        rem_pct: Option<f64>,
+        rate_live: Option<f64>,
+        rate_remote: Option<f64>,
+        hours_until_reset: Option<f64>,
+    ) -> QuotaPoolData {
+        QuotaPoolData {
+            id: id.to_string(),
+            label: label.to_string(),
+            short_tag: id.to_string(),
+            bg_base: "#10141c".to_string(),
+            bg_fill: "#1d4ed8".to_string(),
+            edge_color: "#60a5fa".to_string(),
+            accent: "#60a5fa".to_string(),
+            rem_pct,
+            last_anchor_ts: None,
+            last_anchor_rem_pct: None,
+            est_uncertainty_pct: None,
+            sub_int_pct: None,
+            window_5h_pct: None,
+            in_flight: false,
+            peer_in_flight: false,
+            active_count: 0,
+            peer_active_count: 0,
+            active_model: None,
+            active_models: vec![],
+            calls_1h: 0,
+            credits: None,
+            alert_tag: None,
+            rate_live,
+            rate_remote,
+            rate_peer: None,
+            rate_cloud: None,
+            rate_1h: None,
+            rate_6h: None,
+            rate_24h: None,
+            pace_ratio: None,
+            eta_exhaust_hours: None,
+            hours_until_reset,
+            reset_time: None,
+            bp_to_next_step: None,
+            sparkline: vec![],
+        }
+    }
+
+    #[test]
+    fn tray_tooltip_formats_live_summary_within_windows_utf16_limit() {
+        let cfg = UserConfig::default();
+        let snap = TelemetrySnapshot {
+            source: "live_mem".to_string(),
+            transport: Some("IPC".to_string()),
+            fetched_at_ms: 1,
+            updated_at: None,
+            error: None,
+            peer_sync_mode: "low_bw".to_string(),
+            peers: vec![PeerNodeSummary {
+                peer_id: "vps".to_string(),
+                addr: "ssh".to_string(),
+                online: true,
+                age_sec: 1.0,
+                mode: "low_bw".to_string(),
+                rx_packets: 1,
+                rx_bytes: 64,
+                active_flights: 0,
+                models: vec![],
+            }],
+            accounts: vec![
+                AccountCardData {
+                    id: "openai".to_string(),
+                    name: "OpenAI Pro".to_string(),
+                    active_count: 1,
+                    active_model: None,
+                    active_models: vec![],
+                    calls_1h: 5,
+                    calls_6h: 10,
+                    credits: None,
+                    alert_tag: None,
+                    pools: vec![make_pool("codex", "Codex", Some(65.43), Some(1.25), None, Some(120.0))],
+                },
+                AccountCardData {
+                    id: "google".to_string(),
+                    name: "Google Ultra".to_string(),
+                    active_count: 0,
+                    active_model: None,
+                    active_models: vec![],
+                    calls_1h: 2,
+                    calls_6h: 4,
+                    credits: None,
+                    alert_tag: None,
+                    pools: vec![
+                        make_pool("gemini", "Gemini", Some(81.20), Some(0.0), Some(0.85), Some(96.0)),
+                        make_pool("claude", "Claude", Some(96.80), Some(0.0), None, Some(144.0)),
+                    ],
+                },
+            ],
+            active_flights: vec![ActiveFlightBrief {
+                flight_id: "f1".to_string(),
+                project_name: "p".to_string(),
+                model: "gpt".to_string(),
+                short_name: "gpt".to_string(),
+                role: "worker".to_string(),
+                elapsed_sec: 3.0,
+                channel: "codex".to_string(),
+                peer_id: "local".to_string(),
+            }],
+        };
+
+        let tip = format_tray_tooltip(&snap, &cfg);
+        assert!(tip.encode_utf16().count() <= WIN_TOOLTIP_MAX_UTF16);
+        assert!(tip.contains("1在途"));
+        assert!(tip.contains("1联动"));
+        assert!(tip.contains("GPT 65.4% -1.2/h") || tip.contains("GPT 65.4% -1.3/h"));
+        assert!(tip.contains("GEM 81.2% ☁-0.8") || tip.contains("GEM 81.2% ☁-0.9"));
+        assert!(tip.contains("CLD 96.8% (6d0h)"));
+
+        // Long custom names must still clamp strictly under 124 UTF-16 units
+        let mut long_snap = snap.clone();
+        long_snap.accounts[0].name = "超长自定义测试账号名称一二三四五六七八九十".to_string();
+        long_snap.accounts[1].name = "另一个极长的自定义名称测试测试测试".to_string();
+        long_snap.accounts[1].pools[1].label = "第三个非常非常长的名称测试测试测试".to_string();
+        let long_tip = format_tray_tooltip(&long_snap, &cfg);
+        assert!(long_tip.encode_utf16().count() <= WIN_TOOLTIP_MAX_UTF16);
+    }
+
+    #[test]
+    fn tray_click_state_machine_handles_double_click_long_hold_and_drag_off() {
+        let mut st = TrayClickState::default();
+
+        // 1. Standard double-click sequence: Down -> Up (pending) -> DoubleClick (cancels pending + arms consume) -> Up (consumed)
+        st.on_left_down(false);
+        let seq = match st.on_left_up(false) {
+            LeftUpAction::ScheduleSingleClick(s) => s,
+            other => panic!("expected pending single click, got {other:?}"),
+        };
+        assert!(st.should_fire_pending(seq));
+        st.on_left_double_click();
+        assert!(!st.should_fire_pending(seq));
+        // Even if the 2nd press is held for > 450ms (e.g. 5 seconds), its release is still consumed!
+        assert_eq!(st.on_left_up(false), LeftUpAction::ConsumedDoubleClickRelease);
+
+        // 2. Subsequent single-click works cleanly
+        st.on_left_down(false);
+        let seq2 = match st.on_left_up(false) {
+            LeftUpAction::ScheduleSingleClick(s) => s,
+            other => panic!("expected single click, got {other:?}"),
+        };
+        assert!(st.should_fire_pending(seq2));
+
+        // 3. Double-click where user drags off tray icon before releasing (so Up never arrives on tray)
+        st.on_left_double_click();
+        // Next fresh Left Down resets consume_next_left_up so future clicks never get eaten
+        st.on_left_down(false);
+        assert!(matches!(
+            st.on_left_up(false),
+            LeftUpAction::ScheduleSingleClick(_)
+        ));
+
+        // 4. Clicking tray while flyout is open and holding > 260ms before release NEVER reopens flyout!
+        st.on_left_down(true);
+        assert_eq!(st.on_left_up(false), LeftUpAction::ClosedExistingFlyout);
+    }
+
+    #[test]
+    fn compute_flyout_rect_aligns_precisely_and_never_overlaps_taskbar() {
+        let mon = WinRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let wa = WinRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let tb_bottom = WinRect {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+
+        // 1. Bottom taskbar tray icon near right edge -> centered & clamped flush above taskbar
+        let tray_right = WinRect {
+            left: 1780,
+            top: 1044,
+            right: 1804,
+            bottom: 1068,
+        };
+        let r1 = compute_flyout_rect(Some(tray_right), true, mon, wa, Some(tb_bottom), 420, 368, "right");
+        assert_eq!((r1.left, r1.top, r1.right, r1.bottom), (1500, 664, 1920, 1032));
+
+        // 2. Tray icon closer to center -> centered directly over icon, flush above taskbar
+        let tray_mid = WinRect {
+            left: 1300,
+            top: 1044,
+            right: 1324,
+            bottom: 1068,
+        };
+        let r2 = compute_flyout_rect(Some(tray_mid), true, mon, wa, Some(tb_bottom), 420, 368, "right");
+        assert_eq!((r2.left, r2.top, r2.right, r2.bottom), (1102, 664, 1522, 1032));
+
+        // 3. Tray overflow drawer (^) above bottom taskbar -> keeps horizontal alignment, docks flush at bottom
+        let tray_overflow = WinRect {
+            left: 1680,
+            top: 900,
+            right: 1704,
+            bottom: 924,
+        };
+        let r3 = compute_flyout_rect(Some(tray_overflow), true, mon, wa, Some(tb_bottom), 420, 368, "right");
+        assert_eq!((r3.left, r3.top, r3.right, r3.bottom), (1482, 664, 1902, 1032));
+
+        // 4. Compressed narrow DeskBand (75px wide) -> centers flyout over compressed bar
+        let squeezed_bar = WinRect {
+            left: 1200,
+            top: 1032,
+            right: 1275,
+            bottom: 1080,
+        };
+        let r4 = compute_flyout_rect(Some(squeezed_bar), false, mon, wa, Some(tb_bottom), 420, 368, "right");
+        assert_eq!((r4.left, r4.top, r4.right, r4.bottom), (1027, 664, 1447, 1032));
+
+        // 5. Wide DeskBand (488px) -> flush left-aligned with DeskBand
+        let wide_bar = WinRect {
+            left: 1100,
+            top: 1032,
+            right: 1588,
+            bottom: 1080,
+        };
+        let r5 = compute_flyout_rect(Some(wide_bar), false, mon, wa, Some(tb_bottom), 488, 368, "right");
+        assert_eq!((r5.left, r5.top, r5.right, r5.bottom), (1100, 664, 1588, 1032));
+
+        // 6. High-DPI compact display (1366x768 @ 200%, 96px taskbar -> work_area height 672, desired fh 736)
+        // MUST clamp height to 672 so bottom == 672 (0px taskbar overlap!)
+        let mon_768 = WinRect { left: 0, top: 0, right: 1366, bottom: 768 };
+        let wa_768 = WinRect { left: 0, top: 0, right: 1366, bottom: 672 };
+        let tb_768 = WinRect { left: 0, top: 672, right: 1366, bottom: 768 };
+        let tray_768 = WinRect { left: 1280, top: 700, right: 1312, bottom: 732 };
+        let r6 = compute_flyout_rect(Some(tray_768), true, mon_768, wa_768, Some(tb_768), 840, 736, "right");
+        assert_eq!(r6.top, 0);
+        assert_eq!(r6.bottom, 672);
+        assert_eq!(r6.right, 1366);
+        assert!(r6.bottom <= tb_768.top);
+
+        // 7. Top taskbar + top overflow drawer (interior anchor) -> docks flush BELOW top taskbar (y = 48)!
+        let wa_top = WinRect { left: 0, top: 48, right: 1920, bottom: 1080 };
+        let tb_top = WinRect { left: 0, top: 0, right: 1920, bottom: 48 };
+        let tray_top_overflow = WinRect { left: 1680, top: 120, right: 1704, bottom: 144 };
+        let r7 = compute_flyout_rect(Some(tray_top_overflow), true, mon, wa_top, Some(tb_top), 420, 368, "right");
+        assert_eq!(r7.top, 48);
+        assert_eq!(r7.bottom, 416);
+
+        // 8. Revealed auto-hide bottom taskbar (work_area == full monitor, taskbar_rect visible at bottom) -> 0px overlap!
+        let r8 = compute_flyout_rect(Some(tray_mid), true, mon, mon, Some(tb_bottom), 420, 368, "right");
+        assert_eq!(r8.bottom, 1032);
+        assert_eq!(r8.top, 664);
+
+        // 9. Right-edge vertical taskbar -> docks flush to left of taskbar
+        let wa_right_tb = WinRect { left: 0, top: 0, right: 1858, bottom: 1080 };
+        let tb_right = WinRect { left: 1858, top: 0, right: 1920, bottom: 1080 };
+        let tray_side = WinRect { left: 1872, top: 960, right: 1896, bottom: 984 };
+        let r9 = compute_flyout_rect(Some(tray_side), true, mon, wa_right_tb, Some(tb_right), 420, 368, "right");
+        assert_eq!(r9.right, 1858);
+        assert_eq!(r9.bottom, 1080);
+
+        // 10. Secondary monitor shifted right (+1920..+3840) with reduced work area
+        let mon_sec = WinRect { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let wa_sec = WinRect { left: 1920, top: 0, right: 3840, bottom: 1032 };
+        let tb_sec_bottom = WinRect { left: 1920, top: 1032, right: 3840, bottom: 1080 };
+        let tray_sec = WinRect { left: 3600, top: 1044, right: 3624, bottom: 1068 };
+        let r10 = compute_flyout_rect(Some(tray_sec), true, mon_sec, wa_sec, Some(tb_sec_bottom), 420, 368, "right");
+        assert_eq!((r10.left, r10.top, r10.right, r10.bottom), (3402, 664, 3822, 1032));
+
+        // 11. Secondary monitor with revealed auto-hide secondary taskbar (work_area == full monitor) -> 0px overlap!
+        let r11 = compute_flyout_rect(Some(tray_sec), true, mon_sec, mon_sec, Some(tb_sec_bottom), 420, 368, "right");
+        assert_eq!((r11.left, r11.top, r11.right, r11.bottom), (3402, 664, 3822, 1032));
+        assert!(r11.bottom <= tb_sec_bottom.top);
+    }
+
+    #[test]
+    fn peer_sync_mode_drift_canonicalizes_realtime_and_turbo() {
+        assert!(peer_sync_modes_match("turbo", "realtime"));
+        assert!(peer_sync_modes_match("realtime", "realtime"));
+        assert!(peer_sync_modes_match("TURBO", "realtime"));
+        assert!(peer_sync_modes_match("low_bw", "low_bw"));
+        assert!(peer_sync_modes_match("eco", "eco"));
+        assert!(!peer_sync_modes_match("turbo", "low_bw"));
+        assert!(!peer_sync_modes_match("low_bw", "realtime"));
+        assert!(!peer_sync_modes_match("eco", "realtime"));
+    }
 }

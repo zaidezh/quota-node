@@ -5,6 +5,7 @@ import type { TelemetrySnapshot, UserConfig } from "./types";
 import { TaskbarStrip } from "./components/TaskbarStrip";
 import { FlyoutPanel } from "./components/FlyoutPanel";
 import { DashboardWindow } from "./components/DashboardWindow";
+import { acceptMonotonicConfig, acceptMonotonicSnapshot } from "./taskbarLayout";
 
 const DEFAULT_CONFIG: UserConfig = {
   mode: "detailed",
@@ -41,34 +42,52 @@ export default function App() {
   const [flyoutOpen, setFlyoutOpen] = useState(false);
 
   useEffect(() => {
-    invoke<UserConfig>("get_config")
-      .then((c) => setConfig(c))
-      .catch(() => {});
-    invoke<TelemetrySnapshot>("get_telemetry")
-      .then((snap) => setSnapshot(snap))
-      .catch(() => {});
+    let cancelled = false;
+    const unsubs: Array<() => void> = [];
 
-    const unsubTelemetry = listen<TelemetrySnapshot>("telemetry-update", (ev) => {
-      setSnapshot(ev.payload);
-    });
-    const unsubCfg = listen<UserConfig>("config-updated", (ev) => {
-      setConfig(ev.payload);
-    });
-    const unsubFlyout = listen<boolean>("flyout-state", (ev) => {
-      setFlyoutOpen(Boolean(ev.payload));
-    });
-    const unsubMat = listen<string>("material-changed", (ev) => {
-      setConfig((prev) => ({
-        ...prev,
-        material: ev.payload === "acrylic" ? "acrylic" : "solid",
-      }));
-    });
+    const init = async () => {
+      // Register event listeners BEFORE initial snapshot fetches so no concurrent update falls in the gap.
+      const settled = await Promise.allSettled([
+        listen<TelemetrySnapshot>("telemetry-update", (ev) => {
+          setSnapshot((cur) => acceptMonotonicSnapshot(cur, ev.payload));
+        }),
+        listen<UserConfig>("config-updated", (ev) => {
+          setConfig((cur) => acceptMonotonicConfig(cur, ev.payload));
+        }),
+        listen<boolean>("flyout-state", (ev) => {
+          setFlyoutOpen(Boolean(ev.payload));
+        }),
+        listen<string>("material-changed", (ev) => {
+          setConfig((prev) => ({
+            ...prev,
+            material: ev.payload === "acrylic" ? "acrylic" : "solid",
+          }));
+        }),
+      ]);
+      const fns = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+      if (cancelled) {
+        fns.forEach((f) => f());
+        return;
+      }
+      unsubs.push(...fns);
+
+      invoke<UserConfig>("get_config")
+        .then((c) => {
+          if (!cancelled) setConfig((cur) => acceptMonotonicConfig(cur, c));
+        })
+        .catch(() => {});
+      invoke<TelemetrySnapshot>("get_telemetry")
+        .then((snap) => {
+          if (!cancelled) setSnapshot((cur) => acceptMonotonicSnapshot(cur, snap));
+        })
+        .catch(() => {});
+    };
+
+    void init();
 
     return () => {
-      unsubTelemetry.then((f) => f());
-      unsubCfg.then((f) => f());
-      unsubFlyout.then((f) => f());
-      unsubMat.then((f) => f());
+      cancelled = true;
+      unsubs.forEach((f) => f());
     };
   }, []);
 
@@ -86,13 +105,13 @@ export default function App() {
 
   const handleRefresh = useCallback(async () => {
     const fresh = await invoke<TelemetrySnapshot>("force_refresh");
-    setSnapshot(fresh);
+    setSnapshot((cur) => acceptMonotonicSnapshot(cur, fresh));
   }, []);
 
-  const handleUpdateConfig = useCallback((next: UserConfig) => {
-    setConfig(next);
-    invoke<UserConfig>("update_config", { newConfig: next })
-      .then((saved) => setConfig(saved))
+  const handleUpdateConfig = useCallback((patch: Partial<UserConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+    invoke<UserConfig>("patch_config", { patch })
+      .then((saved) => setConfig((cur) => acceptMonotonicConfig(cur, saved)))
       .catch(() => {});
   }, []);
 

@@ -44,7 +44,7 @@ interface DashboardWindowProps {
   snapshot: TelemetrySnapshot;
   config: UserConfig;
   onRefresh: () => Promise<void>;
-  onUpdateConfig: (next: UserConfig) => void;
+  onUpdateConfig: (patch: Partial<UserConfig>) => void;
 }
 
 type DashTab = "quota" | "mesh" | "engine";
@@ -386,7 +386,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       if (kt && vt) cleanedAliases[kt] = vt;
     }
     onUpdateConfig({
-      ...config,
       openaiName: openaiName.trim() || "OpenAI Pro",
       googleName: googleName.trim() || "Google Ultra",
       claudeName: claudeName.trim(),
@@ -562,7 +561,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   };
 
   const toggleLang = () => {
-    onUpdateConfig({ ...config, lang: lang === "zh" ? "en" : "zh" });
+    onUpdateConfig({ lang: lang === "zh" ? "en" : "zh" });
   };
 
   const allPools: Array<{ account: AccountCardData; pool: QuotaPoolData }> = [];
@@ -658,18 +657,24 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           {/* Row 1: Taskbar layout, placement, refresh & material */}
           <div className="flex items-center justify-between gap-4 flex-wrap">
             <div className="flex items-center gap-5 flex-wrap">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[#8D97A8]">{lang === "en" ? "Mode" : "模式"}</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[#8D97A8]" title={t.maxBarHint}>
+                  {t.maxBarState}
+                </span>
                 {(
                   [
                     ["detailed", t.detailed],
                     ["compact", t.compact],
+                    ["stacked", t.stacked],
+                    ["mini", t.mini],
+                    ["icon", t.iconOnly],
+                    ["tray", t.trayOnly],
                   ] as const
                 ).map(([val, label]) => (
                   <button
                     key={val}
                     type="button"
-                    onClick={() => onUpdateConfig({ ...config, mode: val })}
+                    onClick={() => onUpdateConfig({ mode: val })}
                     className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
                       config.mode === val
                         ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
@@ -679,21 +684,27 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     {label}
                   </button>
                 ))}
+                <span className="text-[11px] text-[#6E788A] ml-1">{t.maxBarHint}</span>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div
+                className={`flex items-center gap-1.5 ${
+                  config.mode === "tray" ? "opacity-50" : ""
+                }`}
+              >
                 <span className="text-[#8D97A8]">{t.placement}</span>
                 {(
                   [
                     ["right", t.placeRight],
                     ["left_start", t.placeLeftStart],
                     ["left_edge", t.placeLeftEdge],
+                    ["auto", t.placeAuto],
                   ] as const
                 ).map(([val, label]) => (
                   <button
                     key={val}
                     type="button"
-                    onClick={() => onUpdateConfig({ ...config, placement: val })}
+                    onClick={() => onUpdateConfig({ placement: val })}
                     className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
                       config.placement === val
                         ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
@@ -711,7 +722,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   <button
                     key={sec}
                     type="button"
-                    onClick={() => onUpdateConfig({ ...config, refreshSec: sec })}
+                    onClick={() => onUpdateConfig({ refreshSec: sec })}
                     className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
                       config.refreshSec === sec
                         ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"

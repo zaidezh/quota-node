@@ -1,8 +1,15 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ChevronUp } from "lucide-react";
-import type { AccountCardData, QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
+import type {
+  AccountCardData,
+  QuotaPoolData,
+  TaskbarVisualTier,
+  TelemetrySnapshot,
+  UserConfig,
+} from "../types";
 import { useI18n, type I18nDict } from "../i18n";
 import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
+import { resolveEffectiveTier } from "../taskbarLayout";
 
 interface TaskbarStripProps {
   snapshot: TelemetrySnapshot;
@@ -19,11 +26,22 @@ function fmtPct2(v: number | null | undefined): string {
 function fmtRate(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "0.00/h";
   if (v < 0.005) return "0.00/h";
+  if (v >= 100) return `-${v.toFixed(0)}/h`;
+  if (v >= 10) return `-${v.toFixed(1)}/h`;
   return `-${v.toFixed(2)}/h`;
+}
+
+function fmtCompactRateNum(v: number): string {
+  if (v < 0.005) return "0.00";
+  if (v >= 100) return `-${v.toFixed(0)}`;
+  if (v >= 10) return `-${v.toFixed(1)}`;
+  return `-${v.toFixed(2)}`;
 }
 
 function fmtRemoteRate(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v) || v < 0.005) return "";
+  if (v >= 100) return `☁-${v.toFixed(0)}`;
+  if (v >= 10) return `☁-${v.toFixed(1)}`;
   return `☁-${v.toFixed(2)}`;
 }
 
@@ -106,6 +124,248 @@ function shortPoolTitle(displayTitle: string): string {
   return first.length > 7 ? first.slice(0, 7) : first;
 }
 
+function shortMiniTag(displayTitle: string): string {
+  const trimmed = displayTitle.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "openai pro" || lower === "openai") return "G";
+  if (lower === "google ultra" || lower === "google") return "M";
+  if (lower === "claude") return "C";
+  const first = trimmed.split(/\s+/)[0] || trimmed;
+  const chars = Array.from(first);
+  return chars.slice(0, 2).join("");
+}
+
+function fmtPct1(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "--.-%";
+  return `${v.toFixed(1)}%`;
+}
+
+function fmtPct0(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "--%";
+  return `${Math.round(v)}%`;
+}
+
+interface FlatPoolEntry {
+  key: string;
+  displayTitle: string;
+  pool: QuotaPoolData;
+}
+
+function flattenPools(accounts: AccountCardData[]): FlatPoolEntry[] {
+  const out: FlatPoolEntry[] = [];
+  for (const acc of accounts) {
+    acc.pools.forEach((pool, idx) => {
+      out.push({
+        key: `${acc.id}:${pool.id}`,
+        displayTitle: idx === 0 ? acc.name : pool.label || "Claude",
+        pool,
+      });
+    });
+  }
+  return out;
+}
+
+const StackedBarsCard: React.FC<{
+  pools: FlatPoolEntry[];
+  showRate: boolean;
+}> = ({ pools, showRate }) => {
+  return (
+    <div
+      className="relative flex-1 min-w-0 h-full overflow-hidden rounded-[7px] border border-[#BFD4FA]/[0.20] p-[3px] flex flex-col gap-[2px]"
+      style={{
+        background:
+          "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
+        boxShadow:
+          "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
+      }}
+    >
+      {pools.map(({ key, displayTitle, pool }) => {
+        const rateVal = pool.rateLive ?? 0;
+        const remoteVal = pool.rateRemote ?? 0;
+        const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
+        const isPending = rateVal < 0.005 && Boolean(pool.inFlight);
+        const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
+        const title = shortPoolTitle(displayTitle);
+
+        return (
+          <div
+            key={key}
+            className="relative flex-1 min-h-0 rounded-[3px] overflow-hidden"
+          >
+            <div className="absolute inset-0 pointer-events-none">
+              <FeatheredLiquidLayer pool={pool} />
+            </div>
+            <div
+              className="absolute inset-y-0 left-0 w-[2.5px] pointer-events-none"
+              style={{ backgroundColor: pool.accent }}
+            />
+            <div className="relative z-10 h-full px-[6px] flex items-center justify-between gap-1 leading-none">
+              <span className="inline-flex items-center gap-[3px] min-w-0 truncate text-[9.5px] font-semibold text-[#E8F0FE] text-crisp">
+                {totalCnt > 0 && (
+                  <span className="w-[4px] h-[4px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+                )}
+                <span className="truncate">{title}</span>
+              </span>
+              <span className="inline-flex items-baseline gap-1 shrink-0 tabular-nums leading-none">
+                <span className="text-[10px] font-bold text-white text-crisp">
+                  {fmtPct1(pool.remPct)}
+                </span>
+                {showRate &&
+                  (isPending ? (
+                    <span className="text-[9px] font-bold text-cyan-300 animate-live-dot">
+                      ···
+                    </span>
+                  ) : rateVal >= 0.005 ? (
+                    <span
+                      className={`text-[9px] font-semibold text-crisp ${rateColorClass(
+                        rateVal,
+                        pool.paceRatio
+                      )}`}
+                    >
+                      -{rateVal.toFixed(1)}
+                    </span>
+                  ) : showRemote ? (
+                    <span className="text-[9px] font-semibold text-violet-300 text-crisp">
+                      {remoteVal >= 0.005 ? `☁-${remoteVal.toFixed(1)}` : "☁···"}
+                    </span>
+                  ) : (
+                    <span className="text-[9px] font-medium text-[#B4C2D8] text-crisp">
+                      {fmtResetCompact(pool.hoursUntilReset)}
+                    </span>
+                  ))}
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+const MiniSlimBarsCard: React.FC<{
+  pools: FlatPoolEntry[];
+  showTag: boolean;
+}> = ({ pools, showTag }) => {
+  return (
+    <div
+      className="relative flex-1 min-w-0 h-full overflow-hidden rounded-[6px] border border-[#BFD4FA]/[0.20] p-[2px] flex flex-col gap-[1.5px]"
+      style={{
+        background:
+          "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
+        boxShadow:
+          "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
+      }}
+    >
+      {pools.map(({ key, displayTitle, pool }) => {
+        const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
+        return (
+          <div
+            key={key}
+            className="relative flex-1 min-h-0 rounded-[2.5px] overflow-hidden"
+          >
+            <div className="absolute inset-0 pointer-events-none">
+              <FeatheredLiquidLayer pool={pool} />
+            </div>
+            <div
+              className="absolute inset-y-0 left-0 w-[2.5px] pointer-events-none"
+              style={{ backgroundColor: pool.accent }}
+            />
+            <div className="relative z-10 h-full px-[4px] flex items-center justify-between gap-[2px] leading-none">
+              <span className="inline-flex items-center gap-[2px] min-w-0 truncate">
+                {totalCnt > 0 && (
+                  <span className="w-[3.5px] h-[3.5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+                )}
+                {showTag && (
+                  <span className="text-[8.5px] font-semibold text-[#D6E2F6] truncate text-crisp">
+                    {shortMiniTag(displayTitle)}
+                  </span>
+                )}
+              </span>
+              <span className="text-[9.5px] font-bold tabular-nums text-white leading-none text-crisp shrink-0">
+                {fmtPct0(pool.remPct)}
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+const MiniIconButton: React.FC<{
+  pools: FlatPoolEntry[];
+  totalFlights: number;
+  onlinePeers: number;
+  flyoutOpen: boolean;
+  hasData: boolean;
+}> = ({ pools, totalFlights, onlinePeers, flyoutOpen, hasData }) => {
+  return (
+    <div
+      className={`w-full h-full rounded-[7px] px-[5px] py-[4px] flex flex-col justify-between border transition-colors ${
+        flyoutOpen
+          ? "border-[#60A5FA]/70"
+          : "border-[#BFD4FA]/[0.24] hover:border-[#BFD4FA]/[0.40]"
+      }`}
+      style={{
+        background: flyoutOpen
+          ? "linear-gradient(180deg, rgba(45, 68, 108, 0.94) 0%, rgba(30, 46, 78, 0.95) 100%)"
+          : "linear-gradient(180deg, rgba(48, 62, 88, 0.92) 0%, rgba(34, 44, 66, 0.94) 55%, rgba(26, 35, 54, 0.96) 100%)",
+        boxShadow:
+          "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
+      }}
+    >
+      {!hasData ? (
+        <div className="flex-1 flex items-center justify-center">
+          <span className="w-2 h-2 rounded-full bg-amber-400 animate-live-dot" />
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col justify-center gap-[3px]">
+          {pools.slice(0, 3).map(({ key, pool }) => {
+            const pct =
+              pool.remPct !== null && pool.remPct !== undefined
+                ? Math.max(0, Math.min(100, pool.remPct))
+                : 0;
+            return (
+              <div
+                key={key}
+                className="w-full h-[4px] rounded-full bg-black/45 overflow-hidden"
+              >
+                <div
+                  className="h-full rounded-full transition-[width] duration-150"
+                  style={{
+                    width: `${Math.max(pct > 0 ? 8 : 0, pct)}%`,
+                    background: `linear-gradient(90deg, ${pool.accent} 0%, ${pool.edgeColor} 100%)`,
+                  }}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-[2px] leading-none pt-[2px]">
+        <span className="inline-flex items-center gap-[2px] leading-none">
+          <span
+            className={`text-[9.5px] font-bold tabular-nums leading-none text-crisp ${
+              totalFlights > 0 ? "text-emerald-400" : "text-[#9AA7BF]"
+            }`}
+          >
+            {totalFlights}
+          </span>
+          {onlinePeers > 0 && (
+            <span className="w-[3.5px] h-[3.5px] rounded-full bg-violet-400 shrink-0" />
+          )}
+        </span>
+        <ChevronUp
+          className={`w-2.5 h-2.5 leading-none transition-transform duration-150 ${
+            flyoutOpen ? "rotate-180 text-[#60A5FA]" : "text-[#9CA6BC]"
+          }`}
+        />
+      </div>
+    </div>
+  );
+};
+
 /**
  * 2-Row Ultra-Compact Pool Cell (compact mode — saves ~34% taskbar width, zero title truncation!):
  * - Row 1: Crisp short pool name (GPT / Gemini / Claude) + live dot if active + reset countdown
@@ -123,36 +383,36 @@ const PoolCompactTwoRowCell: React.FC<{
   const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[7px] py-[4px] leading-none">
+    <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[5px] py-[4px] leading-none">
       {/* Row 1: Short Name + Live Dot + Reset */}
       <div className="flex items-center justify-between gap-1 min-w-0">
-        <span className="inline-flex items-center gap-[3.5px] text-[10.5px] leading-[1.15] font-semibold text-[#E6EEFC] truncate text-crisp">
+        <span className="inline-flex items-center gap-[3px] text-[10px] leading-[1.15] font-semibold text-[#E6EEFC] truncate text-crisp">
           {totalCnt > 0 && (
-            <span className="w-[5px] h-[5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
+            <span className="w-[4.5px] h-[4.5px] rounded-full bg-emerald-400 animate-live-dot shrink-0" />
           )}
           <span className="truncate">{title}</span>
         </span>
-        <span className="text-[10px] leading-[1.15] font-medium tabular-nums text-[#B4C2D8] shrink-0 text-crisp">
+        <span className="text-[9.5px] leading-[1.15] font-medium tabular-nums text-[#B4C2D8] shrink-0 text-crisp">
           {fmtResetCompact(pool.hoursUntilReset)}
         </span>
       </div>
 
       {/* Row 2: Hero Quota % + Compact Rate */}
       <div className="flex items-baseline justify-between gap-1 min-w-0 overflow-hidden">
-        <span className="text-[13px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
+        <span className="text-[12.5px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
           {fmtPct2(pool.remPct)}
         </span>
         {isPendingCheckout ? (
-          <span className="text-[11px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
+          <span className="text-[10.5px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
             ···
           </span>
         ) : showRemote && rateVal < 0.005 ? (
-          <span className="text-[10.5px] font-semibold tabular-nums leading-none text-violet-300 truncate text-crisp">
+          <span className="text-[10px] font-semibold tabular-nums leading-none text-violet-300 truncate text-crisp">
             {remoteVal >= 0.005 ? `☁-${remoteVal.toFixed(1)}` : "☁···"}
           </span>
         ) : (
           <span
-            className={`text-[11px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
+            className={`text-[10.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
               rateVal,
               pool.paceRatio
             )}`}
@@ -258,7 +518,7 @@ const PoolThreeRowCell: React.FC<{
   }
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col justify-between px-2 py-[2px] leading-none">
+    <div className="flex-1 min-w-0 h-full flex flex-col justify-between px-[6px] py-[2px] leading-none">
       {/* Row 1: Full Account Name + Calls/Urgent Alert + Reset Countdown */}
       <div className="flex items-center justify-between gap-1 min-w-0">
         <span className="text-[10.5px] leading-[1.18] font-semibold text-[#E6EEFC] truncate text-crisp">
@@ -273,33 +533,31 @@ const PoolThreeRowCell: React.FC<{
       </div>
 
       {/* Row 2 (Hero Row): Large 2-Decimal Quota % + Full-Size Local Rate + Cloud/Peer Rate */}
-      <div className="flex items-baseline justify-between gap-1.5 min-w-0 overflow-hidden">
-        <div className="flex items-baseline gap-[4px] min-w-0 shrink-0">
-          <span className="text-[13.5px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp">
+      <div className="flex items-baseline justify-between gap-1 min-w-0 overflow-hidden">
+        <div className="flex items-baseline gap-[3px] min-w-0">
+          <span className="text-[13px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
             {fmtPct2(pool.remPct)}
           </span>
           {isPendingCheckout ? (
-            <span className="text-[12px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp">
+            <span className="text-[11.5px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
               ···
             </span>
           ) : (
             <span
-              className={`text-[12px] font-semibold tabular-nums tracking-tight leading-none text-crisp ${rateColorClass(
+              className={`text-[11.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
                 rateVal,
                 pool.paceRatio
               )}`}
             >
               {remoteStr || pool.peerInFlight
-                ? rateVal >= 0.005
-                  ? `-${rateVal.toFixed(2)}`
-                  : "0.00"
+                ? fmtCompactRateNum(rateVal)
                 : fmtRate(rateVal)}
             </span>
           )}
         </div>
 
         {(remoteStr || pool.peerInFlight) && (
-          <span className="text-[11px] font-semibold tabular-nums leading-none text-violet-300 shrink-0 truncate text-crisp">
+          <span className="text-[10.5px] font-semibold tabular-nums leading-none text-violet-300 shrink-0 truncate text-crisp">
             {remoteStr || "☁···"}
           </span>
         )}
@@ -387,21 +645,77 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
   onToggleFlyout,
 }) => {
   const { t } = useI18n(config.lang);
-  const detailed = config.mode !== "compact";
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const prevTierRef = useRef<TaskbarVisualTier | null>(null);
+  const [measuredWidth, setMeasuredWidth] = useState<number | null>(() =>
+    typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : null
+  );
+
+  useEffect(() => {
+    const el = rootRef.current;
+    const syncWidth = () => {
+      const w = el?.getBoundingClientRect().width || window.innerWidth || 0;
+      if (w > 0) setMeasuredWidth(w);
+    };
+    syncWidth();
+
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        const w = entry?.contentRect?.width ?? el.getBoundingClientRect().width;
+        if (w > 0) setMeasuredWidth(w);
+      });
+      ro.observe(el);
+    }
+    window.addEventListener("resize", syncWidth);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncWidth);
+    };
+  }, []);
+
+  const effectiveTier = resolveEffectiveTier(
+    config.mode,
+    measuredWidth,
+    prevTierRef.current
+  );
+  prevTierRef.current = effectiveTier;
+
+  if (!effectiveTier) {
+    return null;
+  }
+
   const totalFlights = snapshot.activeFlights.length;
   const onlinePeers = (snapshot.peers ?? []).filter((p) => p.online).length;
   const hasData = snapshot.accounts.length > 0;
+  const flatPools = flattenPools(snapshot.accounts);
+
+  const isNarrow = effectiveTier === "mini" || effectiveTier === "icon";
+  const rightPillWidth =
+    effectiveTier === "mini"
+      ? (measuredWidth ?? 96) < 88
+        ? "w-[16px]"
+        : "w-[20px]"
+      : effectiveTier === "stacked"
+        ? "w-[22px]"
+        : effectiveTier === "compact"
+          ? "w-[24px]"
+          : "w-[26px]";
 
   // Transparent master wrapper when collapsed; zero-border-shift overlay when expanded (0px squeeze!)
   return (
     <div
+      ref={rootRef}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") onToggleFlyout();
       }}
       title={t.clickToExpand}
-      className={`relative w-full h-full flex items-stretch gap-[4px] p-0 border-0 cursor-pointer select-none transition-colors duration-100 ${
+      className={`relative w-full h-full flex items-stretch ${
+        isNarrow ? "gap-[3px]" : "gap-[4px]"
+      } p-0 border-0 cursor-pointer select-none transition-colors duration-100 ${
         flyoutOpen ? "bg-[#121826]/92" : "bg-transparent"
       }`}
     >
@@ -414,59 +728,88 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
           }}
         />
       )}
-      {!hasData ? (
-        <div
-          className="flex-1 h-full rounded-[7px] flex items-center justify-center gap-2 text-[11px] text-[#C6D3EA] border border-[#BFD4FA]/[0.20]"
-          style={{
-            background:
-              "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(30, 40, 60, 0.92) 100%)",
-          }}
-        >
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-live-dot" />
-          <span>{t.connectingBus}</span>
-        </div>
-      ) : (
-        snapshot.accounts.map((acc) => (
-          <AccountBigCard key={acc.id} account={acc} detailed={detailed} modelAliases={config.modelAliases} t={t} />
-        ))
-      )}
 
-      {/* Rightmost Independent Narrow Rounded Big Card (full height, matching frosted slate-glass shell) */}
-      <div
-        className={`w-[26px] shrink-0 h-full rounded-[7px] flex flex-col items-center justify-between py-[4px] border transition-colors ${
-          flyoutOpen
-            ? "border-[#60A5FA]/65"
-            : "border-[#BFD4FA]/[0.20] hover:border-[#BFD4FA]/[0.34]"
-        }`}
-        style={{
-          background: flyoutOpen
-            ? "linear-gradient(180deg, rgba(45, 68, 108, 0.94) 0%, rgba(30, 46, 78, 0.95) 100%)"
-            : "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
-          boxShadow:
-            "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
-        }}
-      >
-        <div className="flex flex-col items-center leading-none">
-          <span
-            className={`text-[11px] font-bold tabular-nums leading-none text-crisp ${
-              totalFlights > 0 ? "text-emerald-400" : "text-[#8B95AA]"
-            }`}
-          >
-            {totalFlights}
-          </span>
-          {onlinePeers > 0 && (
-            <span
-              className="w-[4px] h-[4px] rounded-full bg-violet-400 mt-[2px]"
-              title={`${onlinePeers} 台联动节点在线`}
-            />
-          )}
-        </div>
-        <ChevronUp
-          className={`w-3.5 h-3.5 leading-none transition-transform duration-150 ${
-            flyoutOpen ? "rotate-180 text-[#60A5FA]" : "text-[#9CA6BC]"
-          }`}
+      {effectiveTier === "icon" ? (
+        <MiniIconButton
+          pools={flatPools}
+          totalFlights={totalFlights}
+          onlinePeers={onlinePeers}
+          flyoutOpen={flyoutOpen}
+          hasData={hasData}
         />
-      </div>
+      ) : (
+        <>
+          {!hasData ? (
+            <div
+              className="flex-1 min-w-0 h-full rounded-[7px] flex items-center justify-center gap-1.5 px-1.5 text-[10.5px] text-[#C6D3EA] border border-[#BFD4FA]/[0.20]"
+              style={{
+                background:
+                  "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(30, 40, 60, 0.92) 100%)",
+              }}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-live-dot shrink-0" />
+              {effectiveTier !== "mini" && (
+                <span className="truncate">{t.connectingBus}</span>
+              )}
+            </div>
+          ) : effectiveTier === "mini" ? (
+            <MiniSlimBarsCard pools={flatPools} showTag={(measuredWidth ?? 96) >= 98} />
+          ) : effectiveTier === "stacked" ? (
+            <StackedBarsCard pools={flatPools} showRate={(measuredWidth ?? 184) >= 194} />
+          ) : (
+            snapshot.accounts.map((acc) => (
+              <AccountBigCard
+                key={acc.id}
+                account={acc}
+                detailed={effectiveTier === "detailed"}
+                modelAliases={config.modelAliases}
+                t={t}
+              />
+            ))
+          )}
+
+          {/* Rightmost Independent Narrow Rounded Big Card */}
+          <div
+            className={`${rightPillWidth} shrink-0 h-full rounded-[7px] flex flex-col items-center justify-between py-[4px] border transition-colors ${
+              flyoutOpen
+                ? "border-[#60A5FA]/65"
+                : "border-[#BFD4FA]/[0.20] hover:border-[#BFD4FA]/[0.34]"
+            }`}
+            style={{
+              background: flyoutOpen
+                ? "linear-gradient(180deg, rgba(45, 68, 108, 0.94) 0%, rgba(30, 46, 78, 0.95) 100%)"
+                : "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
+              boxShadow:
+                "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
+            }}
+          >
+            <div className="flex flex-col items-center leading-none">
+              <span
+                className={`${
+                  effectiveTier === "mini" ? "text-[9.5px]" : "text-[11px]"
+                } font-bold tabular-nums leading-none text-crisp ${
+                  totalFlights > 0 ? "text-emerald-400" : "text-[#8B95AA]"
+                }`}
+              >
+                {totalFlights}
+              </span>
+              {onlinePeers > 0 && (
+                <span
+                  className="w-[4px] h-[4px] rounded-full bg-violet-400 mt-[2px]"
+                  title={`${onlinePeers} 台联动节点在线`}
+                />
+              )}
+            </div>
+            <ChevronUp
+              className={`${
+                effectiveTier === "mini" ? "w-2.5 h-2.5" : "w-3.5 h-3.5"
+              } leading-none transition-transform duration-150 ${
+                flyoutOpen ? "rotate-180 text-[#60A5FA]" : "text-[#9CA6BC]"
+              }`}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 };

@@ -4,20 +4,23 @@ import {
   Clock,
   Layers,
   Maximize2,
+  PanelBottomClose,
+  PanelBottomOpen,
   RefreshCw,
   SlidersHorizontal,
 } from "lucide-react";
-import type { QuotaPoolData, TelemetrySnapshot, UserConfig } from "../types";
+import type { QuotaPoolData, TaskbarMaxMode, TelemetrySnapshot, UserConfig } from "../types";
 import { Sparkline } from "./Sparkline";
 import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
 import { useI18n, type I18nDict } from "../i18n";
+import { cycleVisibleBarMode } from "../taskbarLayout";
 
 interface FlyoutPanelProps {
   snapshot: TelemetrySnapshot;
   config: UserConfig;
   onRefresh: () => Promise<void>;
   onOpenDashboard: () => void;
-  onUpdateConfig: (next: UserConfig) => void;
+  onUpdateConfig: (patch: Partial<UserConfig>) => void;
   onHide: () => void;
 }
 
@@ -214,8 +217,18 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
   };
 
   const patchConfig = (partial: Partial<UserConfig>) => {
-    onUpdateConfig({ ...config, ...partial });
+    onUpdateConfig(partial);
   };
+
+  const modeLabels: Record<TaskbarMaxMode, string> = {
+    detailed: t.detailed,
+    compact: t.compact,
+    stacked: t.stacked,
+    mini: t.mini,
+    icon: t.iconOnly,
+    tray: t.trayOnly,
+  };
+  const isTrayOnly = config.mode === "tray";
 
   const isAcrylic = config.material === "acrylic";
   const lastSec = snapshot.fetchedAtMs
@@ -252,12 +265,28 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() =>
-                patchConfig({ mode: config.mode === "detailed" ? "compact" : "detailed" })
-              }
+              onClick={() => patchConfig({ mode: cycleVisibleBarMode(config.mode) })}
+              title={t.maxBarHint}
               className="px-1.5 py-1 text-[10px] font-semibold rounded-[4px] text-[#CBD4E6] hover:text-white bg-white/[0.05] hover:bg-white/[0.10] border border-white/[0.10] cursor-pointer"
             >
-              {config.mode === "detailed" ? t.detailed : t.compact}
+              {modeLabels[config.mode] ?? t.detailed}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => patchConfig({ mode: isTrayOnly ? "detailed" : "tray" })}
+              title={isTrayOnly ? t.restoreBar : t.hideToTray}
+              className={`p-1 rounded-[4px] border cursor-pointer ${
+                isTrayOnly
+                  ? "text-amber-300 bg-amber-500/15 border-amber-400/40 hover:bg-amber-500/25"
+                  : "text-[#A8B2C8] hover:text-white bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.10]"
+              }`}
+            >
+              {isTrayOnly ? (
+                <PanelBottomOpen className="w-3.5 h-3.5" />
+              ) : (
+                <PanelBottomClose className="w-3.5 h-3.5" />
+              )}
             </button>
 
             <button
@@ -308,7 +337,41 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
         {/* Collapsible Inline Settings Drawer */}
         {showSettings && (
           <div className="px-3 py-2.5 border-b border-white/[0.10] bg-[#141925] space-y-2 text-[11px] shrink-0">
-            <div className="flex items-center justify-between gap-2">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#9AA5BC] shrink-0">{t.maxBarState}</span>
+                <span className="text-[9.5px] text-[#6E7B94] truncate">{t.maxBarHint}</span>
+              </div>
+              <div className="flex items-center gap-1 flex-wrap">
+                {(
+                  [
+                    ["detailed", t.detailed],
+                    ["compact", t.compact],
+                    ["stacked", t.stacked],
+                    ["mini", t.mini],
+                    ["icon", t.iconOnly],
+                    ["tray", t.trayOnly],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => patchConfig({ mode: val })}
+                    className={`px-2 py-0.5 rounded-[3px] border cursor-pointer ${
+                      config.mode === val
+                        ? val === "tray"
+                          ? "bg-amber-600 text-white border-amber-400"
+                          : "bg-[#2563EB] text-white border-[#3B82F6]"
+                        : "bg-white/[0.04] text-[#A8B2C8] border-white/[0.10] hover:text-white"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className={`flex items-center justify-between gap-2 ${isTrayOnly ? "opacity-55" : ""}`}>
               <span className="text-[#9AA5BC]">{t.placement}</span>
               <div className="flex items-center gap-1">
                 {(
