@@ -1,8 +1,8 @@
 mod config;
 mod ipc_client;
+mod taskbar_host;
 mod telemetry;
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,10 +14,6 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_deskband11lib::{
-    taskbar_window_builder, HostEvent, TaskbarContentHostOptions, TaskbarContentPlacement,
-    TaskbarWindowController, TaskbarWindowHandle,
-};
 use telemetry::{CachedExtras, HistoryBundle, TelemetrySnapshot};
 
 const FLYOUT_HEIGHT_DETAILED: f64 = 368.0;
@@ -25,18 +21,13 @@ const FLYOUT_HEIGHT_COMPACT: f64 = 376.0;
 const TRAY_ID: &str = "main-tray";
 const WIN_TOOLTIP_MAX_UTF16: usize = 124;
 
-thread_local! {
-    static ACTIVE_BAR_HANDLE: RefCell<Option<TaskbarWindowHandle<tauri::Wry>>> = const { RefCell::new(None) };
-    static BAR_SEQ: RefCell<u64> = const { RefCell::new(0) };
-}
-
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct WinRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
 }
 
 #[repr(C)]
@@ -113,15 +104,14 @@ extern "system" {
     fn GetDoubleClickTime() -> u32;
 }
 
-static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+pub(crate) static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static BAR_GEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_APP: OnceLock<AppHandle> = OnceLock::new();
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_DESIRED: AtomicBool = AtomicBool::new(false);
 static HOOK_LIFECYCLE_LOCK: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
-static LAYOUT_REV: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAYOUT_REV: AtomicU64 = AtomicU64::new(0);
 static MATERIAL_REV: AtomicU64 = AtomicU64::new(0);
 static PEER_MODE_REV: AtomicU64 = AtomicU64::new(0);
 static MENU_REV: AtomicU64 = AtomicU64::new(0);
@@ -142,7 +132,7 @@ fn system_double_click_ms() -> u64 {
 }
 
 #[cfg(windows)]
-fn sync_bar_hit_rect(win: &WebviewWindow) {
+pub(crate) fn sync_bar_hit_rect(win: &WebviewWindow) {
     if let Ok(hwnd) = win.hwnd() {
         BAR_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     }
@@ -211,8 +201,9 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam:
     const WM_LBUTTONUP: usize = 0x0202;
     if code >= 0 && wparam == WM_LBUTTONUP && lparam != 0 {
         let info = &*(lparam as *const MsllHookStruct);
-        let target_hwnd = BAR_HWND.load(Ordering::Relaxed);
+        let target_hwnd = BAR_HWND.load(Ordering::Acquire);
         let tray_hwnd = TRAY_HWND.load(Ordering::Relaxed);
+        let (click_gen, click_epoch) = taskbar_host::current_click_token();
         if target_hwnd != 0 {
             let mut rect = WinRect::default();
             if GetWindowRect(target_hwnd, &mut rect) != 0
@@ -240,7 +231,13 @@ unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam:
                     if let Some(app) = HOOK_APP.get() {
                         let app_c = app.clone();
                         let _ = app.run_on_main_thread(move || {
-                            do_toggle_flyout_with_anchor(&app_c, None);
+                            if taskbar_host::is_click_token_valid(
+                                target_hwnd,
+                                click_gen,
+                                click_epoch,
+                            ) {
+                                do_toggle_flyout_with_anchor(&app_c, None);
+                            }
                         });
                     }
                 }
@@ -366,42 +363,14 @@ fn get_window_screen_rect(_win: &WebviewWindow) -> Option<WinRect> {
 }
 
 #[cfg(windows)]
-fn notify_webview_position(win: &WebviewWindow) {
+pub(crate) fn notify_webview_position(win: &WebviewWindow) {
     let _ = win.with_webview(|wv| unsafe {
         let _ = wv.controller().NotifyParentWindowPositionChanged();
     });
 }
 
 #[cfg(not(windows))]
-fn notify_webview_position(_win: &WebviewWindow) {}
-
-#[cfg(windows)]
-fn set_window_cloaked(win: &WebviewWindow, cloaked: bool) {
-    if let Ok(hwnd) = win.hwnd() {
-        let h = hwnd.0 as isize;
-        unsafe {
-            // DWMWA_TRANSITIONS_FORCEDISABLED = 3 -> 1 (disable show/hide/reparent animations)
-            let disable_transitions: u32 = 1;
-            DwmSetWindowAttribute(
-                h,
-                3,
-                (&disable_transitions as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            // DWMWA_CLOAK = 13 -> 1 keeps HWND WS_VISIBLE for WebView2 init while 100% invisible on screen!
-            let val: u32 = if cloaked { 1 } else { 0 };
-            DwmSetWindowAttribute(
-                h,
-                13,
-                (&val as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn set_window_cloaked(_win: &WebviewWindow, _cloaked: bool) {}
+pub(crate) fn notify_webview_position(_win: &WebviewWindow) {}
 
 #[cfg(windows)]
 fn style_sharp_win11_flyout(win: &WebviewWindow) {
@@ -515,13 +484,14 @@ impl TrayClickState {
     }
 }
 
-struct AppState {
+pub(crate) struct AppState {
     latest: Arc<Mutex<TelemetrySnapshot>>,
     extras: Arc<Mutex<CachedExtras>>,
     config: Arc<Mutex<UserConfig>>,
     config_apply_lock: Mutex<()>,
     config_emit_lock: Mutex<()>,
     last_emitted_config_rev: AtomicU64,
+    last_layout_config_rev: AtomicU64,
     config_persist_lock: Mutex<()>,
     last_persisted_config_rev: AtomicU64,
     tray_ipc_lock: Mutex<()>,
@@ -536,16 +506,7 @@ struct AppState {
     tray_click: Mutex<TrayClickState>,
     last_tray_anchor: Mutex<Option<WinRect>>,
     last_tray_tooltip: Mutex<String>,
-    bar_label: Mutex<Option<String>>,
-}
-
-fn placement_from_str(s: &str) -> TaskbarContentPlacement {
-    match s {
-        "left_start" => TaskbarContentPlacement::BeforeStartButton,
-        "left_edge" => TaskbarContentPlacement::LeftEdge,
-        "auto" => TaskbarContentPlacement::Auto,
-        _ => TaskbarContentPlacement::BeforeNotificationArea,
-    }
+    pub(crate) bar_label: Mutex<Option<String>>,
 }
 
 fn emit_flyout_state(app: &AppHandle, open: bool) {
@@ -565,113 +526,24 @@ fn apply_flyout_material(win: &WebviewWindow, mode: &str) {
 }
 
 fn teardown_taskbar_controller(app: &AppHandle, uninstall_hook: bool) {
-    BAR_GEN.fetch_add(1, Ordering::AcqRel);
-    BAR_HWND.store(0, Ordering::Relaxed);
-    if let Ok(mut g) = app.state::<AppState>().bar_label.lock() {
-        *g = None;
-    }
-    ACTIVE_BAR_HANDLE.with(|cell| {
-        if let Some(old) = cell.borrow_mut().take() {
-            if let Some(old_win) = old.window() {
-                set_window_cloaked(&old_win, true);
-            }
-            old.stop();
-        }
-    });
+    taskbar_host::teardown(app);
     if uninstall_hook {
         stop_taskbar_click_hook();
     }
 }
 
-fn sync_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
+fn sync_taskbar_controller(app: &AppHandle, cfg: &UserConfig, expected_layout_rev: u64) {
+    if taskbar_host::is_shutting_down() || LAYOUT_REV.load(Ordering::Acquire) != expected_layout_rev
+    {
+        return;
+    }
     if cfg.is_tray_only() {
         teardown_taskbar_controller(app, true);
+        taskbar_host::mark_layout_rev_committed(expected_layout_rev);
         return;
     }
     start_taskbar_click_hook(app.clone());
-    spawn_taskbar_controller(app, cfg);
-}
-
-fn spawn_taskbar_controller(app: &AppHandle, cfg: &UserConfig) {
-    teardown_taskbar_controller(app, false);
-    let my_gen = BAR_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-
-    let seq = BAR_SEQ.with(|c| {
-        let next = *c.borrow() + 1;
-        *c.borrow_mut() = next;
-        next
-    });
-    let base_label = format!("taskbar-s{seq}");
-    let width = cfg.preferred_bar_width().max(40.0);
-    let placement = placement_from_str(&cfg.placement);
-
-    let handle_for_ev = app.clone();
-    let res = TaskbarWindowController::new(app, base_label, move |app, label| {
-        if BAR_GEN.load(Ordering::Acquire) == my_gen {
-            if let Ok(mut g) = app.state::<AppState>().bar_label.lock() {
-                *g = Some(label.to_string());
-            }
-        }
-        let win = taskbar_window_builder(app, label, WebviewUrl::App("index.html?view=bar".into()))
-            .position(-32000.0, -32000.0)
-            .transparent(true)
-            .build()?;
-        // Disable DWM show/reparent animations without cloaking so WebView2 initializes its surface cleanly.
-        set_window_cloaked(&win, false);
-        #[cfg(windows)]
-        if BAR_GEN.load(Ordering::Acquire) == my_gen {
-            sync_bar_hit_rect(&win);
-        }
-        Ok(win)
-    })
-    .options(TaskbarContentHostOptions {
-        preferred_width: Some(width),
-        preferred_height: Some(64.0),
-        placement: Some(placement),
-        allow_fixed_slot_resize: Some(true),
-        animate_layout_changes: Some(false),
-        track_taskbar_buttons: Some(true),
-        track_notification_area: Some(true),
-        ..Default::default()
-    })
-    .on_event(move |win, ev| match ev {
-        HostEvent::Attached | HostEvent::ContentBoundsChanged { .. } => {
-            if BAR_GEN.load(Ordering::Acquire) != my_gen {
-                return;
-            }
-            notify_webview_position(win);
-            #[cfg(windows)]
-            sync_bar_hit_rect(win);
-            let win_c = win.clone();
-            let app_c = handle_for_ev.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(220));
-                if BAR_GEN.load(Ordering::Acquire) != my_gen {
-                    return;
-                }
-                let _ = app_c.run_on_main_thread(move || {
-                    if BAR_GEN.load(Ordering::Acquire) != my_gen {
-                        return;
-                    }
-                    notify_webview_position(&win_c);
-                    #[cfg(windows)]
-                    sync_bar_hit_rect(&win_c);
-                });
-            });
-        }
-        _ => {}
-    })
-    .start();
-
-    if let Ok(h) = res {
-        if BAR_GEN.load(Ordering::Acquire) == my_gen {
-            ACTIVE_BAR_HANDLE.with(|cell| {
-                *cell.borrow_mut() = Some(h);
-            });
-        } else {
-            h.stop();
-        }
-    }
+    taskbar_host::start_or_replace(app, cfg, expected_layout_rev);
 }
 
 fn is_flyout_visible(flyout: &WebviewWindow) -> bool {
@@ -780,7 +652,7 @@ enum TaskbarEdge {
     Right,
 }
 
-fn rects_intersect(a: WinRect, b: WinRect) -> bool {
+pub(crate) fn rects_intersect(a: WinRect, b: WinRect) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
@@ -1717,15 +1589,43 @@ fn emit_latest_config_and_telemetry(app: &AppHandle) {
         Ok(g) => g,
         Err(_) => return,
     };
-    let target_rev = CONFIG_REV.load(Ordering::Acquire);
-    if st.last_emitted_config_rev.load(Ordering::Acquire) >= target_rev {
+    let prev_emitted_rev = st.last_emitted_config_rev.load(Ordering::Acquire);
+    // Capture config, its exact rev, and layout rev atomically under state.config.lock()
+    // so a concurrent writer cannot advance layout between the filter check and cloning cfg.
+    let (cfg, target_rev, latest_layout_rev, latest_layout_cfg_rev) = {
+        let guard = match st.config.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let c = guard.clone();
+        let cfg_rev = c.rev.max(CONFIG_REV.load(Ordering::Acquire));
+        let l_rev = LAYOUT_REV.load(Ordering::Acquire);
+        let l_cfg_rev = st.last_layout_config_rev.load(Ordering::Acquire);
+        (c, cfg_rev, l_rev, l_cfg_rev)
+    };
+    if prev_emitted_rev >= target_rev {
         return;
     }
-    let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
+    // Exclude retiring taskbar-* WebViews while a layout replacement is still pending OR
+    // any rev in (prev_emitted_rev, target_rev] changed taskbar layout.
+    let skip_taskbar_windows = latest_layout_rev > taskbar_host::committed_layout_rev()
+        || latest_layout_cfg_rev > prev_emitted_rev;
     let snap = st.latest.lock().ok().map(|g| g.clone());
-    let _ = app.emit("config-updated", &cfg);
-    if let Some(s) = snap {
-        let _ = app.emit("telemetry-update", &s);
+    if skip_taskbar_windows {
+        for (lbl, _) in app.webview_windows() {
+            if lbl.starts_with("taskbar-") {
+                continue;
+            }
+            let _ = app.emit_to(&lbl, "config-updated", &cfg);
+            if let Some(ref s) = snap {
+                let _ = app.emit_to(&lbl, "telemetry-update", s);
+            }
+        }
+    } else {
+        let _ = app.emit("config-updated", &cfg);
+        if let Some(s) = snap {
+            let _ = app.emit("telemetry-update", &s);
+        }
     }
     st.last_emitted_config_rev
         .store(target_rev, Ordering::Release);
@@ -1837,6 +1737,7 @@ where
             *guard = next.clone();
 
             let l_rev = if lc {
+                state.last_layout_config_rev.store(rev, Ordering::Release);
                 Some(LAYOUT_REV.fetch_add(1, Ordering::AcqRel) + 1)
             } else {
                 None
@@ -1872,7 +1773,9 @@ where
     if let Some(expected_mat_rev) = material_rev {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if MATERIAL_REV.load(Ordering::Acquire) != expected_mat_rev {
+            if taskbar_host::is_shutting_down()
+                || MATERIAL_REV.load(Ordering::Acquire) != expected_mat_rev
+            {
                 return;
             }
             let latest_mat = app_c
@@ -1890,7 +1793,9 @@ where
     if let Some(expected_layout_rev) = layout_rev {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if LAYOUT_REV.load(Ordering::Acquire) != expected_layout_rev {
+            if taskbar_host::is_shutting_down()
+                || LAYOUT_REV.load(Ordering::Acquire) != expected_layout_rev
+            {
                 return;
             }
             let latest_cfg = app_c
@@ -1902,7 +1807,7 @@ where
             if let Some(fly) = app_c.get_webview_window("flyout") {
                 hide_flyout_win(&app_c, &fly);
             }
-            sync_taskbar_controller(&app_c, &latest_cfg);
+            sync_taskbar_controller(&app_c, &latest_cfg, expected_layout_rev);
         });
     }
 
@@ -1958,8 +1863,12 @@ async fn get_history(state: State<'_, AppState>, hours: f64) -> Result<HistoryBu
 }
 
 #[tauri::command]
-fn get_config(state: State<'_, AppState>) -> UserConfig {
-    state.config.lock().map(|g| g.clone()).unwrap_or_default()
+fn get_config(state: State<'_, AppState>) -> Result<UserConfig, String> {
+    state
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "config state lock poisoned".to_string())
 }
 
 #[tauri::command]
@@ -2054,7 +1963,6 @@ pub fn run() {
     let initial_tip = format_tray_tooltip(&TelemetrySnapshot::empty(None), &initial_cfg);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_deskband11lib::init())
         .manage(AppState {
             latest: shared_latest.clone(),
             extras: shared_extras.clone(),
@@ -2062,6 +1970,7 @@ pub fn run() {
             config_apply_lock: Mutex::new(()),
             config_emit_lock: Mutex::new(()),
             last_emitted_config_rev: AtomicU64::new(0),
+            last_layout_config_rev: AtomicU64::new(0),
             config_persist_lock: Mutex::new(()),
             last_persisted_config_rev: AtomicU64::new(0),
             tray_ipc_lock: Mutex::new(()),
@@ -2135,7 +2044,8 @@ pub fn run() {
             });
 
             // 2. Windows 11 Inline Taskbar Master Card (skipped cleanly when user selected pure tray mode)
-            sync_taskbar_controller(app.handle(), &initial_cfg);
+            let boot_layout_rev = LAYOUT_REV.load(Ordering::Acquire);
+            sync_taskbar_controller(app.handle(), &initial_cfg, boot_layout_rev);
 
             // 3. Enhanced System Tray: dynamic live tooltip, single/double/middle-click gestures, quick settings menu
             let menu = build_tray_menu(app.handle(), &initial_cfg)?;
@@ -2211,6 +2121,8 @@ pub fn run() {
                             });
                         }
                         "quit" => {
+                            taskbar_host::mark_shutting_down();
+                            teardown_taskbar_controller(app, true);
                             flush_config_persist_sync(app);
                             app.exit(0);
                         }
@@ -2427,10 +2339,19 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Quota Bar")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { code: Some(_), .. } | tauri::RunEvent::Exit => {
+                taskbar_host::mark_shutting_down();
+                teardown_taskbar_controller(app, true);
                 flush_config_persist_sync(app);
             }
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                flush_config_persist_sync(app);
+                if taskbar_host::has_active_controller() {
+                    api.prevent_exit();
+                }
+            }
+            _ => {}
         });
 }
 

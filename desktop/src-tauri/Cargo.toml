@@ -19,7 +19,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-deskband11lib = "1.6.2"
+deskband11lib = "1.6.2"
 webview2-com = "0.39"
 window-vibrancy = "0.8.1"
 serde = { version = "1", features = ["derive"] }

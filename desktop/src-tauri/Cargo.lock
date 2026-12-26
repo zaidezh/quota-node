@@ -2263,12 +2263,12 @@ dependencies = [
 name = "quota-bar"
 version = "0.7.1"
 dependencies = [
+ "deskband11lib",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
- "tauri-plugin-deskband11lib",
  "tokio",
  "webview2-com",
  "window-vibrancy",
@@ -3111,18 +3111,6 @@ dependencies = [
  "syn 2.0.119",
  "tauri-codegen",
  "tauri-utils",
-]
-
-[[package]]
-name = "tauri-plugin-deskband11lib"
-version = "1.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b36ae4485d69df1d915d93ad24074370ffe4392273ee50ad57017a24a0dd96b8"
-dependencies = [
- "deskband11lib",
- "log",
- "serde",
- "tauri",
 ]
 
 [[package]]
