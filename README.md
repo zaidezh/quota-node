@@ -43,17 +43,17 @@ flowchart LR
 
 ---
 
-## Download Ready-to-Run Binaries (`v0.7.0`)
+## Download Ready-to-Run Binaries (`v0.8.0`)
 
 Prebuilt binaries are published on **[GitHub Releases](https://github.com/zaidezh/quota-node/releases)**:
 
-- **Windows 11 Desktop Bundle (`quota-node-v0.7.0-windows-x86_64.zip`)**  
+- **Windows 11 Desktop Bundle (`quota-node-v0.8.0-windows-x86_64.zip`)**  
   Includes `quota-node.exe`, `quota-bar.exe`, and `deskband11lib.dll` (keep `deskband11lib.dll` in the same folder as `quota-bar.exe`).
   1. Unzip to any directory.
   2. Start `quota-node.exe` (creates default `node.toml` on first launch; opens **zero** TCP/UDP ports by default, communicating over local Named Pipe `\\.\pipe\quota-node-v1`).
-  3. Start `quota-bar.exe` to dock the inline quota strip on the Windows 11 taskbar and open the 3-tab cockpit dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
-- **Linux Static Headless Daemon (`quota-node-v0.7.0-linux-x86_64-musl`)**  
-  Single `~3.9 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
+  3. Start `quota-bar.exe` to dock the adaptive 6-tier quota strip (`Detailed` / `Compact` / `Stacked` / `Mini` / `Icon` / `Tray Only`) on the Windows 11 taskbar, hover or click the system tray for live status & quick settings, and open the 3-tab cockpit dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
+- **Linux Static Headless Daemon (`quota-node-v0.8.0-linux-x86_64-musl`)**  
+  Single `~4.0 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
 
 ---
 
@@ -64,10 +64,10 @@ Measured on an active 3-node deployment (Windows workstation + Windows laptop + 
 | Metric | Measured Value | Notes |
 | --- | --- | --- |
 | **Daemon RAM (`quota-node`)** | `~21 MB` RSS | Event-driven watchers, 6,000-row RAM cache + WAL |
-| **Taskbar UI RAM (`quota-bar`)** | `~33 MB` RSS | Tauri v2 + native Win32 deskband |
-| **Linux Static Binary** | `3.9 MB` | Stripped LTO `x86_64-unknown-linux-musl` |
+| **Taskbar UI RAM (`quota-bar`)** | `~40 MB` RSS | Tauri v2 + direct zero-flash `deskband11lib` host & system tray |
+| **Linux Static Binary** | `4.0 MB` | Stripped LTO `x86_64-unknown-linux-musl` (`static-pie`) |
 | **Default Listening Ports** | `0` | OS Named Pipe / `0600` Unix Domain Socket only |
-| **Automated Test Suite** | `157` tests | Windows (`149`) + Linux (`150`) + Tauri (`6`) + UI (`2`), incl. `256`-seed Reference Oracle |
+| **Automated Test Suite** | `350` / `310` tests | Windows (`314` node + `18` Tauri + `18` UI) + Linux (`310` node), incl. `256`-seed Reference Oracle & Win32 DeskBand guard tests |
 | **Gemini OOS Validation (188 windows)** | `MAE 0.099%` (`bias +0.039%`) | Honest `drifted` badge when upstream `-1.00%` reservation holds/refunds oscillate |
 | **Unlinked Background CLI Detection** | `2.754%` exact match | Caught 4 unmonitored CLI Opus calls (`34.71% → 31.96%`) to the exact second via official reconciliation |
 
