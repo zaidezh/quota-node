@@ -32,6 +32,8 @@ const WAL_REC_DICT: u8 = 3;
 const WAL_REC_EXACT_ANCHOR: u8 = 4;
 const WAL_REC_CURVE: u8 = 5;
 const WAL_REC_REMOTE_DEBIT: u8 = 6;
+const WAL_REC_RELAY_DEBIT: u8 = 7;
+const WAL_REC_RELAY_UPGRADE: u8 = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CurveRecord {
@@ -42,15 +44,27 @@ pub struct CurveRecord {
     pub stats: crate::fitting::OriginFitStats,
 }
 
-/// Standard IEEE CRC32 (pure Rust, zero external crate dependencies)
+// Reflected IEEE 802.3 polynomial, expanded once at compile time.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc as u8) ^ b) as usize];
     }
     !crc
 }
@@ -67,6 +81,9 @@ pub struct AnchorRecord {
     /// A losing remote reading advances dedup only, even after an older poll is pruned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub floor_only: bool,
+    /// Reconsider only horizon rejections if an incarnation withdraws the watermark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     pub event_ordinal: u64,
     pub ts_sec: f64,
     pub pool: PoolCode,
@@ -269,6 +286,8 @@ pub struct AppendOnlyStore {
     next_ordinal: u64,
     writable: bool,
     curves: Vec<CurveRecord>,
+    // A grant can arrive after its debit was archived or staged for archiving.
+    debit_relay_upgrades: BTreeMap<u64, u8>,
     pub metrics: StorageMetrics,
 }
 
@@ -300,6 +319,7 @@ impl AppendOnlyStore {
             pending_records: 0,
             next_ordinal: 1,
             curves: Vec::new(),
+            debit_relay_upgrades: BTreeMap::new(),
             writable: wal_size == 0 && fs::read_dir(data_dir.join("archive"))?.next().is_none(),
             metrics: StorageMetrics {
                 wal_path: wal_path.to_string_lossy().to_string(),
@@ -329,7 +349,12 @@ impl AppendOnlyStore {
         while !remaining.is_empty() {
             let (body, used) = checked_frame(remaining, false)?
                 .ok_or_else(|| invalid("incomplete replacement WAL"))?;
-            if let Some(event) = parse_body(body, None, &mut dict)
+            if let Some((ord, ttl)) = Self::relay_upgrade(body)? {
+                // The target may be in a published archive outside this WAL.
+                if self.debit_relay_upgrades.get(&ord) != Some(&ttl) {
+                    return Err(invalid("unexpected replacement relay upgrade"));
+                }
+            } else if let Some(event) = parse_body(body, None, &mut dict)
                 .ok_or_else(|| invalid("invalid replacement WAL body"))?
             {
                 insert_event(&mut ordered, event)?;
@@ -400,7 +425,9 @@ impl AppendOnlyStore {
 
     fn encode_debit_body(r: &ColumnarDebitRecord) -> Vec<u8> {
         let mut rec = Vec::with_capacity(40);
-        rec.push(if r.source_version.is_some() {
+        rec.push(if r.source_version.is_some() && r.relay_ttl.is_some() {
+            WAL_REC_RELAY_DEBIT
+        } else if r.source_version.is_some() {
             WAL_REC_REMOTE_DEBIT
         } else {
             WAL_REC_DEBIT
@@ -418,6 +445,9 @@ impl AppendOnlyStore {
         if let Some((inc, seq)) = r.source_version {
             write_uvarint(&mut rec, inc.into());
             write_uvarint(&mut rec, seq);
+            if let Some(ttl) = r.relay_ttl {
+                rec.push(ttl);
+            }
         }
         rec
     }
@@ -450,6 +480,34 @@ impl AppendOnlyStore {
     pub fn stage_debit(&mut self, r: &ColumnarDebitRecord) {
         let body = Self::encode_debit_body(r);
         self.push_framed(&body);
+    }
+
+    fn relay_upgrade_body(ordinal: u64, ttl: u8) -> Vec<u8> {
+        let mut body = vec![WAL_REC_RELAY_UPGRADE, ttl];
+        body.extend_from_slice(&ordinal.to_le_bytes());
+        body
+    }
+
+    fn relay_upgrade(body: &[u8]) -> io::Result<Option<(u64, u8)>> {
+        let [WAL_REC_RELAY_UPGRADE, ttl, bytes @ ..] = body else {
+            return Ok(None);
+        };
+        let ord = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| invalid("invalid relay ordinal"))?,
+        );
+        if ord == 0 || *ttl == 0 {
+            return Err(invalid("invalid relay upgrade"));
+        }
+        Ok(Some((ord, *ttl)))
+    }
+
+    pub fn stage_relay_upgrade(&mut self, ordinal: u64, ttl: u8, debit: bool) {
+        self.push_framed(&Self::relay_upgrade_body(ordinal, ttl));
+        if debit {
+            self.debit_relay_upgrades.insert(ordinal, ttl);
+        }
     }
 
     fn encode_curve_body(curve: &CurveRecord) -> Vec<u8> {
@@ -568,6 +626,7 @@ impl AppendOnlyStore {
         self.metrics.storage_fatal_error = None;
         let mut ordered = BTreeMap::new();
         self.curves.clear();
+        self.debit_relay_upgrades.clear();
         self.metrics.archive_blocks.clear();
         self.metrics.archive_total_compressed_bytes = 0;
         self.metrics.archive_total_raw_est_bytes = 0;
@@ -657,10 +716,32 @@ impl AppendOnlyStore {
             let Some((body, used)) = checked_frame(&buf[pos..], legacy == Some(2))? else {
                 break;
             };
-            if legacy == Some(2) && body.first() == Some(&WAL_REC_REMOTE_DEBIT) {
+            if legacy == Some(2)
+                && matches!(
+                    body.first(),
+                    Some(&WAL_REC_REMOTE_DEBIT | &WAL_REC_RELAY_DEBIT | &WAL_REC_RELAY_UPGRADE)
+                )
+            {
                 return Err(invalid("invalid QWL2 record type"));
             }
-            if let Some(event) = parse_body(body, None, &mut dict)
+            // Merge metadata into the original event before state replay. It
+            // never allocates an ordinal or relaxes duplicate WAL checks.
+            if let Some((ord, ttl)) = Self::relay_upgrade(body)? {
+                match ordered.get_mut(&ord) {
+                    Some(WalEvent::Debit(d) | WalEvent::Archived(d))
+                        if d.source_version.is_some() =>
+                    {
+                        if d.relay_ttl < Some(ttl) {
+                            d.relay_ttl = Some(ttl);
+                            self.debit_relay_upgrades.insert(ord, ttl);
+                        }
+                    }
+                    Some(WalEvent::Anchor(a)) if a.source_version.is_some() => {
+                        a.relay_ttl = a.relay_ttl.max(Some(ttl));
+                    }
+                    _ => return Err(invalid("missing relay upgrade target")),
+                }
+            } else if let Some(event) = parse_body(body, None, &mut dict)
                 .ok_or_else(|| invalid(format!("invalid WAL record at offset {pos}")))?
             {
                 let ord = event.ordinal();
@@ -781,10 +862,20 @@ fn insert_event(events: &mut BTreeMap<u64, WalEvent>, event: WalEvent) -> io::Re
     if ord == 0 {
         return Err(invalid("zero WAL ordinal"));
     }
-    if let Some(existing) = events.get(&ord) {
+    if let Some(existing) = events.get_mut(&ord) {
         match (existing, &event) {
-            (WalEvent::Archived(a), WalEvent::Archived(b) | WalEvent::Debit(b)) if a == b => {
-                return Ok(())
+            (WalEvent::Archived(a), WalEvent::Archived(b) | WalEvent::Debit(b)) => {
+                // A crash after archive publication can leave an older grant
+                // in the WAL. All event data must still match exactly.
+                let mut matching = b.clone();
+                if a.source_version.is_some() {
+                    matching.relay_ttl = a.relay_ttl;
+                }
+                if *a != matching {
+                    return Err(invalid(format!("conflicting event ordinal {ord}")));
+                }
+                a.relay_ttl = a.relay_ttl.max(b.relay_ttl);
+                return Ok(());
             }
             (WalEvent::Debit(_) | WalEvent::Anchor(_) | WalEvent::Curve(_), _) => {
                 return Err(invalid(format!("duplicate WAL ordinal {ord}")))
@@ -844,7 +935,7 @@ fn parse_body(
     };
     let ts_ds = read_svarint(b, &mut p)?;
     let event = match kind {
-        WAL_REC_DEBIT | WAL_REC_REMOTE_DEBIT => {
+        WAL_REC_DEBIT | WAL_REC_REMOTE_DEBIT | WAL_REC_RELAY_DEBIT => {
             let origin_id = read_uvarint(b, &mut p)?.try_into().ok()?;
             let pool = PoolCode::from_u8(*b.get(p)?).ok()?;
             p += 1;
@@ -861,7 +952,7 @@ fn parse_body(
                 return None;
             }
             let equiv_out_tokens = read_uvarint(b, &mut p)?;
-            let source_version = if kind == WAL_REC_REMOTE_DEBIT {
+            let source_version = if kind != WAL_REC_DEBIT {
                 if legacy_ord.is_some() {
                     return None;
                 }
@@ -876,8 +967,16 @@ fn parse_body(
                 dict.node_name(origin_id)?;
                 dict.model_name(model_id)?;
             }
+            let relay_ttl = if kind == WAL_REC_RELAY_DEBIT {
+                let ttl = *b.get(p)?;
+                p += 1;
+                Some(ttl)
+            } else {
+                None
+            };
             WalEvent::Debit(ColumnarDebitRecord {
                 source_version,
+                relay_ttl,
                 event_ordinal,
                 ts_ds,
                 origin_id,
@@ -901,6 +1000,7 @@ fn parse_body(
             WalEvent::Anchor(AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
+                deferred: false,
                 source_version: None,
                 event_ordinal,
                 ts_sec: ts_ds as f64 / 10.0,
@@ -1190,6 +1290,11 @@ impl AppendOnlyStore {
         for r in remaining_debits {
             Self::try_frame_record(&mut new_wal, &Self::encode_debit_body(r))?;
         }
+        // Retained anchors already contain their grants. Immutable debit
+        // blocks may still need an override, even on anchor-only compaction.
+        for (&ord, &ttl) in &self.debit_relay_upgrades {
+            Self::try_frame_record(&mut new_wal, &Self::relay_upgrade_body(ord, ttl))?;
+        }
         let mut infos = Vec::new();
         for (info, staged) in prepared.chunks {
             staged.publish(&self.archive_dir.join(&info.file_name))?;
@@ -1216,6 +1321,16 @@ impl AppendOnlyStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crc32_ieee_known_vectors() {
+        assert_eq!(super::crc32_ieee(b""), 0);
+        assert_eq!(super::crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(
+            super::crc32_ieee(b"The quick brown fox jumps over the lazy dog"),
+            0x414f_a339
+        );
+    }
+
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1239,6 +1354,7 @@ mod tests {
             store.stage_dict_define(true, oid, "NODE-1");
             let o1 = store.alloc_ordinal();
             store.stage_debit(&ColumnarDebitRecord {
+                relay_ttl: None,
                 source_version: None,
                 event_ordinal: o1,
                 ts_ds: 17977910000,
@@ -1273,6 +1389,7 @@ mod tests {
             let o2 = store.alloc_ordinal();
             assert_eq!(o2, 2);
             store.stage_debit(&ColumnarDebitRecord {
+                relay_ttl: None,
                 source_version: None,
                 event_ordinal: o2,
                 ts_ds: 17977910200,
@@ -1312,6 +1429,7 @@ mod tests {
             let a1 = AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
+                deferred: false,
                 source_version: None,
                 event_ordinal: o1,
                 ts_sec: 1797791000.0,
@@ -1329,6 +1447,7 @@ mod tests {
 
             let o2 = store.alloc_ordinal();
             let d1 = ColumnarDebitRecord {
+                relay_ttl: None,
                 source_version: None,
                 event_ordinal: o2,
                 ts_ds: 17977910000,
@@ -1348,6 +1467,7 @@ mod tests {
             let a2 = AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
+                deferred: false,
                 source_version: Some((u32::MAX, u64::MAX)),
                 event_ordinal: o3,
                 ts_sec: 1797791000.0,
@@ -1365,6 +1485,7 @@ mod tests {
 
             let o4 = store.alloc_ordinal();
             let d2 = ColumnarDebitRecord {
+                relay_ttl: None,
                 source_version: None,
                 event_ordinal: o4,
                 ts_ds: 17977910000,
@@ -1492,6 +1613,7 @@ mod tests {
 
     fn debit(event_ordinal: u64) -> ColumnarDebitRecord {
         ColumnarDebitRecord {
+            relay_ttl: None,
             source_version: None,
             event_ordinal,
             ts_ds: 1000,
@@ -1838,6 +1960,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             [41, 42]
         );
+    }
+
+    #[test]
+    fn r17_03_relay_upgrade_survives_archive_publication_before_wal_replacement() {
+        for archived_ttl in [0, 3] {
+            let dir = TestDir::new();
+            let mut store = AppendOnlyStore::open(&dir.0, 0.0, true).unwrap();
+            let mut d = ColumnarDebitRecord {
+                source_version: Some((1, 9)),
+                relay_ttl: Some(0),
+                ..debit(42)
+            };
+            store.stage_dict_define(true, 1, "origin");
+            store.stage_debit(&d);
+            store.stage_relay_upgrade(42, 3, true);
+            store.flush_wal().unwrap();
+            // Compression can snapshot the debit on either side of the upgrade.
+            d.relay_ttl = Some(archived_ttl);
+            fs::write(
+                store.archive_dir.join("batch-42.qblk.zst"),
+                compress_columnar_debits(&[d.clone()], 1).unwrap(),
+            )
+            .unwrap();
+            let mut dict = StringInterner::new();
+            d.relay_ttl = Some(3);
+            for _ in 0..2 {
+                let replay = store.replay_all_ordered(&mut dict).unwrap();
+                assert!(matches!(&replay.events[..], [WalEvent::Archived(a)] if *a == d));
+                store.compact_anchors_only(&dict, &[]).unwrap();
+            }
+        }
     }
 
     #[test]

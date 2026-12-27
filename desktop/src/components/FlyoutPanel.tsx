@@ -14,6 +14,13 @@ import { Sparkline } from "./Sparkline";
 import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
 import { useI18n, type I18nDict } from "../i18n";
 import { cycleVisibleBarMode } from "../taskbarLayout";
+import {
+  CREDITS_PALETTE,
+  fmtCreditsHero,
+  fmtCreditsRate,
+  fmtCreditsRateSummary,
+  isPoolCreditsMode,
+} from "../creditsFormat";
 
 interface FlyoutPanelProps {
   snapshot: TelemetrySnapshot;
@@ -37,17 +44,24 @@ function fmtResetFull(hours: number | null | undefined, t: I18nDict): string {
 }
 
 function fmtPaceBadge(pool: QuotaPoolData, t: I18nDict): { text: string; tone: string } | null {
-  if (pool.paceRatio === null || pool.paceRatio === undefined) return null;
-  const p = pool.paceRatio;
+  const creditsMode = isPoolCreditsMode(pool);
+  const p = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+  if (p === null || p === undefined) return null;
   if (p <= 0.95) {
     return {
       text: `${t.paceLabel} ${p.toFixed(2)}x · ${t.paceSafe}`,
       tone: "text-emerald-300 bg-emerald-500/15 border-emerald-500/30",
     };
   }
-  const eta = pool.etaExhaustHours
-    ? ` · ${t.paceEtaPrefix}${Math.round(pool.etaExhaustHours)}${t.paceEtaSuffix}`
-    : "";
+  const etaHours = creditsMode ? pool.creditsEtaHours : pool.etaExhaustHours;
+  const eta =
+    etaHours && etaHours > 0
+      ? etaHours < 1
+        ? ` · ${t.paceEtaPrefix}${Math.max(1, Math.round(etaHours * 60))}${t.paceEtaSuffix.replace("h", "m")}`
+        : etaHours < 10
+          ? ` · ${t.paceEtaPrefix}${etaHours.toFixed(1)}${t.paceEtaSuffix}`
+          : ` · ${t.paceEtaPrefix}${Math.round(etaHours)}${t.paceEtaSuffix}`
+      : "";
   if (p <= 1.35) {
     return {
       text: `${t.paceLabel} ${p.toFixed(2)}x${eta}`,
@@ -65,19 +79,28 @@ const PoolRow: React.FC<{ pool: QuotaPoolData; withDivider?: boolean; t: I18nDic
   withDivider = false,
   t,
 }) => {
-  const rem =
-    pool.remPct !== null && pool.remPct !== undefined
+  const creditsMode = isPoolCreditsMode(pool);
+  const bgBase = creditsMode ? CREDITS_PALETTE.bgBase : pool.bgBase;
+  const bgFill = creditsMode ? CREDITS_PALETTE.bgFill : pool.bgFill;
+  const edgeColor = creditsMode ? CREDITS_PALETTE.edgeColor : pool.edgeColor;
+  const accent = creditsMode ? CREDITS_PALETTE.accent : pool.accent;
+  const rem = creditsMode
+    ? (pool.credits ?? 0) > 0
+      ? 100
+      : 0
+    : pool.remPct !== null && pool.remPct !== undefined
       ? Math.max(0, Math.min(100, pool.remPct))
       : 0;
   const verdict = fmtPaceBadge(pool, t);
-  const liveRate = pool.rateLive ?? 0;
+  const liveRate = creditsMode ? (pool.creditsRateLive ?? 0) : (pool.rateLive ?? 0);
+  const rateThreshold = creditsMode ? 0.05 : 0.005;
 
   return (
     <div
       className={`relative overflow-hidden p-2.5 ${
         withDivider ? "border-t border-white/[0.10]" : ""
       }`}
-      style={{ backgroundColor: pool.bgBase }}
+      style={{ backgroundColor: bgBase }}
     >
       {/* Subtle feathered left -> right background fill consistent with taskbar bar */}
       <div
@@ -86,8 +109,10 @@ const PoolRow: React.FC<{ pool: QuotaPoolData; withDivider?: boolean; t: I18nDic
           width: `${Math.min(100, rem + 4)}%`,
           background:
             rem >= 98
-              ? `linear-gradient(90deg, ${pool.bgFill} 0%, ${pool.bgFill} 100%)`
-              : `linear-gradient(90deg, ${pool.bgFill} 0%, ${pool.bgFill} calc(100% - 28px), ${pool.edgeColor}30 calc(100% - 10px), transparent 100%)`,
+              ? creditsMode
+                ? `linear-gradient(90deg, ${bgFill}D8 0%, ${bgFill}A8 75%, ${edgeColor}55 100%)`
+                : `linear-gradient(90deg, ${bgFill} 0%, ${bgFill} 100%)`
+              : `linear-gradient(90deg, ${bgFill} 0%, ${bgFill} calc(100% - 28px), ${edgeColor}30 calc(100% - 10px), transparent 100%)`,
           opacity: 0.72,
         }}
       />
@@ -105,15 +130,24 @@ const PoolRow: React.FC<{ pool: QuotaPoolData; withDivider?: boolean; t: I18nDic
             <span className="text-[11.5px] font-semibold text-[#E8EEF8] text-crisp">
               {pool.label}
             </span>
-            <span className="text-[16.5px] font-bold tabular-nums text-white leading-none text-crisp">
-              {pool.remPct !== null && pool.remPct !== undefined
-                ? `${pool.remPct.toFixed(2)}%`
-                : "--.--%"}
+            <span className={`text-[16.5px] font-bold tabular-nums leading-none text-crisp ${creditsMode ? "text-amber-200" : "text-white"}`}>
+              {creditsMode
+                ? fmtCreditsHero(pool.credits)
+                : pool.remPct !== null && pool.remPct !== undefined
+                  ? `${pool.remPct.toFixed(2)}%`
+                  : "--.--%"}
             </span>
-            {pool.subIntPct !== null && pool.subIntPct !== undefined && (
-              <span className="text-[9.5px] tabular-nums text-[#B4C0D6] bg-black/30 px-1 py-0.5 rounded-[3px] border border-white/[0.08]">
-                {t.serverShort} {pool.subIntPct.toFixed(0)}%
+            {creditsMode ? (
+              <span className="text-[9.5px] tabular-nums text-amber-200 bg-amber-500/15 px-1 py-0.5 rounded-[3px] border border-amber-400/30">
+                {t.weeklyExhausted}
               </span>
+            ) : (
+              pool.subIntPct !== null &&
+              pool.subIntPct !== undefined && (
+                <span className="text-[9.5px] tabular-nums text-[#B4C0D6] bg-black/30 px-1 py-0.5 rounded-[3px] border border-white/[0.08]">
+                  {t.serverShort} {pool.subIntPct.toFixed(0)}%
+                </span>
+              )
             )}
             {pool.window5hPct !== null && pool.window5hPct !== undefined && (
               <span className="text-[9.5px] tabular-nums text-cyan-200 bg-cyan-500/15 px-1 py-0.5 rounded-[3px] border border-cyan-400/25">
@@ -131,38 +165,65 @@ const PoolRow: React.FC<{ pool: QuotaPoolData; withDivider?: boolean; t: I18nDic
 
           <div className="flex items-center gap-2 mt-1.5 text-[10px] tabular-nums text-[#C4CFE2] text-crisp flex-wrap">
             <span>
-              {t.localLabel}{" "}
-              {liveRate >= 0.005 ? (
-                <strong className="font-semibold text-cyan-200">
-                  -{liveRate.toFixed(2)}%/h
+              {creditsMode ? t.creditsBurnLabel : t.localLabel}{" "}
+              {liveRate >= rateThreshold ? (
+                <strong className={`font-semibold ${creditsMode ? "text-amber-200" : "text-cyan-200"}`}>
+                  {creditsMode ? fmtCreditsRate(liveRate, true) : `-${liveRate.toFixed(2)}%/h`}
                 </strong>
-              ) : pool.inFlight ? (
+              ) : pool.inFlight || (creditsMode && pool.peerInFlight) ? (
                 <strong className="font-semibold text-cyan-300 animate-live-dot">
                   {t.pendingCheckout}
                 </strong>
               ) : (
-                <strong className="font-semibold text-white">0.00%/h</strong>
+                <strong className="font-semibold text-white">
+                  {creditsMode ? "0cr/h" : "0.00%/h"}
+                </strong>
               )}
             </span>
-            {((pool.rateRemote ?? 0) >= 0.005 || pool.peerInFlight) && (
-              <span className="text-violet-300">
-                {t.remoteLabel}{" "}
-                <strong className="font-semibold">
-                  {(pool.rateRemote ?? 0) >= 0.005
-                    ? `☁-${(pool.rateRemote ?? 0).toFixed(2)}%/h`
-                    : "☁···"}
-                </strong>
-              </span>
+            {creditsMode ? (
+              pool.peerInFlight && (
+                <span className="text-violet-300">
+                  {t.remoteLabel} <strong className="font-semibold">☁</strong>
+                </span>
+              )
+            ) : (
+              ((pool.rateRemote ?? 0) >= 0.005 || pool.peerInFlight) && (
+                <span className="text-violet-300">
+                  {t.remoteLabel}{" "}
+                  <strong className="font-semibold">
+                    {(pool.rateRemote ?? 0) >= 0.005
+                      ? `☁-${(pool.rateRemote ?? 0).toFixed(2)}%/h`
+                      : "☁···"}
+                  </strong>
+                </span>
+              )
             )}
-            {pool.rate1h !== null && pool.rate1h !== undefined && (
-              <span>
-                1h <strong className="text-[#E6ECF8]">{pool.rate1h.toFixed(2)}</strong>
-              </span>
-            )}
-            {pool.rate6h !== null && pool.rate6h !== undefined && (
-              <span>
-                6h <strong className="text-[#E6ECF8]">{pool.rate6h.toFixed(2)}</strong>
-              </span>
+            {creditsMode ? (
+              <>
+                {pool.creditsRate1h !== null && pool.creditsRate1h !== undefined && (
+                  <span>
+                    1h <strong className="text-[#E6ECF8]">{fmtCreditsRateSummary(pool.creditsRate1h)}</strong>
+                  </span>
+                )}
+                {pool.creditsRate6h !== null && pool.creditsRate6h !== undefined && (
+                  <span>
+                    6h <strong className="text-[#E6ECF8]">{fmtCreditsRateSummary(pool.creditsRate6h)}</strong>
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                {pool.rate1h !== null && pool.rate1h !== undefined && (
+                  <span>
+                    1h <strong className="text-[#E6ECF8]">{pool.rate1h.toFixed(2)}</strong>
+                  </span>
+                )}
+                {pool.rate6h !== null && pool.rate6h !== undefined && (
+                  <span>
+                    6h <strong className="text-[#E6ECF8]">{pool.rate6h.toFixed(2)}</strong>
+                  </span>
+                )}
+              </>
             )}
             <span className="inline-flex items-center gap-1 text-[#AEBBD2]">
               <Clock className="w-2.5 h-2.5 opacity-80" />
@@ -171,7 +232,7 @@ const PoolRow: React.FC<{ pool: QuotaPoolData; withDivider?: boolean; t: I18nDic
           </div>
         </div>
 
-        <Sparkline points={pool.sparkline} color={pool.accent} width={76} height={26} />
+        <Sparkline points={pool.sparkline} color={accent} width={76} height={26} />
       </div>
     </div>
   );
@@ -571,7 +632,7 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
                 <div className="flex items-center gap-2 text-[10px] tabular-nums text-[#9BA6BD] shrink-0">
                   {acc.calls1h > 0 && <span>1h {acc.calls1h}{t.callsUnit}</span>}
                   {acc.credits !== null && acc.credits !== undefined && (
-                    <span>Cr {Math.round(acc.credits)}</span>
+                    <span>{fmtCreditsHero(acc.credits)}</span>
                   )}
                 </div>
               </div>

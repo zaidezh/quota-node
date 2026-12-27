@@ -19,7 +19,7 @@ use telemetry::{CachedExtras, HistoryBundle, TelemetrySnapshot};
 const FLYOUT_HEIGHT_DETAILED: f64 = 368.0;
 const FLYOUT_HEIGHT_COMPACT: f64 = 376.0;
 const TRAY_ID: &str = "main-tray";
-const WIN_TOOLTIP_MAX_UTF16: usize = 124;
+const WIN_TOOLTIP_MAX_UTF16: usize = 127;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,9 +662,9 @@ fn usable_area_and_edge(
     taskbar_rect: Option<WinRect>,
 ) -> (WinRect, TaskbarEdge) {
     let mut usable = work_area;
-    if let Some(tb) = taskbar_rect.filter(|r| {
-        r.right > r.left && r.bottom > r.top && rects_intersect(*r, monitor_rect)
-    }) {
+    if let Some(tb) = taskbar_rect
+        .filter(|r| r.right > r.left && r.bottom > r.top && rects_intersect(*r, monitor_rect))
+    {
         let tb_w = tb.right - tb.left;
         let tb_h = tb.bottom - tb.top;
         let mon_mid_x = monitor_rect.left + (monitor_rect.right - monitor_rect.left) / 2;
@@ -1150,6 +1150,23 @@ fn format_tray_tooltip(snapshot: &TelemetrySnapshot, cfg: &UserConfig) -> String
                 "Claude"
             };
             let name = shorten_tooltip_name(raw_name, 5);
+            if pool.uses_credits() {
+                let balance = match pool.credits.filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(v) if v >= 100.0 => format!("{}cr", v.round() as u64),
+                    Some(v) if v >= 10.0 => format!("{:.1}cr", (v * 10.0).round() / 10.0),
+                    Some(v) => format!("{:.2}cr", (v * 100.0).round() / 100.0),
+                    None => "--cr".to_string(),
+                };
+                let tail = match pool.credits_rate_live.filter(|r| r.is_finite()) {
+                    Some(r) if r >= 10_000.0 => format!(" -{:.1}kcr/h", (r / 100.0).round() / 10.0),
+                    Some(r) if r >= 10.0 => format!(" -{}cr/h", r.round() as u64),
+                    Some(r) if r >= 0.05 => format!(" -{:.1}cr/h", (r * 10.0).round() / 10.0),
+                    _ if pool.in_flight || pool.peer_in_flight => " ···".to_string(),
+                    _ => fmt_reset_brief(pool.hours_until_reset),
+                };
+                lines.push(format!("{name} {balance}{tail}"));
+                continue;
+            }
             let pct = match pool.rem_pct {
                 Some(v) if v.is_finite() => format!("{v:.1}%"),
                 _ => "--%".to_string(),
@@ -1400,10 +1417,38 @@ fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<taur
     )?;
 
     // Submenu: Refresh Tick
-    let t_1 = CheckMenuItem::with_id(app, "tick_1", "1s", true, cfg.refresh_sec == 1, None::<&str>)?;
-    let t_2 = CheckMenuItem::with_id(app, "tick_2", "2s", true, cfg.refresh_sec == 2, None::<&str>)?;
-    let t_5 = CheckMenuItem::with_id(app, "tick_5", "5s", true, cfg.refresh_sec == 5, None::<&str>)?;
-    let t_10 = CheckMenuItem::with_id(app, "tick_10", "10s", true, cfg.refresh_sec == 10, None::<&str>)?;
+    let t_1 = CheckMenuItem::with_id(
+        app,
+        "tick_1",
+        "1s",
+        true,
+        cfg.refresh_sec == 1,
+        None::<&str>,
+    )?;
+    let t_2 = CheckMenuItem::with_id(
+        app,
+        "tick_2",
+        "2s",
+        true,
+        cfg.refresh_sec == 2,
+        None::<&str>,
+    )?;
+    let t_5 = CheckMenuItem::with_id(
+        app,
+        "tick_5",
+        "5s",
+        true,
+        cfg.refresh_sec == 5,
+        None::<&str>,
+    )?;
+    let t_10 = CheckMenuItem::with_id(
+        app,
+        "tick_10",
+        "10s",
+        true,
+        cfg.refresh_sec == 10,
+        None::<&str>,
+    )?;
     let custom_tick_item = if !matches!(cfg.refresh_sec, 1 | 2 | 5 | 10) {
         let lbl = if en {
             format!("Custom ({}s)", cfg.refresh_sec)
@@ -1466,7 +1511,11 @@ fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<taur
     let s_low = CheckMenuItem::with_id(
         app,
         "sync_low_bw",
-        if en { "Low-BW (Default)" } else { "低流量（默认）" },
+        if en {
+            "Low-BW (Default)"
+        } else {
+            "低流量（默认）"
+        },
         true,
         cfg.peer_sync_mode == "low_bw",
         None::<&str>,
@@ -1495,8 +1544,16 @@ fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<taur
     )?;
 
     // Submenu: Language
-    let l_zh = CheckMenuItem::with_id(app, "lang_zh", "中文", true, cfg.lang != "en", None::<&str>)?;
-    let l_en = CheckMenuItem::with_id(app, "lang_en", "English", true, cfg.lang == "en", None::<&str>)?;
+    let l_zh =
+        CheckMenuItem::with_id(app, "lang_zh", "中文", true, cfg.lang != "en", None::<&str>)?;
+    let l_en = CheckMenuItem::with_id(
+        app,
+        "lang_en",
+        "English",
+        true,
+        cfg.lang == "en",
+        None::<&str>,
+    )?;
     let sub_lang = Submenu::with_items(
         app,
         if en { "Language" } else { "界面语言" },
@@ -1508,7 +1565,11 @@ fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<taur
     let i_quit = MenuItem::with_id(
         app,
         "quit",
-        if en { "Quit Quota Bar" } else { "退出 Quota Bar" },
+        if en {
+            "Quit Quota Bar"
+        } else {
+            "退出 Quota Bar"
+        },
         true,
         None::<&str>,
     )?;
@@ -1516,8 +1577,23 @@ fn build_tray_menu(app: &AppHandle, cfg: &UserConfig) -> tauri::Result<Menu<taur
     Menu::with_items(
         app,
         &[
-            &i_toggle, &i_dash, &i_refresh, &sep1, &m_detailed, &m_compact, &m_stacked, &m_mini,
-            &m_icon, &m_tray, &sep2, &sub_pos, &sub_tick, &sub_mat, &sub_sync, &sub_lang, &sep3,
+            &i_toggle,
+            &i_dash,
+            &i_refresh,
+            &sep1,
+            &m_detailed,
+            &m_compact,
+            &m_stacked,
+            &m_mini,
+            &m_icon,
+            &m_tray,
+            &sep2,
+            &sub_pos,
+            &sub_tick,
+            &sub_mat,
+            &sub_sync,
+            &sub_lang,
+            &sep3,
             &i_quit,
         ],
     )
@@ -1539,7 +1615,8 @@ fn schedule_tray_menu_sync(app: &AppHandle) {
         let cfg = st.config.lock().map(|g| g.clone()).unwrap_or_default();
         if let (Some(tray), Ok(menu)) = (app_c.tray_by_id(TRAY_ID), build_tray_menu(&app_c, &cfg)) {
             if tray.set_menu(Some(menu)).is_ok() {
-                st.last_applied_menu_rev.store(target_rev, Ordering::Release);
+                st.last_applied_menu_rev
+                    .store(target_rev, Ordering::Release);
             }
         }
     });
@@ -2059,11 +2136,8 @@ pub fn run() {
                         "toggle" => {
                             let explicit = {
                                 let st = app.state::<AppState>();
-                                let tray_only = st
-                                    .config
-                                    .lock()
-                                    .map(|g| g.is_tray_only())
-                                    .unwrap_or(false);
+                                let tray_only =
+                                    st.config.lock().map(|g| g.is_tray_only()).unwrap_or(false);
                                 if tray_only {
                                     st.last_tray_anchor
                                         .lock()
@@ -2078,12 +2152,8 @@ pub fn run() {
                         }
                         "open_dash" => do_open_dashboard(app),
                         "refresh" => trigger_tray_refresh(app),
-                        "mode_detailed"
-                        | "mode_compact"
-                        | "mode_stacked"
-                        | "mode_mini"
-                        | "mode_icon"
-                        | "mode_tray" => {
+                        "mode_detailed" | "mode_compact" | "mode_stacked" | "mode_mini"
+                        | "mode_icon" | "mode_tray" => {
                             let next_mode = id.trim_start_matches("mode_").to_string();
                             let _ = mutate_config(app, move |cfg| {
                                 cfg.mode = next_mode;
@@ -2345,7 +2415,9 @@ pub fn run() {
                 teardown_taskbar_controller(app, true);
                 flush_config_persist_sync(app);
             }
-            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => {
                 flush_config_persist_sync(app);
                 if taskbar_host::has_active_controller() {
                     api.prevent_exit();
@@ -2377,6 +2449,7 @@ mod tests {
             edge_color: "#60a5fa".to_string(),
             accent: "#60a5fa".to_string(),
             rem_pct,
+            state_rev: None,
             last_anchor_ts: None,
             last_anchor_rem_pct: None,
             est_uncertainty_pct: None,
@@ -2390,11 +2463,20 @@ mod tests {
             active_models: vec![],
             calls_1h: 0,
             credits: None,
+            credits_mode: Some(false),
+            credits_rate_live: None,
+            credits_rate_sustained: None,
+            credits_rate_1h: None,
+            credits_rate_6h: None,
+            credits_rate_24h: None,
+            credits_eta_hours: None,
+            credits_pace_ratio: None,
             alert_tag: None,
             rate_live,
             rate_remote,
             rate_peer: None,
             rate_cloud: None,
+            rate_sustained: None,
             rate_1h: None,
             rate_6h: None,
             rate_24h: None,
@@ -2411,6 +2493,8 @@ mod tests {
     fn tray_tooltip_formats_live_summary_within_windows_utf16_limit() {
         let cfg = UserConfig::default();
         let snap = TelemetrySnapshot {
+            daemon_gen: None,
+            pace_window_sec: None,
             source: "live_mem".to_string(),
             transport: Some("IPC".to_string()),
             fetched_at_ms: 1,
@@ -2439,7 +2523,14 @@ mod tests {
                     calls_6h: 10,
                     credits: None,
                     alert_tag: None,
-                    pools: vec![make_pool("codex", "Codex", Some(65.43), Some(1.25), None, Some(120.0))],
+                    pools: vec![make_pool(
+                        "codex",
+                        "Codex",
+                        Some(65.43),
+                        Some(1.25),
+                        None,
+                        Some(120.0),
+                    )],
                 },
                 AccountCardData {
                     id: "google".to_string(),
@@ -2452,8 +2543,22 @@ mod tests {
                     credits: None,
                     alert_tag: None,
                     pools: vec![
-                        make_pool("gemini", "Gemini", Some(81.20), Some(0.0), Some(0.85), Some(96.0)),
-                        make_pool("claude", "Claude", Some(96.80), Some(0.0), None, Some(144.0)),
+                        make_pool(
+                            "gemini",
+                            "Gemini",
+                            Some(81.20),
+                            Some(0.0),
+                            Some(0.85),
+                            Some(96.0),
+                        ),
+                        make_pool(
+                            "claude",
+                            "Claude",
+                            Some(96.80),
+                            Some(0.0),
+                            None,
+                            Some(144.0),
+                        ),
                     ],
                 },
             ],
@@ -2477,13 +2582,82 @@ mod tests {
         assert!(tip.contains("GEM 81.2% ☁-0.8") || tip.contains("GEM 81.2% ☁-0.9"));
         assert!(tip.contains("CLD 96.8% (6d0h)"));
 
-        // Long custom names must still clamp strictly under 124 UTF-16 units
+        // Long custom names must still fit the Windows UTF-16 limit.
         let mut long_snap = snap.clone();
         long_snap.accounts[0].name = "超长自定义测试账号名称一二三四五六七八九十".to_string();
         long_snap.accounts[1].name = "另一个极长的自定义名称测试测试测试".to_string();
         long_snap.accounts[1].pools[1].label = "第三个非常非常长的名称测试测试测试".to_string();
         let long_tip = format_tray_tooltip(&long_snap, &cfg);
         assert!(long_tip.encode_utf16().count() <= WIN_TOOLTIP_MAX_UTF16);
+    }
+
+    fn tray_credits_snapshot() -> TelemetrySnapshot {
+        let mut snap = TelemetrySnapshot::empty(None);
+        let mut pool = make_pool("codex", "Codex", Some(0.), Some(1.), None, Some(120.));
+        pool.credits_mode = Some(true);
+        snap.accounts.push(AccountCardData {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            active_count: 0,
+            active_model: None,
+            active_models: vec![],
+            calls_1h: 0,
+            calls_6h: 0,
+            credits: None,
+            alert_tag: None,
+            pools: vec![pool],
+        });
+        snap
+    }
+
+    #[test]
+    fn r25_05_tray_credit_rates_round_half_away_from_zero() {
+        let cfg = UserConfig::default();
+        let mut snap = tray_credits_snapshot();
+        for (rate, expected) in [
+            (100.5, "-101cr/h"),
+            (12.5, "-13cr/h"),
+            (9.45, "-9.5cr/h"),
+            (12450., "-12.5kcr/h"),
+            (10., "-10cr/h"),
+            (10000., "-10.0kcr/h"),
+            (f64::INFINITY, "(5d0h)"),
+        ] {
+            snap.accounts[0].pools[0].credits_rate_live = Some(rate);
+            let tip = format_tray_tooltip(&snap, &cfg);
+            assert!(tip.contains(expected), "{rate}: {tip}");
+        }
+    }
+
+    #[test]
+    fn tray_credits_show_balance_burn_activity_and_reset() {
+        let cfg = UserConfig::default();
+        let mut snap = tray_credits_snapshot();
+        for (balance, rate, active, expected) in [
+            (5331.82, 842., false, "5332cr -842cr/h"),
+            (100.50, 0., false, "101cr"),
+            (10.25, 0., false, "10.3cr"),
+            (1.125, 0., false, "1.13cr"),
+            (0., 0., false, "0.00cr"),
+            (0.04, 0.4, false, "0.04cr -0.4cr/h"),
+            (1.32, 0.05, true, "1.32cr -0.1cr/h"),
+            (1.32, 0.04, true, "1.32cr ···"),
+            (42.5, 0.1, false, "42.5cr -0.1cr/h"),
+            (42.5, 0., true, "42.5cr ···"),
+            (42.5, 0., false, "42.5cr (5d0h)"),
+        ] {
+            let pool = &mut snap.accounts[0].pools[0];
+            pool.credits = Some(balance);
+            pool.credits_rate_live = Some(rate);
+            pool.in_flight = active;
+            let tip = format_tray_tooltip(&snap, &cfg);
+            assert!(tip.contains(expected), "{tip}");
+            assert!(tip.encode_utf16().count() <= 127);
+        }
+        let pool = &mut snap.accounts[0].pools[0];
+        pool.peer_in_flight = true;
+        pool.credits_rate_live = Some(0.04);
+        assert!(format_tray_tooltip(&snap, &cfg).contains("42.5cr ···"));
     }
 
     #[test]
@@ -2500,7 +2674,10 @@ mod tests {
         st.on_left_double_click();
         assert!(!st.should_fire_pending(seq));
         // Even if the 2nd press is held for > 450ms (e.g. 5 seconds), its release is still consumed!
-        assert_eq!(st.on_left_up(false), LeftUpAction::ConsumedDoubleClickRelease);
+        assert_eq!(
+            st.on_left_up(false),
+            LeftUpAction::ConsumedDoubleClickRelease
+        );
 
         // 2. Subsequent single-click works cleanly
         st.on_left_down(false);
@@ -2552,8 +2729,20 @@ mod tests {
             right: 1804,
             bottom: 1068,
         };
-        let r1 = compute_flyout_rect(Some(tray_right), true, mon, wa, Some(tb_bottom), 420, 368, "right");
-        assert_eq!((r1.left, r1.top, r1.right, r1.bottom), (1500, 664, 1920, 1032));
+        let r1 = compute_flyout_rect(
+            Some(tray_right),
+            true,
+            mon,
+            wa,
+            Some(tb_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r1.left, r1.top, r1.right, r1.bottom),
+            (1500, 664, 1920, 1032)
+        );
 
         // 2. Tray icon closer to center -> centered directly over icon, flush above taskbar
         let tray_mid = WinRect {
@@ -2562,8 +2751,20 @@ mod tests {
             right: 1324,
             bottom: 1068,
         };
-        let r2 = compute_flyout_rect(Some(tray_mid), true, mon, wa, Some(tb_bottom), 420, 368, "right");
-        assert_eq!((r2.left, r2.top, r2.right, r2.bottom), (1102, 664, 1522, 1032));
+        let r2 = compute_flyout_rect(
+            Some(tray_mid),
+            true,
+            mon,
+            wa,
+            Some(tb_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r2.left, r2.top, r2.right, r2.bottom),
+            (1102, 664, 1522, 1032)
+        );
 
         // 3. Tray overflow drawer (^) above bottom taskbar -> keeps horizontal alignment, docks flush at bottom
         let tray_overflow = WinRect {
@@ -2572,8 +2773,20 @@ mod tests {
             right: 1704,
             bottom: 924,
         };
-        let r3 = compute_flyout_rect(Some(tray_overflow), true, mon, wa, Some(tb_bottom), 420, 368, "right");
-        assert_eq!((r3.left, r3.top, r3.right, r3.bottom), (1482, 664, 1902, 1032));
+        let r3 = compute_flyout_rect(
+            Some(tray_overflow),
+            true,
+            mon,
+            wa,
+            Some(tb_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r3.left, r3.top, r3.right, r3.bottom),
+            (1482, 664, 1902, 1032)
+        );
 
         // 4. Compressed narrow DeskBand (75px wide) -> centers flyout over compressed bar
         let squeezed_bar = WinRect {
@@ -2582,8 +2795,20 @@ mod tests {
             right: 1275,
             bottom: 1080,
         };
-        let r4 = compute_flyout_rect(Some(squeezed_bar), false, mon, wa, Some(tb_bottom), 420, 368, "right");
-        assert_eq!((r4.left, r4.top, r4.right, r4.bottom), (1027, 664, 1447, 1032));
+        let r4 = compute_flyout_rect(
+            Some(squeezed_bar),
+            false,
+            mon,
+            wa,
+            Some(tb_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r4.left, r4.top, r4.right, r4.bottom),
+            (1027, 664, 1447, 1032)
+        );
 
         // 5. Wide DeskBand (488px) -> flush left-aligned with DeskBand
         let wide_bar = WinRect {
@@ -2592,53 +2817,195 @@ mod tests {
             right: 1588,
             bottom: 1080,
         };
-        let r5 = compute_flyout_rect(Some(wide_bar), false, mon, wa, Some(tb_bottom), 488, 368, "right");
-        assert_eq!((r5.left, r5.top, r5.right, r5.bottom), (1100, 664, 1588, 1032));
+        let r5 = compute_flyout_rect(
+            Some(wide_bar),
+            false,
+            mon,
+            wa,
+            Some(tb_bottom),
+            488,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r5.left, r5.top, r5.right, r5.bottom),
+            (1100, 664, 1588, 1032)
+        );
 
         // 6. High-DPI compact display (1366x768 @ 200%, 96px taskbar -> work_area height 672, desired fh 736)
         // MUST clamp height to 672 so bottom == 672 (0px taskbar overlap!)
-        let mon_768 = WinRect { left: 0, top: 0, right: 1366, bottom: 768 };
-        let wa_768 = WinRect { left: 0, top: 0, right: 1366, bottom: 672 };
-        let tb_768 = WinRect { left: 0, top: 672, right: 1366, bottom: 768 };
-        let tray_768 = WinRect { left: 1280, top: 700, right: 1312, bottom: 732 };
-        let r6 = compute_flyout_rect(Some(tray_768), true, mon_768, wa_768, Some(tb_768), 840, 736, "right");
+        let mon_768 = WinRect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768,
+        };
+        let wa_768 = WinRect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 672,
+        };
+        let tb_768 = WinRect {
+            left: 0,
+            top: 672,
+            right: 1366,
+            bottom: 768,
+        };
+        let tray_768 = WinRect {
+            left: 1280,
+            top: 700,
+            right: 1312,
+            bottom: 732,
+        };
+        let r6 = compute_flyout_rect(
+            Some(tray_768),
+            true,
+            mon_768,
+            wa_768,
+            Some(tb_768),
+            840,
+            736,
+            "right",
+        );
         assert_eq!(r6.top, 0);
         assert_eq!(r6.bottom, 672);
         assert_eq!(r6.right, 1366);
         assert!(r6.bottom <= tb_768.top);
 
         // 7. Top taskbar + top overflow drawer (interior anchor) -> docks flush BELOW top taskbar (y = 48)!
-        let wa_top = WinRect { left: 0, top: 48, right: 1920, bottom: 1080 };
-        let tb_top = WinRect { left: 0, top: 0, right: 1920, bottom: 48 };
-        let tray_top_overflow = WinRect { left: 1680, top: 120, right: 1704, bottom: 144 };
-        let r7 = compute_flyout_rect(Some(tray_top_overflow), true, mon, wa_top, Some(tb_top), 420, 368, "right");
+        let wa_top = WinRect {
+            left: 0,
+            top: 48,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tb_top = WinRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 48,
+        };
+        let tray_top_overflow = WinRect {
+            left: 1680,
+            top: 120,
+            right: 1704,
+            bottom: 144,
+        };
+        let r7 = compute_flyout_rect(
+            Some(tray_top_overflow),
+            true,
+            mon,
+            wa_top,
+            Some(tb_top),
+            420,
+            368,
+            "right",
+        );
         assert_eq!(r7.top, 48);
         assert_eq!(r7.bottom, 416);
 
         // 8. Revealed auto-hide bottom taskbar (work_area == full monitor, taskbar_rect visible at bottom) -> 0px overlap!
-        let r8 = compute_flyout_rect(Some(tray_mid), true, mon, mon, Some(tb_bottom), 420, 368, "right");
+        let r8 = compute_flyout_rect(
+            Some(tray_mid),
+            true,
+            mon,
+            mon,
+            Some(tb_bottom),
+            420,
+            368,
+            "right",
+        );
         assert_eq!(r8.bottom, 1032);
         assert_eq!(r8.top, 664);
 
         // 9. Right-edge vertical taskbar -> docks flush to left of taskbar
-        let wa_right_tb = WinRect { left: 0, top: 0, right: 1858, bottom: 1080 };
-        let tb_right = WinRect { left: 1858, top: 0, right: 1920, bottom: 1080 };
-        let tray_side = WinRect { left: 1872, top: 960, right: 1896, bottom: 984 };
-        let r9 = compute_flyout_rect(Some(tray_side), true, mon, wa_right_tb, Some(tb_right), 420, 368, "right");
+        let wa_right_tb = WinRect {
+            left: 0,
+            top: 0,
+            right: 1858,
+            bottom: 1080,
+        };
+        let tb_right = WinRect {
+            left: 1858,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let tray_side = WinRect {
+            left: 1872,
+            top: 960,
+            right: 1896,
+            bottom: 984,
+        };
+        let r9 = compute_flyout_rect(
+            Some(tray_side),
+            true,
+            mon,
+            wa_right_tb,
+            Some(tb_right),
+            420,
+            368,
+            "right",
+        );
         assert_eq!(r9.right, 1858);
         assert_eq!(r9.bottom, 1080);
 
         // 10. Secondary monitor shifted right (+1920..+3840) with reduced work area
-        let mon_sec = WinRect { left: 1920, top: 0, right: 3840, bottom: 1080 };
-        let wa_sec = WinRect { left: 1920, top: 0, right: 3840, bottom: 1032 };
-        let tb_sec_bottom = WinRect { left: 1920, top: 1032, right: 3840, bottom: 1080 };
-        let tray_sec = WinRect { left: 3600, top: 1044, right: 3624, bottom: 1068 };
-        let r10 = compute_flyout_rect(Some(tray_sec), true, mon_sec, wa_sec, Some(tb_sec_bottom), 420, 368, "right");
-        assert_eq!((r10.left, r10.top, r10.right, r10.bottom), (3402, 664, 3822, 1032));
+        let mon_sec = WinRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let wa_sec = WinRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+        };
+        let tb_sec_bottom = WinRect {
+            left: 1920,
+            top: 1032,
+            right: 3840,
+            bottom: 1080,
+        };
+        let tray_sec = WinRect {
+            left: 3600,
+            top: 1044,
+            right: 3624,
+            bottom: 1068,
+        };
+        let r10 = compute_flyout_rect(
+            Some(tray_sec),
+            true,
+            mon_sec,
+            wa_sec,
+            Some(tb_sec_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r10.left, r10.top, r10.right, r10.bottom),
+            (3402, 664, 3822, 1032)
+        );
 
         // 11. Secondary monitor with revealed auto-hide secondary taskbar (work_area == full monitor) -> 0px overlap!
-        let r11 = compute_flyout_rect(Some(tray_sec), true, mon_sec, mon_sec, Some(tb_sec_bottom), 420, 368, "right");
-        assert_eq!((r11.left, r11.top, r11.right, r11.bottom), (3402, 664, 3822, 1032));
+        let r11 = compute_flyout_rect(
+            Some(tray_sec),
+            true,
+            mon_sec,
+            mon_sec,
+            Some(tb_sec_bottom),
+            420,
+            368,
+            "right",
+        );
+        assert_eq!(
+            (r11.left, r11.top, r11.right, r11.bottom),
+            (3402, 664, 3822, 1032)
+        );
         assert!(r11.bottom <= tb_sec_bottom.top);
     }
 

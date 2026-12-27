@@ -55,7 +55,11 @@ where
     if response.get("ok") != Some(&Value::Bool(true)) {
         return Err("invalid IPC response".into());
     }
-    check_response(response.get("data").cloned().unwrap_or(Value::Null))
+    let data = match response {
+        Value::Object(mut map) => map.remove("data").unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    check_response(data)
 }
 
 fn check_response(value: Value) -> Result<Value, String> {

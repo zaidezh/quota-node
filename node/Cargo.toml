@@ -1,6 +1,6 @@
 [package]
 name = "quota-node"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zaidezh/quota-node"
@@ -31,6 +31,9 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

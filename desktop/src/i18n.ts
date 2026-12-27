@@ -41,6 +41,8 @@ export interface I18nDict {
   placeLeftEdge: string;
   placeAuto: string;
   refreshTick: string;
+  paceWindowLabel: string;
+  paceWindowHint: string;
   peerProtocol: string;
   modeLowBw: string;
   modeRealtime: string;
@@ -103,6 +105,11 @@ export interface I18nDict {
   yAxisAuto: string;
   yAxisFull: string;
   noChartData: string;
+  creditsAxis: string;
+  weeklyAxis: string;
+  weeklyExhausted: string;
+  creditsBurnLabel: string;
+  exhaustedLabel: string;
   // Topology Tab
   meshTopology: string;
   nodeMatrix: string;
@@ -244,6 +251,8 @@ const ZH: I18nDict = {
   placeLeftEdge: "最左端",
   placeAuto: "自动",
   refreshTick: "周期",
+  paceWindowLabel: "续航/参考线窗(s)",
+  paceWindowHint: "影响卡片配速、续航与图表走势预测线 (30–86400s)",
   peerProtocol: "联动协议",
   modeLowBw: "低流量",
   modeRealtime: "极速",
@@ -299,8 +308,13 @@ const ZH: I18nDict = {
   seriesGemini5h: "Gemini 5h",
   seriesClaude: "Claude 周池",
   yAxisAuto: "Y轴：自适应",
-  yAxisFull: "Y轴：0–100%",
+  yAxisFull: "Y轴：全量程",
   noChartData: "暂无足够历史点",
+  creditsAxis: "余额轴 · cr",
+  weeklyAxis: "周额轴 · %",
+  weeklyExhausted: "周额 0%",
+  creditsBurnLabel: "余额速率",
+  exhaustedLabel: "已耗尽",
   meshTopology: "网格拓扑",
   nodeMatrix: "本机矩阵",
   rolesLabel: "节点角色",
@@ -459,6 +473,8 @@ const EN: I18nDict = {
   placeLeftEdge: "EDGE",
   placeAuto: "AUTO",
   refreshTick: "TICK",
+  paceWindowLabel: "ETA/FORECAST (s)",
+  paceWindowHint: "Controls pace badge, ETA endurance & chart forecast line (30–86400s)",
   peerProtocol: "SYNC",
   modeLowBw: "LOW-BW",
   modeRealtime: "TURBO",
@@ -514,8 +530,13 @@ const EN: I18nDict = {
   seriesGemini5h: "Gemini 5h",
   seriesClaude: "Claude Weekly",
   yAxisAuto: "Y: AUTO",
-  yAxisFull: "Y: 0–100%",
+  yAxisFull: "Y: FULL",
   noChartData: "NO DATA IN WINDOW",
+  creditsAxis: "Credits · cr",
+  weeklyAxis: "Weekly · %",
+  weeklyExhausted: "Weekly 0%",
+  creditsBurnLabel: "CREDITS",
+  exhaustedLabel: "EXHAUSTED",
   meshTopology: "MESH TOPOLOGY",
   nodeMatrix: "NODE MATRIX",
   rolesLabel: "ROLES",

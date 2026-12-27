@@ -43,17 +43,17 @@ flowchart LR
 
 ---
 
-## Download Ready-to-Run Binaries (`v0.8.0`)
+## Download Ready-to-Run Binaries (`v0.8.1`)
 
 Prebuilt binaries are published on **[GitHub Releases](https://github.com/zaidezh/quota-node/releases)**:
 
-- **Windows 11 Desktop Bundle (`quota-node-v0.8.0-windows-x86_64.zip`)**  
+- **Windows 11 Desktop Bundle (`quota-node-v0.8.1-windows-x86_64.zip`)**
   Includes `quota-node.exe`, `quota-bar.exe`, and `deskband11lib.dll` (keep `deskband11lib.dll` in the same folder as `quota-bar.exe`).
   1. Unzip to any directory.
   2. Start `quota-node.exe` (creates default `node.toml` on first launch; opens **zero** TCP/UDP ports by default, communicating over local Named Pipe `\\.\pipe\quota-node-v1`).
   3. Start `quota-bar.exe` to dock the adaptive 6-tier quota strip (`Detailed` / `Compact` / `Stacked` / `Mini` / `Icon` / `Tray Only`) on the Windows 11 taskbar, hover or click the system tray for live status & quick settings, and open the 3-tab cockpit dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
-- **Linux Static Headless Daemon (`quota-node-v0.8.0-linux-x86_64-musl`)**  
-  Single `~4.0 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
+- **Linux Static Headless Daemon (`quota-node-v0.8.1-linux-x86_64-musl`)**
+  Single `~4.3 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
 
 ---
 
@@ -65,9 +65,9 @@ Measured on an active 3-node deployment (Windows workstation + Windows laptop + 
 | --- | --- | --- |
 | **Daemon RAM (`quota-node`)** | `~21 MB` RSS | Event-driven watchers, 6,000-row RAM cache + WAL |
 | **Taskbar UI RAM (`quota-bar`)** | `~40 MB` RSS | Tauri v2 + direct zero-flash `deskband11lib` host & system tray |
-| **Linux Static Binary** | `4.0 MB` | Stripped LTO `x86_64-unknown-linux-musl` (`static-pie`) |
+| **Linux Static Binary** | `4.3 MB` | Stripped LTO `x86_64-unknown-linux-musl` (`static-pie`) |
 | **Default Listening Ports** | `0` | OS Named Pipe / `0600` Unix Domain Socket only |
-| **Automated Test Suite** | `350` / `310` tests | Windows (`314` node + `18` Tauri + `18` UI) + Linux (`310` node), incl. `256`-seed Reference Oracle & Win32 DeskBand guard tests |
+| **Automated Test Suite** | `615` / `549` tests | Windows (`553` node + `30` Tauri + `32` UI) + Linux (`549` node), incl. `256`-seed Reference Oracle & Win32 DeskBand guard tests |
 | **Gemini OOS Validation (188 windows)** | `MAE 0.099%` (`bias +0.039%`) | Honest `drifted` badge when upstream `-1.00%` reservation holds/refunds oscillate |
 | **Unlinked Background CLI Detection** | `2.754%` exact match | Caught 4 unmonitored CLI Opus calls (`34.71% → 31.96%`) to the exact second via official reconciliation |
 
@@ -146,7 +146,7 @@ CLI flags:
 ---
 
 <details>
-<summary><strong>Deep Technical Reference: Protocol (`qwire v2`), Storage (`QWL3` / Columnar v4), Calibration & Upgrade Guide</strong></summary>
+<summary><strong>Deep Technical Reference: Protocol (`qwire v2`), Storage (`QWL3` / Columnar v5), Calibration & Upgrade Guide</strong></summary>
 
 ### Repository Layout
 
@@ -172,8 +172,8 @@ quota-node/
 ### WAL (`QWL3`) & Columnar Zstd-15 Archives
 
 - Exclusive `quota-node.lock` per data directory; dirty WAL flushes via `sync_data()` every 4 seconds and cleanly drains archive staging on shutdown.
-- `QWL3` frames contain little-endian 32-bit length, CRC32 of length, CRC32 of body, and body (up to 4 MiB). Replay orders events by ordinal.
-- Zstd level-15 blocks use Columnar v3/v4, staged, synced, and verified by readback before publishing. Compaction retains all anchors from the latest 14 days and thins older idle poll runs while keeping hourly samples, calibration/debit boundaries, metadata changes, and per-origin version floors.
+- `QWL3` frames contain little-endian 32-bit length, CRC32 of length, CRC32 of body, and body (up to 4 MiB, including WAL record types 7/8 for persisted debit `relay_ttl` and durable TTL upgrades). Replay orders events by ordinal.
+- Zstd level-15 blocks encode Columnar v3 (unversioned), v4 (versioned without relay TTL), or v5 (versioned with persisted debit `relay_ttl`), with a backward-compatible reader across v3/v4/v5; blocks are staged, synced, and verified by readback before publishing. Compaction retains all admitted Codex votes verbatim (guaranteeing lossless arrival-order convergence for rollover and credits state machines across live state, compaction, and restart) while keeping each AGY pool's latest 14 days and thinning older idle Gemini/Claude poll runs, preserving hourly samples, calibration/debit boundaries, metadata changes, and per-origin version floors.
 
 ### Online Calibration & Out-of-Sample Validation
 
@@ -185,7 +185,7 @@ quota-node/
 
 Stop the old daemon and back up the entire data directory before upgrading:
 - `quota-node` validates `QWAL` / `QWL2` before converting to `QWL3` (retaining `wal.qlog.v1.bak` / `wal.qlog.v2.bak`) and quarantines legacy Columnar v2 snapshots as `*.qblk.zst.v2.bak`.
-- Older binaries cannot read `QWL3` or Columnar v4; rolling back requires the pre-upgrade backup.
+- Existing `v0.8.0` binaries can still read Columnar v3/v4 archives, but cannot read newly introduced `QWL3` record types 7/8 or Columnar v5 blocks (written once persisted debit `relay_ttl` metadata is present); rolling back requires the pre-upgrade backup.
 
 </details>
 

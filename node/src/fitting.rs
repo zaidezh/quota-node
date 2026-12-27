@@ -566,6 +566,7 @@ pub fn auto_short_model_name(raw: &str) -> String {
 
 // Only fields written by a calibration window. Step evidence, residuals and
 // peer snapshots can all advance between two readings of the same tick.
+#[derive(Clone)]
 struct ModelCalibration {
     kappa_ubp_per_ktok: i64,
     kappa_weight: u64,
@@ -631,7 +632,7 @@ impl ModelCalibration {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WindowRollback {
     models: Vec<(String, ModelCalibration)>,
     validation: Option<AnchorValidationStats>,

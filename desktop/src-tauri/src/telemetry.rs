@@ -24,6 +24,8 @@ pub struct QuotaPoolData {
     pub edge_color: String,
     pub accent: String,
     pub rem_pct: Option<f64>,
+    #[serde(rename = "stateRev")]
+    pub state_rev: Option<u64>,
     pub last_anchor_ts: Option<f64>,
     pub last_anchor_rem_pct: Option<f64>,
     pub est_uncertainty_pct: Option<f64>,
@@ -37,11 +39,23 @@ pub struct QuotaPoolData {
     pub active_models: Vec<ModelFlightCount>,
     pub calls_1h: u64,
     pub credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits_mode: Option<bool>,
+    pub credits_rate_live: Option<f64>,
+    pub credits_rate_sustained: Option<f64>,
+    pub credits_rate_1h: Option<f64>,
+    pub credits_rate_6h: Option<f64>,
+    pub credits_rate_24h: Option<f64>,
+    pub credits_eta_hours: Option<f64>,
+    pub credits_pace_ratio: Option<f64>,
     pub alert_tag: Option<String>,
     pub rate_live: Option<f64>,
     pub rate_remote: Option<f64>,
     pub rate_peer: Option<f64>,
     pub rate_cloud: Option<f64>,
+    // Older nodes omit the rate, which lets the dashboard use its legacy fallback.
+    #[serde(rename = "rateSustained", skip_serializing_if = "Option::is_none")]
+    pub rate_sustained: Option<f64>,
     pub rate_1h: Option<f64>,
     pub rate_6h: Option<f64>,
     pub rate_24h: Option<f64>,
@@ -51,6 +65,22 @@ pub struct QuotaPoolData {
     pub reset_time: Option<String>,
     pub bp_to_next_step: Option<f64>,
     pub sparkline: Vec<SparkPoint>,
+}
+
+fn effective_credits_mode(mode: Option<bool>, rem_pct: Option<f64>, credits: Option<f64>) -> bool {
+    mode.unwrap_or_else(|| {
+        // Legacy nodes use half-up rounding to four decimal places on the UBP scale.
+        rem_pct.is_some_and(|pct| {
+            let rem_ubp = (pct * 100_000.0).round() as i64;
+            rem_ubp.saturating_add(5) / 10 <= 50
+        }) && credits.is_some_and(|cr| cr > 0.0)
+    })
+}
+
+impl QuotaPoolData {
+    pub fn uses_credits(&self) -> bool {
+        effective_credits_mode(self.credits_mode, self.rem_pct, self.credits)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,6 +136,10 @@ pub struct PeerNodeSummary {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
+    #[serde(rename = "daemonGen")]
+    pub daemon_gen: Option<u64>,
+    #[serde(rename = "paceWindowSec")]
+    pub pace_window_sec: Option<u64>,
     pub source: String, // "live_mem" | "local_file" | "none"
     pub transport: Option<String>,
     pub fetched_at_ms: u64,
@@ -124,6 +158,11 @@ pub struct HistorySeriesPoint {
     pub kind: String,
     pub codex_smooth_pct: Option<f64>,
     pub codex_server_pct: Option<f64>,
+    #[serde(rename = "codexAnchorTs")]
+    pub codex_anchor_ts: Option<f64>,
+    pub codex_credits: Option<f64>,
+    #[serde(rename = "codexCreditsTs")]
+    pub codex_credits_ts: Option<f64>,
     pub gemini_weekly_pct: Option<f64>,
     pub gemini_5h_pct: Option<f64>,
     pub claude_weekly_pct: Option<f64>,
@@ -157,7 +196,15 @@ pub struct BucketDebitEvent {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryBundle {
+    #[serde(rename = "daemonGen")]
+    pub daemon_gen: Option<u64>,
     pub t: f64,
+    #[serde(rename = "codexStateRev")]
+    pub codex_state_rev: Option<u64>,
+    #[serde(rename = "codexCreditsMode")]
+    pub codex_credits_mode: Option<bool>,
+    #[serde(rename = "codexCredits")]
+    pub codex_credits: Option<f64>,
     pub hours: f64,
     pub series: Vec<HistorySeriesPoint>,
     pub recent_debits: Vec<DebitEventItem>,
@@ -172,6 +219,8 @@ pub struct CachedExtras {
 impl TelemetrySnapshot {
     pub fn empty(err: Option<String>) -> Self {
         Self {
+            daemon_gen: None,
+            pace_window_sec: None,
             source: "none".to_string(),
             transport: None,
             fetched_at_ms: now_ms(),
@@ -310,10 +359,7 @@ fn extract_sparkline(
                 continue;
             }
         }
-        raw.push(SparkPoint {
-            t,
-            v: v.clamp(0.0, 100.0),
-        });
+        raw.push(SparkPoint { t, v });
     }
 
     if raw.len() <= 36 {
@@ -479,8 +525,44 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     let cl = root.get("claude_agy");
 
     let codex_eta = as_f64(c.and_then(|x| x.get("eta_exhaust_hours")));
+    let codex_rem_pct = as_f64(c.and_then(|x| x.get("rem_pct")));
+    let codex_credits = as_f64(c.and_then(|x| x.get("credits")));
+    let credits_mode = c
+        .and_then(|x| x.get("credits_mode"))
+        .and_then(Value::as_bool);
+    let codex_credits_mode = effective_credits_mode(credits_mode, codex_rem_pct, codex_credits);
+    let codex_sparkline = extras.sparklines.get(if codex_credits_mode {
+        "codex-gpt-credits"
+    } else {
+        "codex-gpt"
+    });
+    let codex_credits_eta = as_f64(c.and_then(|x| x.get("credits_eta_hours")));
+    let credits_rate_live = as_f64(c.and_then(|x| x.get("credits_rate_live")));
+    let credits_rate_1h = as_f64(c.and_then(|x| x.get("credits_rate_1h")));
+    let credits_rate_6h = as_f64(c.and_then(|x| x.get("credits_rate_6h")));
+    let credits_rate_sustained = match c.and_then(|x| x.get("credits_rate_sustained")) {
+        // An explicit null means the daemon has no sustained estimate.
+        Some(value) => as_f64(Some(value)),
+        None if codex_credits_mode => codex_credits
+            .zip(codex_credits_eta)
+            .filter(|&(_, hours)| hours > 0.)
+            .map(|(balance, hours)| balance / hours)
+            .filter(|rate| rate.is_finite())
+            .or_else(|| {
+                [credits_rate_6h, credits_rate_1h, credits_rate_live]
+                    .into_iter()
+                    .flatten()
+                    .find(|&rate| rate >= 0.1)
+            }),
+        None => None,
+    };
+    let alert_eta = if codex_credits_mode {
+        codex_credits_eta
+    } else {
+        codex_eta
+    };
     let codex_h_reset = as_f64(c.and_then(|x| x.get("hours_until_reset")));
-    let codex_alert = match (codex_eta, codex_h_reset) {
+    let codex_alert = match (alert_eta, codex_h_reset) {
         (Some(eta), Some(hr)) if eta < hr * 0.7 && eta < 48.0 => {
             Some(format!("约{}h尽", eta.round() as i64))
         }
@@ -506,7 +588,6 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     };
 
     let codex_calls_1h = as_u64(c.and_then(|x| x.get("calls_1h")));
-    let codex_credits = as_f64(c.and_then(|x| x.get("credits")));
     let gem_calls_1h = as_u64(g.and_then(|x| x.get("calls_1h")));
     let cl_calls_1h = as_u64(cl.and_then(|x| x.get("calls_1h")));
     let cl_calls_6h = as_u64(cl.and_then(|x| x.get("calls_6h")));
@@ -529,7 +610,8 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             bg_fill: "#254D8A".to_string(),
             edge_color: "#60A5FA".to_string(),
             accent: "#3B82F6".to_string(),
-            rem_pct: as_f64(c.and_then(|x| x.get("rem_pct"))),
+            rem_pct: codex_rem_pct,
+            state_rev: c.and_then(|x| x.get("state_rev")).and_then(Value::as_u64),
             last_anchor_ts: as_f64(c.and_then(|x| x.get("last_anchor_ts"))),
             last_anchor_rem_pct: as_f64(c.and_then(|x| x.get("last_anchor_rem_pct"))),
             est_uncertainty_pct: as_f64(c.and_then(|x| x.get("est_uncertainty_pct"))),
@@ -543,11 +625,20 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             active_models: c_mods,
             calls_1h: codex_calls_1h,
             credits: codex_credits,
+            credits_mode,
+            credits_rate_live,
+            credits_rate_sustained,
+            credits_rate_1h,
+            credits_rate_6h,
+            credits_rate_24h: as_f64(c.and_then(|x| x.get("credits_rate_24h"))),
+            credits_eta_hours: codex_credits_eta,
+            credits_pace_ratio: as_f64(c.and_then(|x| x.get("credits_pace_ratio"))),
             alert_tag: codex_alert,
             rate_live: as_f64(c.and_then(|x| x.get("rate_live"))),
             rate_remote: as_f64(c.and_then(|x| x.get("rate_remote"))),
             rate_peer: as_f64(c.and_then(|x| x.get("rate_peer"))),
             rate_cloud: as_f64(c.and_then(|x| x.get("rate_cloud"))),
+            rate_sustained: as_f64(c.and_then(|x| x.get("rate_sustained"))),
             rate_1h: as_f64(c.and_then(|x| x.get("rate_1h"))),
             rate_6h: as_f64(c.and_then(|x| x.get("rate_6h"))),
             rate_24h: as_f64(c.and_then(|x| x.get("rate_24h"))),
@@ -556,11 +647,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
             hours_until_reset: codex_h_reset,
             reset_time: as_str(c.and_then(|x| x.get("reset_time"))),
             bp_to_next_step: as_f64(c.and_then(|x| x.get("bp_to_next_step"))),
-            sparkline: extras
-                .sparklines
-                .get("codex-gpt")
-                .cloned()
-                .unwrap_or_default(),
+            sparkline: codex_sparkline.cloned().unwrap_or_default(),
         }],
     };
 
@@ -584,6 +671,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 edge_color: "#34D399".to_string(),
                 accent: "#10B981".to_string(),
                 rem_pct: as_f64(g.and_then(|x| x.get("rem_pct"))),
+                state_rev: None,
                 last_anchor_ts: as_f64(g.and_then(|x| x.get("last_anchor_ts"))),
                 last_anchor_rem_pct: as_f64(g.and_then(|x| x.get("last_anchor_rem_pct"))),
                 est_uncertainty_pct: as_f64(g.and_then(|x| x.get("est_uncertainty_pct"))),
@@ -597,11 +685,20 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 active_models: g_mods,
                 calls_1h: gem_calls_1h,
                 credits: None,
+                credits_mode: Some(false),
+                credits_rate_live: None,
+                credits_rate_sustained: None,
+                credits_rate_1h: None,
+                credits_rate_6h: None,
+                credits_rate_24h: None,
+                credits_eta_hours: None,
+                credits_pace_ratio: None,
                 alert_tag: google_alert,
                 rate_live: as_f64(g.and_then(|x| x.get("rate_live"))),
                 rate_remote: as_f64(g.and_then(|x| x.get("rate_remote"))),
                 rate_peer: as_f64(g.and_then(|x| x.get("rate_peer"))),
                 rate_cloud: as_f64(g.and_then(|x| x.get("rate_cloud"))),
+                rate_sustained: as_f64(g.and_then(|x| x.get("rate_sustained"))),
                 rate_1h: as_f64(g.and_then(|x| x.get("rate_1h"))),
                 rate_6h: as_f64(g.and_then(|x| x.get("rate_6h"))),
                 rate_24h: as_f64(g.and_then(|x| x.get("rate_24h"))),
@@ -625,6 +722,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 edge_color: "#FBBF24".to_string(),
                 accent: "#F59E0B".to_string(),
                 rem_pct: as_f64(cl.and_then(|x| x.get("rem_pct"))),
+                state_rev: None,
                 last_anchor_ts: as_f64(cl.and_then(|x| x.get("last_anchor_ts"))),
                 last_anchor_rem_pct: as_f64(cl.and_then(|x| x.get("last_anchor_rem_pct"))),
                 est_uncertainty_pct: as_f64(cl.and_then(|x| x.get("est_uncertainty_pct"))),
@@ -638,11 +736,20 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                 active_models: cl_mods,
                 calls_1h: cl_calls_1h,
                 credits: None,
+                credits_mode: Some(false),
+                credits_rate_live: None,
+                credits_rate_sustained: None,
+                credits_rate_1h: None,
+                credits_rate_6h: None,
+                credits_rate_24h: None,
+                credits_eta_hours: None,
+                credits_pace_ratio: None,
                 alert_tag: None,
                 rate_live: as_f64(cl.and_then(|x| x.get("rate_live"))),
                 rate_remote: as_f64(cl.and_then(|x| x.get("rate_remote"))),
                 rate_peer: as_f64(cl.and_then(|x| x.get("rate_peer"))),
                 rate_cloud: as_f64(cl.and_then(|x| x.get("rate_cloud"))),
+                rate_sustained: as_f64(cl.and_then(|x| x.get("rate_sustained"))),
                 rate_1h: as_f64(cl.and_then(|x| x.get("rate_1h"))),
                 rate_6h: as_f64(cl.and_then(|x| x.get("rate_6h"))),
                 rate_24h: as_f64(cl.and_then(|x| x.get("rate_24h"))),
@@ -661,6 +768,8 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     };
 
     TelemetrySnapshot {
+        daemon_gen: root.get("daemon_gen").and_then(Value::as_u64),
+        pace_window_sec: root.get("pace_window_sec").and_then(Value::as_u64),
         source: "live_mem".to_string(),
         transport: None,
         fetched_at_ms: now_ms(),
@@ -681,21 +790,29 @@ pub fn extract_extras_from_series(root: &Value) -> CachedExtras {
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
 
+    let percent = |v: f64| v.clamp(0.0, 100.0);
+    let codex_pct = |p: &Value| {
+        as_f64(p.get("codex_smooth_pct"))
+            .or_else(|| as_f64(p.get("codex_inferred_pct")))
+            .or_else(|| as_f64(p.get("codex_server_pct")))
+            .map(percent)
+    };
+    let credits = |p: &Value| as_f64(p.get("codex_credits")).filter(|&v| v >= 0.0);
     sparklines.insert(
         "codex-gpt".to_string(),
-        extract_sparkline(series, |p| {
-            as_f64(p.get("codex_smooth_pct"))
-                .or_else(|| as_f64(p.get("codex_inferred_pct")))
-                .or_else(|| as_f64(p.get("codex_server_pct")))
-        }),
+        extract_sparkline(series, codex_pct),
+    );
+    sparklines.insert(
+        "codex-gpt-credits".to_string(),
+        extract_sparkline(series, credits),
     );
     sparklines.insert(
         "google-gemini".to_string(),
-        extract_sparkline(series, |p| as_f64(p.get("gemini_weekly_pct"))),
+        extract_sparkline(series, |p| as_f64(p.get("gemini_weekly_pct")).map(percent)),
     );
     sparklines.insert(
         "google-claude".to_string(),
-        extract_sparkline(series, |p| as_f64(p.get("claude_weekly_pct"))),
+        extract_sparkline(series, |p| as_f64(p.get("claude_weekly_pct")).map(percent)),
     );
 
     CachedExtras { sparklines }
@@ -714,6 +831,9 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
                 codex_smooth_pct: as_f64(pt.get("codex_smooth_pct"))
                     .or_else(|| as_f64(pt.get("codex_inferred_pct"))),
                 codex_server_pct: as_f64(pt.get("codex_server_pct")),
+                codex_anchor_ts: as_f64(pt.get("codex_anchor_ts")),
+                codex_credits: as_f64(pt.get("codex_credits")),
+                codex_credits_ts: as_f64(pt.get("codex_credits_ts")),
                 gemini_weekly_pct: as_f64(pt.get("gemini_weekly_pct")),
                 gemini_5h_pct: as_f64(pt.get("gemini_5h_pct")),
                 claude_weekly_pct: as_f64(pt.get("claude_weekly_pct")),
@@ -739,17 +859,21 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
     let mut bucket_events = Vec::new();
     if let Some(arr) = root.get("bucket_events").and_then(|v| v.as_array()) {
         bucket_events.reserve(arr.len());
+        let mut names = HashMap::new();
         for ev in arr {
             let Some(t) = as_f64(ev.get("t")) else {
                 continue;
             };
-            let model = as_str(ev.get("model")).unwrap_or_default();
+            let model = ev.get("model").and_then(Value::as_str).unwrap_or_default();
             bucket_events.push(BucketDebitEvent {
                 t,
                 pool: as_str(ev.get("pool")).unwrap_or_default(),
-                short_name: ultra_short_model_name(&model),
+                short_name: names
+                    .entry(model)
+                    .or_insert_with(|| ultra_short_model_name(model))
+                    .clone(),
                 unlinked: as_bool(ev.get("unlinked")) || model == "__unlinked__",
-                model,
+                model: model.to_owned(),
                 bp: as_f64(ev.get("bp")).unwrap_or(0.0),
                 dur: as_f64(ev.get("dur")).unwrap_or(0.0),
             });
@@ -758,6 +882,10 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
 
     HistoryBundle {
         t: as_f64(root.get("t")).unwrap_or_else(|| (now_ms() as f64) / 1000.0),
+        daemon_gen: root.get("daemon_gen").and_then(Value::as_u64),
+        codex_state_rev: root.get("codex_state_rev").and_then(Value::as_u64),
+        codex_credits_mode: root.get("codex_credits_mode").and_then(Value::as_bool),
+        codex_credits: as_f64(root.get("codex_credits")),
         hours,
         series,
         recent_debits: debits,
@@ -766,9 +894,15 @@ fn parse_history_bundle(root: &Value, hours: f64) -> HistoryBundle {
 }
 
 pub async fn fetch_extras(client: &reqwest::Client) -> Option<CachedExtras> {
-    let (data, _) = request(client, "GET", "/history?hours=6", None, 1200)
-        .await
-        .ok()?;
+    let (data, _) = request(
+        client,
+        "GET",
+        "/history?hours=6&sparkline_only=1",
+        None,
+        1200,
+    )
+    .await
+    .ok()?;
     Some(extract_extras_from_series(&data))
 }
 
@@ -781,7 +915,7 @@ pub async fn fetch_history_bundle(
         "GET",
         &format!("/history?hours={hours}"),
         None,
-        1800,
+        4000,
     )
     .await?;
     Ok(parse_history_bundle(&data, hours))
@@ -792,7 +926,7 @@ pub async fn fetch_fast_telemetry(
     cfg: &UserConfig,
     extras: &CachedExtras,
 ) -> (TelemetrySnapshot, Option<CachedExtras>) {
-    let snap = match request(client, "GET", "/live", None, 450).await {
+    let snap = match request(client, "GET", "/live", None, 1000).await {
         Ok((data, transport)) => {
             let mut snap = parse_live_fast(&data, cfg, extras);
             snap.transport = Some(transport.to_owned());
@@ -838,6 +972,235 @@ pub async fn trigger_force_refresh(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_bridges_pace_window_and_sustained_rates_for_all_pools() {
+        let live = json!({
+            "pace_window_sec": 300,
+            "codex": {"rate_sustained": 25.12345},
+            "gemini": {"rate_sustained": 0.0},
+            "claude_agy": {"rate_sustained": 1.25}
+        });
+        let snapshot = parse_live_fast(&live, &UserConfig::default(), &CachedExtras::default());
+        let bridged = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(bridged["paceWindowSec"], 300);
+        let accounts = &bridged["accounts"];
+        assert_eq!(accounts[0]["pools"][0]["rateSustained"], 25.12345);
+        assert_eq!(accounts[1]["pools"][0]["rateSustained"], 0.0);
+        assert_eq!(accounts[1]["pools"][1]["rateSustained"], 1.25);
+
+        let legacy = parse_live_fast(&json!({}), &UserConfig::default(), &CachedExtras::default());
+        assert_eq!(TelemetrySnapshot::empty(None).pace_window_sec, None);
+        assert_eq!(legacy.pace_window_sec, None);
+        let pool = serde_json::to_value(&legacy.accounts[0].pools[0]).unwrap();
+        assert!(pool.get("rateSustained").is_none());
+    }
+
+    #[test]
+    fn daemon_generation_survives_both_bridge_paths() {
+        for generation in [1, (1 << 53) - 1, u64::MAX] {
+            let root = json!({"daemon_gen": generation});
+            let snapshot = parse_live_fast(&root, &UserConfig::default(), &CachedExtras::default());
+            let history = parse_history_bundle(&root, 6.);
+            assert_eq!(
+                serde_json::to_value(snapshot).unwrap()["daemonGen"],
+                generation
+            );
+            assert_eq!(
+                serde_json::to_value(history).unwrap()["daemonGen"],
+                generation
+            );
+        }
+        assert_eq!(TelemetrySnapshot::empty(None).daemon_gen, None);
+        assert_eq!(parse_history_bundle(&json!({}), 6.).daemon_gen, None);
+    }
+
+    #[test]
+    fn r25_04_codex_revisions_round_trip_through_live_and_history() {
+        for rev in [0, 42, u64::MAX] {
+            let live = json!({
+                "codex": {"state_rev": rev},
+                "gemini": {"state_rev": rev},
+                "claude_agy": {"state_rev": rev}
+            });
+            let snapshot = parse_live_fast(&live, &UserConfig::default(), &CachedExtras::default());
+            let accounts = serde_json::to_value(snapshot.accounts).unwrap();
+            assert_eq!(accounts[0]["pools"][0]["stateRev"], rev);
+            for pool in accounts[1]["pools"].as_array().unwrap() {
+                assert_eq!(pool.get("stateRev"), Some(&Value::Null));
+            }
+            let history = parse_history_bundle(&json!({"codex_state_rev": rev}), 6.);
+            assert_eq!(serde_json::to_value(history).unwrap()["codexStateRev"], rev);
+        }
+        let legacy = parse_live_fast(&json!({}), &UserConfig::default(), &CachedExtras::default());
+        assert_eq!(legacy.accounts[0].pools[0].state_rev, None);
+        assert_eq!(parse_history_bundle(&json!({}), 6.).codex_state_rev, None);
+    }
+
+    #[test]
+    fn r28_01_history_bridges_endpoint_credits_including_zero_and_legacy_absence() {
+        for (mode, credits) in [(true, 0.), (false, 0.), (true, 12.34)] {
+            let history = parse_history_bundle(
+                &json!({"codex_credits_mode": mode, "codex_credits": credits}),
+                1.,
+            );
+            let bridged = serde_json::to_value(history).unwrap();
+            assert_eq!(bridged["codexCreditsMode"], mode);
+            assert_eq!(bridged["codexCredits"], credits);
+        }
+        let legacy = parse_history_bundle(&json!({}), 1.);
+        assert_eq!(legacy.codex_credits_mode, None);
+        assert_eq!(legacy.codex_credits, None);
+    }
+
+    #[test]
+    fn credit_mode_bridges_rates_and_alerts_on_credit_eta_only() {
+        let mut live = json!({"codex": {
+            "credits": 5331.82, "credits_mode": true, "eta_exhaust_hours": 0.,
+            "credits_rate_sustained": 444.3,
+            "credits_rate_live": 842., "credits_rate_1h": 90., "credits_rate_6h": 20.,
+            "credits_rate_24h": 5., "credits_eta_hours": 12., "credits_pace_ratio": 2.,
+            "hours_until_reset": 24.
+        }});
+        let parse =
+            |v: &Value| parse_live_fast(v, &UserConfig::default(), &CachedExtras::default());
+        let accounts = serde_json::to_value(parse(&live).accounts).unwrap();
+        let p = &accounts[0]["pools"][0];
+        assert_eq!(p["creditsMode"], true);
+        assert_eq!(p["creditsRateLive"], 842.);
+        assert_eq!(p["creditsRateSustained"], 444.3);
+        for pool in accounts[1]["pools"].as_array().unwrap() {
+            assert_eq!(pool.get("creditsRateSustained"), Some(&Value::Null));
+        }
+        assert_eq!(p["creditsRate1h"], 90.);
+        assert_eq!(p["creditsRate6h"], 20.);
+        assert_eq!(p["creditsRate24h"], 5.);
+        assert_eq!(p["creditsEtaHours"], 12.);
+        assert_eq!(p["creditsPaceRatio"], 2.);
+        assert_eq!(p["alertTag"], "约12h尽");
+        assert_eq!(accounts[0]["alertTag"], p["alertTag"]);
+        assert_eq!(accounts[1]["pools"][0]["creditsMode"], false);
+        assert!(accounts[1]["pools"][1]["creditsRateLive"].is_null());
+        live["codex"]["credits_eta_hours"] = Value::Null;
+        assert!(parse(&live).accounts[0].alert_tag.is_none());
+        assert_eq!(parse(&json!({})).accounts[0].pools[0].credits_mode, None);
+    }
+
+    #[test]
+    fn r31_09_live_credit_mode_preserves_omission_and_explicit_booleans() {
+        for mode in [None, Some(false), Some(true)] {
+            let mut live = json!({"codex": {"rem_pct": 0., "credits": 5.}});
+            if let Some(value) = mode {
+                live["codex"]["credits_mode"] = json!(value);
+            }
+            let snap = parse_live_fast(&live, &UserConfig::default(), &CachedExtras::default());
+            let pool = &snap.accounts[0].pools[0];
+            assert_eq!(pool.uses_credits(), mode.unwrap_or(true));
+            let serialized = serde_json::to_value(pool).unwrap();
+            assert_eq!(
+                serialized.get("creditsMode").cloned(),
+                mode.map(Value::Bool)
+            );
+        }
+    }
+
+    #[test]
+    fn only_legacy_credit_mode_infers_a_missing_sustained_rate() {
+        let mut live = json!({"codex": {
+            "credits_mode": true, "credits": 12., "credits_rate_6h": 6.,
+            "credits_rate_1h": 3., "credits_rate_live": 1.
+        }});
+        let rate = |v: &Value| {
+            parse_live_fast(v, &UserConfig::default(), &CachedExtras::default()).accounts[0].pools
+                [0]
+            .credits_rate_sustained
+        };
+        assert_eq!(rate(&live), Some(6.));
+        live["codex"]["credits_rate_6h"] = json!(0.09);
+        assert_eq!(rate(&live), Some(3.));
+        live["codex"]["credits_rate_1h"] = Value::Null;
+        assert_eq!(rate(&live), Some(1.));
+        live["codex"]["credits_eta_hours"] = json!(3.);
+        assert_eq!(rate(&live), Some(4.));
+        live["codex"]["credits_mode"] = json!(false);
+        assert_eq!(rate(&live), None);
+        live["codex"]["credits_mode"] = json!(true);
+        live["codex"]["credits_rate_sustained"] = Value::Null;
+        assert_eq!(rate(&live), None);
+    }
+
+    #[test]
+    fn legacy_credit_mode_drives_alerts_unless_explicitly_disabled() {
+        let mut live = json!({"codex": {
+            "rem_pct": 0.005, "credits": 5., "eta_exhaust_hours": 1.,
+            "credits_eta_hours": 12., "hours_until_reset": 24.
+        }});
+        let check = |v: &Value, mode, tag| {
+            let snap = parse_live_fast(v, &UserConfig::default(), &CachedExtras::default());
+            let card = &snap.accounts[0];
+            assert_eq!(card.pools[0].uses_credits(), mode);
+            assert_eq!(card.alert_tag.as_deref(), Some(tag));
+            assert_eq!(card.alert_tag, card.pools[0].alert_tag);
+        };
+        check(&live, true, "约12h尽");
+        for rem in [0.005045, 0.005048, 0.00505] {
+            live["codex"]["rem_pct"] = json!(rem);
+            check(&live, false, "约1h尽");
+        }
+        live["codex"]["rem_pct"] = json!(0.00504);
+        check(&live, true, "约12h尽");
+        live["codex"]["credits"] = json!(0.);
+        check(&live, false, "约1h尽");
+        live["codex"]["credits"] = json!(5.);
+        live["codex"]["credits_mode"] = json!(false);
+        check(&live, false, "约1h尽");
+    }
+
+    #[test]
+    fn r21_03_history_preserves_codex_observation_times_across_the_bridge() {
+        let history = json!({"series": [
+            {"t": 1100., "codex_smooth_pct": 0., "codex_anchor_ts": 1000.1,
+             "codex_credits": 470., "codex_credits_ts": 1101.2},
+            {"t": 1200., "codex_server_pct": 0., "codex_credits": 470.}
+        ]});
+        let bundle = serde_json::to_value(parse_history_bundle(&history, 1.)).unwrap();
+        assert_eq!(bundle["series"][0]["codexAnchorTs"], 1000.1);
+        assert_eq!(bundle["series"][0]["codexCreditsTs"], 1101.2);
+        assert!(bundle["series"][1]["codexAnchorTs"].is_null());
+        assert!(bundle["series"][1]["codexCreditsTs"].is_null());
+    }
+
+    #[test]
+    fn credit_history_and_sparkline_keep_values_above_one_hundred() {
+        let mut history = json!({"series": [
+            {"t": 10., "codex_smooth_pct": 0., "codex_credits": 5292.14},
+            {"t": 20., "codex_smooth_pct": 0., "codex_credits": 5277.38},
+            {"t": 30., "gemini_weekly_pct": 80.}
+        ]});
+        let bundle = serde_json::to_value(parse_history_bundle(&history, 1.)).unwrap();
+        assert_eq!(bundle["series"][1]["codexCredits"], 5277.38);
+        let extras = extract_extras_from_series(&history);
+        assert_eq!(extras.sparklines["codex-gpt-credits"][0].v, 5292.14);
+        assert_eq!(extras.sparklines["codex-gpt-credits"][1].v, 5277.38);
+        let last = |extras: &CachedExtras, mode: bool| {
+            let live = json!({"codex": {"credits_mode": mode}});
+            let snap = parse_live_fast(&live, &UserConfig::default(), extras);
+            snap.accounts[0].pools[0].sparkline.last().map(|p| p.v)
+        };
+        assert_eq!(last(&extras, false), Some(0.));
+        assert_eq!(last(&extras, true), Some(5277.38));
+        assert_eq!(last(&extras, false), Some(0.));
+        let pct_only = extract_extras_from_series(&json!({"series": [
+            {"t": 10., "codex_server_pct": 15.}
+        ]}));
+        assert_eq!(last(&pct_only, true), None);
+        assert_eq!(last(&pct_only, false), Some(15.));
+        history["series"][1]["codex_smooth_pct"] = json!(100.);
+        assert_eq!(
+            extract_extras_from_series(&history).sparklines["codex-gpt"][1].v,
+            100.
+        );
+    }
 
     #[test]
     fn history_preserves_cloud_flag_and_recognizes_sentinel_and_legacy_calls() {

@@ -55,7 +55,7 @@ struct TailCursor {
     flight_started_at: f64,
 }
 
-const MAX_FUTURE_SKEW_SEC: f64 = 2.0;
+pub(crate) const MAX_FUTURE_SKEW_SEC: f64 = 2.0;
 const OPEN_TURN_SEC: f64 = 180.0;
 const AGY_WAL_MAX_AGE_SEC: f64 = 900.0;
 const MAX_LINE: usize = 2 * 1024 * 1024;
@@ -1394,12 +1394,13 @@ fn codex_buckets(rl: &Value) -> Option<(CodexBucket, Option<f64>)> {
             Some(value) => Some(value.as_u64().filter(|&m| m > 0)?),
         };
         Some(CodexBucket {
-            remaining: 100.0 - used,
+            remaining: crate::state::codex_wire_pct(100.0 - used),
             minutes,
             reset: obj
                 .get("resets_at")
                 .or_else(|| obj.get("resetsAt"))
-                .and_then(Value::as_i64),
+                .and_then(Value::as_i64)
+                .map(|t| t.max(0)),
         })
     };
     // Known long windows outrank legacy buckets, which outrank short ones.
@@ -1433,10 +1434,11 @@ fn codex_anchor(rl: &Value, ts_sec: f64, origin: &str) -> Option<AnchorRecord> {
     let credits = rl
         .pointer("/credits/balance")
         .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
-        .filter(|v| v.is_finite());
+        .filter(|v| v.is_finite() && *v >= 0.);
     Some(AnchorRecord {
         relay_ttl: None,
         floor_only: false,
+        deferred: false,
         source_version: None,
         event_ordinal: 0,
         ts_sec,
@@ -1837,13 +1839,13 @@ async fn apply_codex_official_result(
     reply: &Value,
 ) {
     let mut st = state.write().await;
+    let now = now_unix();
     if !probe_enabled(&st, generation)
-        || started_at < st.pools[PoolCode::Codex as usize].last_anchor_ts
+        || started_at < st.latest_non_future_anchor_ts(PoolCode::Codex, now)
     {
         return;
     }
     // An empty or short-only default can coexist with a valid named weekly limit.
-    let now = now_unix();
     let anchor = ["/result/rateLimits", "/result/rateLimitsByLimitId/codex"]
         .into_iter()
         .find_map(|path| codex_anchor(reply.pointer(path)?, now, &st.config.node_id));
@@ -2249,12 +2251,15 @@ async fn apply_official_result(
                     .get("reset_time")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let rt_sec = rt_str
+                let parsed_reset = rt_str
                     .as_deref()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.timestamp())
+                    .map(|d| d.timestamp());
+                let rt_str = rt_str.filter(|_| parsed_reset.is_none_or(|t| t > 0));
+                let rt_sec = parsed_reset
                     .or_else(|| b.get("reset_ts_sec").and_then(Value::as_i64))
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(0);
                 if matches!(bid, "3p-5h" | "3p-weekly") {
                     idle_claude &= rem.is_some_and(|pct| pct >= 99.99)
                         && rt_sec == 0
@@ -2295,7 +2300,7 @@ async fn apply_official_result(
         let Some((pct, rt_str, rt_sec)) = weekly else {
             continue;
         };
-        if started_at < st.pools[pool as usize].last_anchor_ts {
+        if started_at < st.latest_non_future_anchor_ts(pool, now) {
             continue;
         }
         usable = true;
@@ -2304,6 +2309,7 @@ async fn apply_official_result(
             AnchorRecord {
                 relay_ttl: None,
                 floor_only: false,
+                deferred: false,
                 source_version: None,
                 event_ordinal: 0,
                 ts_sec: now,
@@ -2419,6 +2425,27 @@ mod tests {
                 enabled.then_some("err: corrupt ping state")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r11_06_negative_probe_deadlines_are_undated() {
+        let limits = serde_json::json!({"secondary":{"used_percent":100,"resets_at":-1}});
+        let a = codex_anchor(&limits, 1000., "local").unwrap();
+        assert_eq!(a.reset_ts_sec, 0);
+        assert!(a.reset_time.is_none());
+        let dir = crate::regression::TestDir::new();
+        let state = RwLock::new(dir.boot());
+        let usage = serde_json::json!({"command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":0.3,"reset_ts_sec":-1},
+            {"id":"3p-weekly","remaining_fraction":0.5,"reset_time":"1969-12-31T23:59:59Z"}
+        ]}]}}});
+        apply_official_result(&state, 1, now_unix(), &usage).await;
+        let node = state.read().await;
+        assert_eq!(node.persisted_anchors.len(), 2);
+        assert!(node
+            .persisted_anchors
+            .iter()
+            .all(|a| a.reset_ts_sec == 0 && a.reset_time.is_none()));
     }
 
     #[tokio::test]
@@ -3989,6 +4016,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidated_codex_poll_cannot_block_an_official_probe() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let base = now_unix().floor() - 1070.;
+        for (ts, reset) in [(1040., 10_000), (1500000., 2_000_000), (1030., 20_000)] {
+            let mut a = crate::regression::reading(PoolCode::Codex, base + ts, 100.);
+            a.reset_ts_sec = base as i64 + reset;
+            assert!(st.record_anchor(a, false, true));
+        }
+        assert_eq!(
+            st.latest_non_future_anchor_ts(PoolCode::Codex, base + 1070.),
+            base + 1030.
+        );
+        let state = RwLock::new(st);
+        let reply = serde_json::json!({"result":{"rateLimits":{"primary":{"usedPercent":1}}}});
+        apply_codex_official_result(&state, 1, base + 1035., &reply).await;
+        let st = state.read().await;
+        assert_eq!(st.probe_metrics.official_probes_run, 1);
+        assert_eq!(st.build_live_json(now_unix())["codex"]["rem_pct"], 99.);
+    }
+
+    #[tokio::test]
+    async fn future_codex_anchor_does_not_block_a_current_official_probe() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let now = now_unix();
+        for (ts, remaining) in [(now - 10., 0.), (now + 990., 100.)] {
+            let anchor = crate::regression::reading(PoolCode::Codex, ts, remaining);
+            assert!(st.record_anchor(anchor, false, true));
+        }
+        let state = RwLock::new(st);
+        let reply = serde_json::json!({"result":{"rateLimits":{
+            "primary":{"usedPercent":100}, "credits":{"balance":0.10}
+        }}});
+        apply_codex_official_result(&state, 1, now, &reply).await;
+        apply_codex_official_result(&state, 1, now - 1., &reply).await;
+        let st = state.read().await;
+        assert_eq!(st.probe_metrics.official_probes_run, 1);
+        assert_eq!(st.persisted_anchors.len(), 3);
+        assert_eq!(st.build_live_json(now_unix())["codex"]["credits"], 0.10);
+    }
+
+    #[tokio::test]
+    async fn future_agy_peer_does_not_suppress_a_current_official_reply() {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        let now = now_unix();
+        for pool in [PoolCode::Gemini, PoolCode::Claude] {
+            let mut future = crate::regression::reading(pool, now + 900., 20.);
+            future.origin_node = "peer".into();
+            assert!(st.record_anchor(future, false, true));
+        }
+        let state = RwLock::new(st);
+        let reply = serde_json::json!({"command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":0.75},
+            {"id":"3p-weekly","remaining_fraction":0.5}
+        ]}]}}});
+        apply_official_result(&state, 1, now, &reply).await;
+        let live = state.read().await.build_live_json(now_unix());
+        assert_eq!(live["gemini"]["rem_pct"], 75.);
+        assert_eq!(live["claude_agy"]["rem_pct"], 50.);
+    }
+
+    #[tokio::test]
     async fn delayed_official_replies_skip_only_pools_with_newer_anchors() {
         use serde_json::json;
         let dir = crate::regression::TestDir::new();
@@ -4045,6 +4136,21 @@ mod tests {
             let st = state.read().await;
             assert_eq!(st.pools[PoolCode::Codex as usize].rem_pct, Some(65.0));
             assert_eq!(st.probe_metrics.official_probes_run, 1);
+        }
+    }
+
+    #[test]
+    fn invalid_optional_credits_do_not_poison_a_weekly_rollover() {
+        use serde_json::json;
+        for balance in [json!(-1.), json!("-0.001"), json!("NaN"), json!("inf")] {
+            let limits = json!({"primary":{"usedPercent":1, "windowDurationMins":10080,"resetsAt":604900}, "credits":{"balance":balance}});
+            let anchor = codex_anchor(&limits, 1110., "local").unwrap();
+            assert_eq!(anchor.credits, None);
+            let dir = crate::regression::TestDir::new();
+            let mut st = dir.boot();
+            assert!(st.record_anchor(anchor, true, true));
+            assert_eq!(st.pools[0].rem_pct, Some(99.));
+            assert_eq!(st.reconnect_anchors(1110.).len(), 1);
         }
     }
 
@@ -4690,6 +4796,51 @@ mod tests {
         fs::write(&path, format!("{fresh}{missing}{old}{old}{old}{old}")).unwrap();
         poll(&mut st);
         assert_eq!(st.debits.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn r7_11_probe_and_direct_admission_match_wire_rollover_thresholds() {
+        use crate::codec::WireDeltaState;
+        use crate::regression::{compact, reading, TestDir};
+        for (initial, used, canonical, effective) in [
+            (0., 95.000052, 4.99995, 4.99995),
+            (0., 95.000056, 4.99994, 0.),
+            (97., 0.500004, 99.5, 99.5),
+            (97., 0.500006, 99.49999, 97.),
+        ] {
+            let limits = serde_json::json!({
+                "primary": {"usedPercent": used, "windowDurationMins": 300},
+                "secondary": {"usedPercent": used, "windowDurationMins": 10080}
+            });
+            let mut a = codex_anchor(&limits, 1060., "local").unwrap();
+            assert_eq!(a.rem_pct, canonical);
+            assert_eq!(a.window_5h_pct, Some(canonical));
+            // The admission boundary must also handle callers bypassing the probe.
+            a.rem_pct = 100. - used;
+            a.window_5h_pct = Some(a.rem_pct);
+            let local = TestDir::new();
+            let remote = TestDir::new();
+            let mut sender = local.boot();
+            let mut peer = remote.boot_as("peer");
+            assert!(sender.record_anchor(reading(PoolCode::Codex, 1000., initial), true, true));
+            assert!(sender.record_anchor(a, true, true));
+            let mut rx = WireDeltaState::default();
+            for frame in
+                WireDeltaState::default().encode_link(sender.outbound_queue.make_contiguous())
+            {
+                peer.ingest_remote_envelope(&rx.decode_envelope(&frame).unwrap(), 1060.);
+            }
+            let check = |s: &NodeState| {
+                assert_eq!(s.pools[0].rem_pct, Some(effective));
+                let stored = s.persisted_anchors.last().unwrap();
+                assert_eq!(stored.rem_pct, canonical);
+                assert_eq!(stored.window_5h_pct, Some(canonical));
+            };
+            check(&sender);
+            check(&peer);
+            compact(sender).await;
+            check(&local.boot());
+        }
     }
 
     #[tokio::test]

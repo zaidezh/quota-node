@@ -17,11 +17,14 @@ use std::io::{Read, Write};
 
 pub const MAX_WIRE_FLIGHTS: usize = 64;
 pub const MAX_WIRE_DIGESTS: usize = 64;
+pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;
+pub(crate) const SEALED_FRAME_OVERHEAD: usize = 1 + 12 + 16; // magic, nonce, tag
 pub const SEND_BATCH_FRAMES: usize = 128;
 pub const WIRE_MAGIC: u8 = 0x51; // 'Q' single frame
 pub const WIRE_MAGIC_BATCH: u8 = 0x52; // 'R' micro-batched multi-frame E2EE packet
 pub const WIRE_VERSION: u8 = 2; // v2 adds incarnation + authoritative values + per-peer dict namespaces
 pub const MAX_ARCHIVE_BLOCK_RECORDS: usize = 250_000;
+const COLUMNAR_V5_MAGIC: u8 = 0xC5;
 const COLUMNAR_V4_MAGIC: u8 = 0xC4;
 pub const COLUMNAR_V3_MAGIC: u8 = 0xC3;
 
@@ -88,6 +91,17 @@ pub enum FrameKind {
     CurveCrdt = 5,
     Heartbeat = 6,
     LinkDigest = 8,
+}
+
+pub(crate) fn valid_anchor_wire_bounds(
+    server_rem_ubp: i64,
+    window_5h_ubp: i64,
+    credits_x100: i64,
+) -> bool {
+    const FULL_QUOTA_UBP: i64 = 100 * crate::fitting::UBP_PER_PCT;
+    (0..=FULL_QUOTA_UBP).contains(&server_rem_ubp)
+        && (-1..=FULL_QUOTA_UBP).contains(&window_5h_ubp)
+        && credits_x100 >= -1
 }
 
 /// Compact per-edge gossip summary enabling cluster-wide Node A <-> Node B transfer visibility
@@ -398,7 +412,35 @@ impl Default for WireDeltaState {
     }
 }
 
+// Link-local IDs are append-only. A queued frame needs just the two lengths
+// and delta baseline to undo the unsent suffix, even for a large dictionary.
+#[derive(Clone, Copy)]
+pub(crate) struct TxCheckpoint {
+    seq: u64,
+    ts_ds: i64,
+    nodes: usize,
+    models: usize,
+}
+
 impl WireDeltaState {
+    fn tx_checkpoint(&self) -> TxCheckpoint {
+        TxCheckpoint {
+            seq: self.last_seq,
+            ts_ds: self.last_ts_ds,
+            nodes: self.tx_nodes.len(),
+            models: self.tx_models.len(),
+        }
+    }
+
+    pub(crate) fn restore_tx(&mut self, saved: TxCheckpoint) {
+        self.last_seq = saved.seq;
+        self.last_ts_ds = saved.ts_ds;
+        self.tx_nodes
+            .retain(|_, id| usize::from(*id) <= saved.nodes);
+        self.tx_models
+            .retain(|_, id| usize::from(*id) <= saved.models);
+    }
+
     pub fn resolve_peer_node(&self, id: u16) -> String {
         self.peer_nodes
             .get(&id)
@@ -409,21 +451,64 @@ impl WireDeltaState {
     // A received numeric ID has no meaning on another connection. Allocate
     // from resolved names and put link-local definitions before the first use.
     pub fn encode_link(&mut self, envs: &[MeshEnvelope]) -> Vec<Vec<u8>> {
-        self.encode_for_link(envs, false)
+        self.encode_stream(envs, usize::MAX)
+    }
+
+    pub(crate) fn encode_stream(
+        &mut self,
+        envs: &[MeshEnvelope],
+        max_frame: usize,
+    ) -> Vec<Vec<u8>> {
+        self.encode_for_link(envs, false, max_frame)
+    }
+
+    pub(crate) fn encode_queued(
+        &mut self,
+        env: &MeshEnvelope,
+        max_frame: usize,
+        burst_limit: usize,
+    ) -> (Vec<Vec<u8>>, Vec<(usize, TxCheckpoint)>) {
+        let start = self.tx_checkpoint();
+        let frames = self.encode_stream(std::slice::from_ref(env), max_frame);
+        let mut checkpoints = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            if frame.len() <= burst_limit {
+                continue;
+            }
+            let mut saved = start;
+            if i > 0 {
+                // All earlier frames of this envelope are sequence-zero
+                // definitions. The origin is interned before any models.
+                let nodes = (self.tx_nodes.len() - start.nodes).min(i);
+                saved.nodes += nodes;
+                saved.models += i - nodes;
+                saved.seq = 0;
+                saved.ts_ds = env.ts_ds;
+            }
+            checkpoints.push((i, saved));
+        }
+        (frames, checkpoints)
     }
 
     pub fn encode_datagram(&mut self, env: &MeshEnvelope) -> Vec<Vec<u8>> {
         self.last_ts_ds = 0;
         self.last_seq = 0;
-        self.encode_for_link(std::slice::from_ref(env), true)
+        self.encode_for_link(std::slice::from_ref(env), true, usize::MAX)
     }
 
-    fn encode_for_link(&mut self, envs: &[MeshEnvelope], refresh: bool) -> Vec<Vec<u8>> {
+    fn encode_for_link(
+        &mut self,
+        envs: &[MeshEnvelope],
+        refresh: bool,
+        max_frame: usize,
+    ) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         for original in envs {
-            if Self::validate_counts(&original.payload).is_err() {
+            if Self::validate_payload(&original.payload).is_err() {
                 continue;
             }
+            let start = frames.len();
+            let baseline = self.tx_checkpoint();
             let mut env = original.clone();
             let mut defs = Vec::new();
             let mut intern = |node: bool, name: &str| -> Option<u16> {
@@ -506,12 +591,27 @@ impl WireDeltaState {
             if send {
                 frames.extend(self.encode_envelope(&env));
             }
+            if frames[start..].iter().any(|f| f.len() > max_frame) {
+                // A skipped definition must not consume a link-local ID or
+                // advance deltas for a payload the peer cannot decode.
+                frames.truncate(start);
+                self.restore_tx(baseline);
+                eprintln!("[quota-node] skipping envelope exceeding {max_frame}-byte frame limit");
+            }
         }
         frames
     }
 
-    fn validate_counts(payload: &WirePayload) -> Result<(), &'static str> {
+    fn validate_payload(payload: &WirePayload) -> Result<(), &'static str> {
         match payload {
+            WirePayload::AnchorResidual {
+                server_rem_ubp,
+                window_5h_ubp,
+                credits_x100,
+                ..
+            } if !valid_anchor_wire_bounds(*server_rem_ubp, *window_5h_ubp, *credits_x100) => {
+                Err("anchor outside wire bounds")
+            }
             WirePayload::FlightDelta { flights } if flights.len() > MAX_WIRE_FLIGHTS => {
                 Err("too many flights")
             }
@@ -523,7 +623,7 @@ impl WireDeltaState {
     }
 
     pub fn encode_envelope(&mut self, env: &MeshEnvelope) -> Result<Vec<u8>, &'static str> {
-        Self::validate_counts(&env.payload)?;
+        Self::validate_payload(&env.payload)?;
         let mut out = Vec::with_capacity(32);
         let kind = match env.payload {
             WirePayload::DictDefine { .. } => FrameKind::DictDefine,
@@ -787,6 +887,9 @@ impl WireDeltaState {
                 } else {
                     -1
                 };
+                if !valid_anchor_wire_bounds(server_rem_ubp, window_5h_ubp, credits_x100) {
+                    return None;
+                }
                 WirePayload::AnchorResidual {
                     pool,
                     server_rem_ubp,
@@ -974,7 +1077,7 @@ impl E2eeCipher {
     }
 
     pub fn open(&self, packet: &[u8]) -> Option<Vec<u8>> {
-        if packet.len() < 1 + 12 + 16 || packet[0] != WIRE_MAGIC {
+        if packet.len() < SEALED_FRAME_OVERHEAD || packet[0] != WIRE_MAGIC {
             return None;
         }
         let cipher = ChaCha20Poly1305::new((&self.key).into());
@@ -983,7 +1086,7 @@ impl E2eeCipher {
     }
 
     pub fn open_any(&self, packet: &[u8]) -> Option<Vec<Vec<u8>>> {
-        if packet.len() < 1 + 12 + 16 {
+        if packet.len() < SEALED_FRAME_OVERHEAD {
             return None;
         }
         let magic = packet[0];
@@ -1019,8 +1122,11 @@ impl E2eeCipher {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColumnarDebitRecord {
-    /// Sender's monotonic (incarnation, sequence). Absent for local and legacy data.
+    /// Original wire identity for local and remote debits. Absent on legacy data.
     pub source_version: Option<(u32, u64)>,
+    /// Hops remaining after ingestion. Legacy remote records cannot be forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ttl: Option<u8>,
     pub event_ordinal: u64,
     pub ts_ds: i64,
     pub origin_id: u16,
@@ -1037,7 +1143,7 @@ fn corrupt(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
-/// Columnar v3/v4 lossless encoder: preserves EVERY field (including event_ordinal, pred_ubp, prefill_share_permille)
+/// Columnar v3/v4/v5 lossless encoder: preserves EVERY field (including event_ordinal, pred_ubp, prefill_share_permille)
 /// with per-model median baselines + prediction residuals + delta-of-delta timestamps + Zstd level 15.
 pub fn compress_columnar_debits(
     records: &[ColumnarDebitRecord],
@@ -1049,8 +1155,11 @@ pub fn compress_columnar_debits(
         return Err(corrupt("invalid archive size or prefill"));
     }
     let mut raw = Vec::with_capacity(records.len() * 16 + 32);
-    let versioned = records.iter().any(|r| r.source_version.is_some());
-    raw.push(if versioned {
+    let with_ttl = records.iter().any(|r| r.relay_ttl.is_some());
+    let versioned = with_ttl || records.iter().any(|r| r.source_version.is_some());
+    raw.push(if with_ttl {
+        COLUMNAR_V5_MAGIC
+    } else if versioned {
         COLUMNAR_V4_MAGIC
     } else {
         COLUMNAR_V3_MAGIC
@@ -1159,6 +1268,11 @@ pub fn compress_columnar_debits(
             }
         }
     }
+    if with_ttl {
+        for r in records {
+            write_uvarint(&mut raw, r.relay_ttl.map_or(0, |ttl| u64::from(ttl) + 1));
+        }
+    }
     let mut enc = zstd::stream::Encoder::new(Vec::new(), zstd_level)?;
     enc.write_all(&raw)?;
     enc.finish()
@@ -1172,7 +1286,8 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw)?;
 
-    let versioned = raw.first() == Some(&COLUMNAR_V4_MAGIC);
+    let with_ttl = raw.first() == Some(&COLUMNAR_V5_MAGIC);
+    let versioned = with_ttl || raw.first() == Some(&COLUMNAR_V4_MAGIC);
     if !versioned && raw.first().copied() != Some(COLUMNAR_V3_MAGIC) {
         return Err(corrupt("unsupported or corrupt columnar archive magic"));
     }
@@ -1303,6 +1418,15 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
             }
         }
     }
+    let mut relay_ttls = vec![None; n];
+    if with_ttl {
+        for ttl in &mut relay_ttls {
+            let value = read_uvarint(&raw, &mut pos).ok_or_else(|| corrupt("missing relay TTL"))?;
+            if value > 0 {
+                *ttl = Some(u8::try_from(value - 1).map_err(|_| corrupt("invalid relay TTL"))?);
+            }
+        }
+    }
     if pos != raw.len() {
         return Err(corrupt("unexpected trailing bytes in columnar archive"));
     }
@@ -1320,6 +1444,7 @@ pub fn decompress_columnar_debits(compressed: &[u8]) -> std::io::Result<Vec<Colu
             .ok_or_else(|| corrupt("column overflow"))?;
         out.push(ColumnarDebitRecord {
             source_version: versions[i],
+            relay_ttl: relay_ttls[i],
             event_ordinal: ord_col[i],
             ts_ds: ts_col[i],
             origin_id: op_col[i].0,
@@ -1480,6 +1605,7 @@ mod tests {
         for i in 0..500i64 {
             ts += 95 + (i % 40);
             recs.push(ColumnarDebitRecord {
+                relay_ttl: None,
                 source_version: None,
                 event_ordinal: (i + 1) as u64,
                 ts_ds: ts,
@@ -1508,6 +1634,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, source_version)| ColumnarDebitRecord {
+                relay_ttl: None,
                 event_ordinal: 1 + i as u64,
                 source_version,
                 ts_ds: 10,
@@ -1529,6 +1656,21 @@ mod tests {
         let data = compress_columnar_debits(&rows, 1).unwrap();
         assert_eq!(zstd::decode_all(&data[..]).unwrap()[0], COLUMNAR_V4_MAGIC);
         assert_eq!(decompress_columnar_debits(&data).unwrap(), rows);
+    }
+
+    #[test]
+    fn r13_02_columnar_v5_preserves_missing_zero_and_maximum_relay_hops() {
+        let mut rows = versioned_records();
+        rows[1].relay_ttl = Some(0);
+        rows[2].relay_ttl = Some(u8::MAX);
+        let data = compress_columnar_debits(&rows, 1).unwrap();
+        assert_eq!(decompress_columnar_debits(&data).unwrap(), rows);
+        let mut raw = zstd::decode_all(&data[..]).unwrap();
+        assert_eq!(raw[0], COLUMNAR_V5_MAGIC);
+        raw.pop();
+        assert!(decompress_columnar_debits(&zstd::encode_all(&raw[..], 1).unwrap()).is_err());
+        write_uvarint(&mut raw, 257);
+        assert!(decompress_columnar_debits(&zstd::encode_all(&raw[..], 1).unwrap()).is_err());
     }
 
     #[test]
@@ -1642,6 +1784,74 @@ mod tests {
                 bytes[6] = 65;
                 assert!(rx.decode_envelope(&bytes).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn r27_06_anchor_decoder_enforces_quota_bounds() {
+        let full = 100 * crate::fitting::UBP_PER_PCT;
+        // Build legacy bytes directly so the encoder can't mask a decoder regression.
+        let decode = |server_rem_ubp, window_5h_ubp: Option<u64>| {
+            let mut bytes = vec![
+                (WIRE_VERSION << 4) | FrameKind::AnchorResidual as u8,
+                1,
+                1,
+                3,
+                2,
+                0, // origin, incarnation, TTL, sequence and time deltas
+                PoolCode::Gemini as u8 | if window_5h_ubp.is_some() { 0x04 } else { 0 },
+            ];
+            write_svarint(&mut bytes, server_rem_ubp);
+            if let Some(window) = window_5h_ubp {
+                write_uvarint(&mut bytes, window);
+            }
+            WireDeltaState::default().decode_envelope(&bytes)
+        };
+        for rem in [i64::MIN, -1, full + 1, i64::MAX] {
+            assert!(decode(rem, None).is_none());
+        }
+        for window in [full as u64 + 1, i64::MAX as u64, u64::MAX] {
+            assert!(decode(full, Some(window)).is_none());
+        }
+        assert!(decode(full, Some(0)).is_some());
+        assert!(decode(0, None).is_some());
+    }
+
+    #[test]
+    fn r28_04_anchor_encoder_enforces_wire_bounds_before_link_definitions() {
+        let full = 100 * crate::fitting::UBP_PER_PCT;
+        let anchor = |server_rem_ubp, window_5h_ubp, credits_x100| {
+            crate::regression::envelope(
+                1,
+                WirePayload::AnchorResidual {
+                    pool: PoolCode::Gemini,
+                    server_rem_ubp,
+                    window_5h_ubp,
+                    reset_ts_sec: 0,
+                    credits_x100,
+                },
+            )
+        };
+        for env in [
+            anchor(-1, -1, -1),
+            anchor(full + 1, 0, 0),
+            anchor(full, -2, 0),
+            anchor(full, full + 1, 0),
+            anchor(full, -1, -2),
+        ] {
+            let mut tx = WireDeltaState::default();
+            assert!(tx.encode_envelope(&env).is_err());
+            assert!(tx.encode_datagram(&env).is_empty());
+        }
+        for (rem, window, credits) in [(0, -1, -1), (0, full, 0), (full, 0, i64::MAX)] {
+            let bytes = WireDeltaState::default()
+                .encode_envelope(&anchor(rem, window, credits))
+                .unwrap();
+            assert!(matches!(
+                WireDeltaState::default().decode_envelope(&bytes).unwrap().payload,
+                WirePayload::AnchorResidual { server_rem_ubp, window_5h_ubp, credits_x100, .. }
+                    if (server_rem_ubp, window_5h_ubp, credits_x100) == (rem, window, credits)
+            ));
         }
     }
 

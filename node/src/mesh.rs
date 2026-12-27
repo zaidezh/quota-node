@@ -10,17 +10,19 @@
 //! - Real L3/L4 header-inclusive monthly traffic accounting & automatic budget governor (<50MB/mo guard)
 
 use crate::codec::{
-    E2eeCipher, LinkDigestEntry, MeshEnvelope, PoolCode, WireDeltaState, WirePayload,
-    SEND_BATCH_FRAMES,
+    E2eeCipher, LinkDigestEntry, MeshEnvelope, PoolCode, TxCheckpoint, WireDeltaState, WirePayload,
+    MAX_FRAME_BYTES, SEALED_FRAME_OVERHEAD, SEND_BATCH_FRAMES,
 };
 use crate::config::{LinkConfig, LinkTransport, SyncProfile, SyncTopic};
 use crate::fitting::UBP_PER_BP;
-use crate::state::{ActiveFlight, BudgetTier, LinkLiveStats, NodeState};
+use crate::probe::MAX_FUTURE_SKEW_SEC;
+use crate::state::{skew_end_ds, ActiveFlight, BudgetTier, LinkLiveStats, NodeState};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -31,7 +33,16 @@ use tokio_tungstenite::tungstenite::Message;
 const L3_L4_OVERHEAD_UDP: u64 = 64;
 pub(crate) const L3_L4_OVERHEAD_TCP: u64 = 52;
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CLOCK: (f64, tokio::time::Instant);
+}
+
 fn now_unix() -> f64 {
+    #[cfg(test)]
+    if let Ok(now) = TEST_CLOCK.try_with(|(epoch, start)| epoch + start.elapsed().as_secs_f64()) {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -106,6 +117,20 @@ fn account_tx(
     }
 }
 
+async fn broadcast_local_batch(
+    tx: &broadcast::Sender<(String, MeshEnvelope)>,
+    batch: Vec<MeshEnvelope>,
+) {
+    // Tokio broadcast sends are synchronous. Give receivers a chance to
+    // drain a burst before one producer turn fills the 256-slot channel.
+    for (i, env) in batch.into_iter().enumerate() {
+        if i > 0 && i % 32 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let _ = tx.send(("__local__".to_string(), env));
+    }
+}
+
 /// Core Mesh Supervisor: drains `state.outbound_queue` into broadcast bus, runs UDP listeners & link workers
 pub async fn run_mesh_supervisor(
     state: Arc<RwLock<NodeState>>,
@@ -128,9 +153,7 @@ pub async fn run_mesh_supervisor(
                         batch.push(env);
                     }
                 }
-                for env in batch {
-                    let _ = tx.send(("__local__".to_string(), env));
-                }
+                broadcast_local_batch(&tx, batch).await;
             }
         });
     }
@@ -512,7 +535,7 @@ pub async fn handle_inbound_envelope(
         let source = g.config.links.iter().find(|l| l.id == source_link_id);
         let allowed = source.is_none_or(|l| topic_allowed(&l.recv_topics, &env.payload));
         let relay_enabled = source.is_none_or(|l| l.relay_forward);
-        let fresh = allowed && g.ingest_remote_with_relay(env, now_u, relay_enabled);
+        let fresh = allowed && g.ingest_for_mesh(env, now_u, relay_enabled);
         if fresh
             && env.ttl > 1
             && relay_enabled
@@ -677,6 +700,7 @@ pub async fn ingest_legacy_json_frame(
                     &peer_id,
                     model,
                     crate::codec::ColumnarDebitRecord {
+                        relay_ttl: None,
                         source_version: None,
                         event_ordinal: 0,
                         ts_ds: (t * 10.0).round() as i64,
@@ -816,26 +840,99 @@ fn batch_limit(tier: BudgetTier) -> usize {
     }
 }
 
-fn critical(payload: &WirePayload) -> bool {
+fn durable(payload: &WirePayload) -> bool {
     matches!(
         payload,
         WirePayload::DictDefine { .. }
             | WirePayload::AnchorResidual { .. }
-            | WirePayload::Heartbeat { .. }
+            | WirePayload::DebitResidual { .. }
+            | WirePayload::CurveCrdt { .. }
     )
+}
+
+fn hard_cap_allowed(payload: &WirePayload, stream: bool) -> bool {
+    matches!(payload, WirePayload::Heartbeat { .. })
+        || if stream {
+            durable(payload)
+        } else {
+            matches!(
+                payload,
+                WirePayload::DictDefine { .. } | WirePayload::AnchorResidual { .. }
+            )
+        }
 }
 
 // Remove the superseded snapshot and append its replacement in sequence
 // order. Debit events and dictionary definitions are never interchangeable.
 fn coalesce_push(batch: &mut Vec<MeshEnvelope>, env: MeshEnvelope) {
     use WirePayload::*;
+    // The first copy may still be queued when a stronger route arrives.
+    if let AnchorResidual { pool, .. } = env.payload {
+        if let Some(old) = batch.iter_mut().find(|old| {
+            old.origin_name == env.origin_name
+                && old.incarnation == env.incarnation
+                && old.seq == env.seq
+                && matches!(old.payload, AnchorResidual { pool: p, .. } if p == pool)
+        }) {
+            old.ttl = old.ttl.max(env.ttl);
+            return;
+        }
+    }
+    if let AnchorResidual {
+        pool: PoolCode::Codex,
+        ..
+    } = env.payload
+    {
+        // Compare only with the same sender. A tie across deadlines may
+        // resolve differently once a delayed opening arrives.
+        let same_tick = |old: &MeshEnvelope| {
+            old.origin_name == env.origin_name
+                && old.ts_ds == env.ts_ds
+                && matches!(
+                    old.payload,
+                    AnchorResidual {
+                        pool: PoolCode::Codex,
+                        ..
+                    }
+                )
+        };
+        // A delayed dated floor may disqualify only the undated zero.
+        // Keep the best reading in each eligibility class in either order.
+        // A higher rank or incarnation only supersedes a vote if it can
+        // reach every hop that the other vote can reach.
+        let supersedes = |winner: &MeshEnvelope, loser: &MeshEnvelope| {
+            if winner.ttl < loser.ttl {
+                return false;
+            }
+            if winner.incarnation != loser.incarnation {
+                return winner.incarnation > loser.incarnation;
+            }
+            let a = winner.anchor_rank().unwrap();
+            let b = loser.anchor_rank().unwrap();
+            a.same_codex_eligibility(b) && a >= b
+        };
+        if batch
+            .iter()
+            .any(|old| same_tick(old) && supersedes(old, &env))
+        {
+            return;
+        }
+        // Even identical readings at different ticks can straddle another
+        // origin's poll and change its cycle eligibility.
+        batch.retain(|old| !same_tick(old) || !supersedes(&env, old));
+        batch.push(env);
+        return;
+    }
     let previous = batch
         .iter()
         .position(|old| match (&old.payload, &env.payload) {
-            (FlightDelta { .. }, FlightDelta { .. }) | (LinkDigest { .. }, LinkDigest { .. }) => {
-                old.origin_name == env.origin_name
+            (Heartbeat { .. }, Heartbeat { .. })
+            | (FlightDelta { .. }, FlightDelta { .. })
+            | (LinkDigest { .. }, LinkDigest { .. }) => old.origin_name == env.origin_name,
+            // Distinct AGY ticks may be on opposite sides of the peer's skew boundary.
+            (AnchorResidual { pool: a, .. }, AnchorResidual { pool: b, .. }) => {
+                a == b && old.ts_ds == env.ts_ds
             }
-            (AnchorResidual { pool: a, .. }, AnchorResidual { pool: b, .. }) => a == b,
             (CurveCrdt { model_name: a, .. }, CurveCrdt { model_name: b, .. }) => {
                 old.origin_name == env.origin_name && a == b
             }
@@ -853,8 +950,97 @@ fn coalesce_push(batch: &mut Vec<MeshEnvelope>, env: MeshEnvelope) {
     batch.push(env);
 }
 
+// One cursor per stream, initialized under the same read lock and at the
+// same instant as reconnect replay. No timer runs on an idle, caught-up link.
+pub(crate) struct DeferredReplay {
+    eligible_watermark_ds: i64,
+    next_future_ds: Option<i64>,
+    // A competing read, echo or packet reservation can cancel next() while
+    // it waits for the state lock. Keep the consumed broadcast across polls.
+    pending: Option<(String, MeshEnvelope)>,
+}
+
+impl DeferredReplay {
+    pub(crate) fn new(state: &NodeState, now: f64) -> Self {
+        let eligible_watermark_ds = skew_end_ds(now);
+        Self {
+            eligible_watermark_ds,
+            next_future_ds: state.next_future_eligible_ds(eligible_watermark_ds),
+            pending: None,
+        }
+    }
+
+    async fn wait(next: Option<i64>) {
+        let Some(tick) = next else {
+            return std::future::pending().await;
+        };
+        // Recheck distant wall-clock deadlines in bounded increments. Leave
+        // half a tick for rounding at the inclusive skew boundary.
+        let delay = tick as f64 / 10. - MAX_FUTURE_SKEW_SEC + 0.05 - now_unix();
+        // An already due timer must remain ready even if select! restarts
+        // this future on every incoming frame.
+        if delay > 0. {
+            let wait = Duration::from_secs_f64(delay.min(86_400.));
+            tokio::time::sleep_until(tokio::time::Instant::now() + wait).await;
+        }
+    }
+
+    // The leading replay count lets configured links flush eligible records
+    // through their budget queue without starting another coalescing window.
+    pub(crate) async fn next(
+        &mut self,
+        state: &RwLock<NodeState>,
+        link_id: &str,
+        rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
+    ) -> Result<(Vec<MeshEnvelope>, usize), broadcast::error::RecvError> {
+        if self.pending.is_none() {
+            tokio::select! {
+                _ = Self::wait(self.next_future_ds) => {}
+                res = rx.recv() => self.pending = Some(res?),
+            }
+        }
+        let g = state.read().await;
+        let now = now_unix();
+        let (mut batch, next) = g.deferred_future_envelopes(self.eligible_watermark_ds, now);
+        self.eligible_watermark_ds = skew_end_ds(now);
+        self.next_future_ds = next;
+        let mut live = None;
+        if let Some((src, env)) = self.pending.take() {
+            // A live event can also fall inside the newly visible interval.
+            // Apply the normal source exclusion and send that version once.
+            let same_version = |e: &MeshEnvelope| {
+                (e.incarnation, e.seq, &e.origin_name)
+                    == (env.incarnation, env.seq, &env.origin_name)
+            };
+            if src == link_id {
+                batch.retain(|e| !same_version(e));
+            } else if !skew_excluded(&env, self.eligible_watermark_ds)
+                && !batch.iter().any(same_version)
+            {
+                live = Some(env);
+            }
+        }
+        let replayed = batch.len();
+        batch.extend(live);
+        Ok((batch, replayed))
+    }
+}
+
+fn skew_excluded(env: &MeshEnvelope, end: i64) -> bool {
+    env.ts_ds > end
+        && matches!(
+            env.payload,
+            WirePayload::AnchorResidual {
+                pool: PoolCode::Codex,
+                ..
+            } | WirePayload::DebitResidual { .. }
+        )
+}
+
 #[derive(Default)]
 struct Outbox {
+    deferred: Option<DeferredReplay>,
+    replay_due: bool,
     batch: Vec<MeshEnvelope>,
     started: Option<Instant>,
     last_hb: Option<Instant>,
@@ -863,10 +1049,10 @@ struct Outbox {
 }
 
 impl Outbox {
-    fn filter(&mut self, tier: BudgetTier) {
+    fn filter(&mut self, tier: BudgetTier, stream: bool) {
         self.batch.retain(|env| {
             if tier == BudgetTier::HardCap {
-                return critical(&env.payload);
+                return hard_cap_allowed(&env.payload, stream);
             }
             if let WirePayload::LinkDigest { edges } = &env.payload {
                 if let Some((previous, sent)) = self.digests.get(&env.origin_name) {
@@ -893,12 +1079,14 @@ impl Outbox {
         state: &RwLock<NodeState>,
         link: &LinkConfig,
         rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
+        tx_pending: bool,
     ) -> Vec<MeshEnvelope> {
+        let stream = link.transport != LinkTransport::LanUdp;
         loop {
             let (tier, idle) = {
                 let g = state.read().await;
                 let stats = g.link_stats.get(&link.id);
-                if link.transport != LinkTransport::LanUdp
+                if stream
                     && stats.is_some_and(|s| {
                         s.monthly_cap_mb > 0.0 && s.monthly_actual_mb >= s.monthly_cap_mb
                     })
@@ -926,7 +1114,11 @@ impl Outbox {
                 let window = Duration::from_millis(effective_coalesce_ms(link, tier));
                 wait = wait.min(window.saturating_sub(start.elapsed()));
             }
-            if wait.is_zero() || self.batch.len() >= batch_limit(tier) {
+            // Continue draining broadcasts into this link's unencoded queue
+            // while an earlier packet owns the delta baseline and awaits tokens.
+            if !tx_pending
+                && (self.replay_due || wait.is_zero() || self.batch.len() >= batch_limit(tier))
+            {
                 if hb_wait.is_zero() {
                     let mut g = state.write().await;
                     let hb = build_heartbeat_env(&mut g, 0);
@@ -934,7 +1126,8 @@ impl Outbox {
                     self.last_hb_seq = hb.seq;
                     self.batch.push(hb);
                 }
-                self.filter(tier);
+                self.filter(tier, stream);
+                self.replay_due = false;
                 self.started = None;
                 if !self.batch.is_empty() {
                     return std::mem::take(&mut self.batch);
@@ -942,14 +1135,34 @@ impl Outbox {
                 continue;
             }
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                result = rx.recv() => match result {
-                    Ok((src, env)) if src != link.id && topic_allowed(&link.send_topics, &env.payload)
-                        && (tier != BudgetTier::HardCap || critical(&env.payload)) => {
+                _ = tokio::time::sleep(wait), if !tx_pending => {}
+                result = async {
+                    if let Some(replay) = &mut self.deferred {
+                        replay.next(state, &link.id, rx).await
+                    } else {
+                        rx.recv().await.map(|(src, env)| {
+                            (if src == link.id { Vec::new() } else { vec![env] }, 0)
+                        })
+                    }
+                } => match result {
+                    Ok((envs, replayed)) => for (i, env) in envs.into_iter().enumerate() {
+                        if !topic_allowed(&link.send_topics, &env.payload)
+                            || (tier == BudgetTier::HardCap && !hard_cap_allowed(&env.payload, stream)) {
+                            continue;
+                        }
                         self.started.get_or_insert_with(Instant::now);
-                        // Keep only the final flight snapshot per origin, even
-                        // through long throttled windows.
-                        coalesce_push(&mut self.batch, env);
+                        self.replay_due |= i < replayed;
+                        if stream && durable(&env.payload) {
+                            self.batch.push(env);
+                        } else {
+                            coalesce_push(&mut self.batch, env);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) if stream => {
+                        // An empty batch closes either stream worker. Its next
+                        // handshake starts a fresh codec and durable replay.
+                        eprintln!("mesh link {} lagged by {skipped} frames, reconnecting", link.id);
+                        return Vec::new();
                     }
                     Err(broadcast::error::RecvError::Closed) => return Vec::new(),
                     _ => {}
@@ -1030,36 +1243,316 @@ fn stream_packet(cipher: &E2eeCipher, frames: &[Vec<u8>], ssh: bool) -> Vec<u8> 
     }
 }
 
-// Do not open SSH/TLS connections in a retry loop while a link cannot
-// afford even its identity. The writer still reserves the exact cost.
+const REPLAY_PACKET_BYTES: u64 = 4096;
+
+// Only HardCap reservations must fit one burst including transport framing.
+fn stream_frame_limit(ssh: bool, hard_cap: bool) -> usize {
+    if !hard_cap {
+        // The stdio bridge streams arbitrarily long QW1 lines in chunks.
+        return if ssh { usize::MAX } else { MAX_FRAME_BYTES };
+    }
+    let bytes = crate::state::BURST as usize - L3_L4_OVERHEAD_TCP as usize;
+    let sealed = if ssh {
+        (bytes - b"QW1:\n".len()) / 4 * 3 // padded base64
+    } else {
+        bytes
+    };
+    sealed - SEALED_FRAME_OVERHEAD
+}
+
+// Preflight only the identity. The actual reservation happens after connect.
 async fn outbound_handshake(
     state: &Arc<RwLock<NodeState>>,
     link: &LinkConfig,
-) -> Vec<MeshEnvelope> {
+) -> Option<(WireDeltaState, StreamPacket)> {
     loop {
-        {
+        let delay = {
             let g = state.read().await;
-            let hard = g
-                .link_stats
-                .get(&link.id)
-                .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
-            let envs = dict_handshake(&g, !hard);
-            if !hard {
-                return envs;
-            }
-            let frames = WireDeltaState::default().encode_link(&envs);
+            let mut delta = WireDeltaState::default();
+            let hello = dict_handshake(&g, false);
+            let frames = delta.encode_link(&hello);
             let cipher = E2eeCipher::from_psk(&g.config.cluster_psk);
-            let identity =
-                stream_packet(&cipher, &frames, link.transport == LinkTransport::SshStdio);
-            if g.available_tx(&link.id, now_unix())
-                >= (identity.len() as u64 + L3_L4_OVERHEAD_TCP) as f64
-            {
-                return envs;
+            let ssh = link.transport == LinkTransport::SshStdio;
+            let bytes = stream_packet(&cipher, &frames, ssh);
+            let cost = bytes.len() as u64 + L3_L4_OVERHEAD_TCP;
+            let now = now_unix();
+            if cost > REPLAY_PACKET_BYTES {
+                drop(g);
+                mark_link_error(state, &link.id, "identity exceeds handshake limit").await;
+                return None;
+            }
+            if g.available_tx(&link.id, now) >= cost as f64 {
+                return Some((
+                    delta,
+                    StreamPacket {
+                        checkpoint: None,
+                        bytes,
+                        frames,
+                        durable: Vec::new(),
+                        json_bytes: estimate_json_equiv_bytes(&hello[0].payload),
+                    },
+                ));
+            }
+            g.tx_retry_delay(&link.id, now, cost)
+                .unwrap_or(Duration::from_secs(30))
+        };
+        mark_link_error(state, &link.id, "waiting for traffic budget").await;
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn outbound_replay(g: &NodeState, link: &LinkConfig, now: f64) -> Vec<MeshEnvelope> {
+    let hard = g
+        .link_stats
+        .get(&link.id)
+        .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
+    let mut envs = Vec::new();
+    if !hard {
+        // At HardCap, encode_link still defines names on first use.
+        envs.extend(dict_handshake(g, true).into_iter().skip(1));
+    }
+    // Replay only the latest requested snapshots, in sequence order before
+    // anchor replay can advance the receiver's shared deduplication window.
+    let first = envs.len();
+    envs.extend(
+        g.published_curves
+            .values()
+            .chain(g.published_flights.iter())
+            .filter(|e| topic_allowed(&link.send_topics, &e.payload))
+            .cloned(),
+    );
+    envs[first..].sort_unstable_by_key(|e| e.seq);
+    if link.send_topics.contains(&SyncTopic::Anchors) {
+        envs.extend(g.reconnect_anchors(now));
+    }
+    if link.send_topics.contains(&SyncTopic::Debits) {
+        envs.extend(g.reconnect_debits(now));
+    }
+    envs
+}
+
+struct StreamPacket {
+    checkpoint: Option<TxCheckpoint>,
+    bytes: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    json_bytes: u64,
+    // Original envelopes survive failed reservations and writes. Encoded
+    // deltas and link-local dictionaries cannot cross a connection boundary.
+    durable: Vec<MeshEnvelope>,
+}
+
+enum Reservation {
+    Ready,
+    Reframe(TxCheckpoint),
+}
+
+impl StreamPacket {
+    // Wait only for this packet. Keep receiving while tokens refill and
+    // never hold the state lock across a sleep or a transport write.
+    async fn reserve(&self, state: &RwLock<NodeState>, id: &str) -> std::io::Result<Reservation> {
+        let cost = self.bytes.len() as u64 + L3_L4_OVERHEAD_TCP;
+        loop {
+            let delay = {
+                let mut g = state.write().await;
+                if g.shutting_down {
+                    return Err(std::io::Error::other("node shutting down"));
+                }
+                let now = now_unix();
+                if g.allow_tx(id, now, cost) {
+                    return Ok(Reservation::Ready);
+                }
+                if let Some(saved) = self.checkpoint.filter(|_| {
+                    g.link_stats
+                        .get(id)
+                        .is_some_and(|s| s.budget_tier == BudgetTier::HardCap)
+                }) {
+                    return Ok(Reservation::Reframe(saved));
+                }
+                g.tx_retry_delay(id, now, cost)
+                    .ok_or_else(|| std::io::Error::other("monthly traffic budget exhausted"))?
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn send(
+        &mut self,
+        state: &RwLock<NodeState>,
+        id: &str,
+        mut sink: StreamSink<'_>,
+    ) -> std::io::Result<()> {
+        sink.send_packet(
+            state,
+            id,
+            std::mem::take(&mut self.bytes),
+            &self.frames,
+            self.json_bytes,
+        )
+        .await
+    }
+
+    async fn handshake(
+        mut self,
+        state: &RwLock<NodeState>,
+        id: &str,
+        sink: StreamSink<'_>,
+    ) -> std::io::Result<()> {
+        self.reserve(state, id).await?;
+        self.send(state, id, sink).await
+    }
+}
+
+// A queued definition can outgrow the bucket when the tier changes. Roll
+// back to the last sent frame and re-encode unsent durable events so the
+// usual HardCap filter also skips payloads requiring a missing definition.
+async fn reserve_front(
+    pending: &mut VecDeque<StreamPacket>,
+    state: &RwLock<NodeState>,
+    id: &str,
+    delta: &mut WireDeltaState,
+    cipher: &E2eeCipher,
+    ssh: bool,
+) -> std::io::Result<bool> {
+    while let Some(packet) = pending.front() {
+        match packet.reserve(state, id).await? {
+            Reservation::Ready => return Ok(true),
+            Reservation::Reframe(saved) => {
+                delta.restore_tx(saved);
+                let unsent: Vec<_> = pending.drain(..).flat_map(|p| p.durable).collect();
+                *pending = stream_packets(
+                    cipher,
+                    delta,
+                    &unsent,
+                    ssh,
+                    true,
+                    batch_limit(BudgetTier::HardCap),
+                );
             }
         }
-        mark_link_error(state, &link.id, "waiting for traffic budget").await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
     }
+    Ok(false)
+}
+
+fn carry_unsent(
+    pending: VecDeque<StreamPacket>,
+    outbox: Outbox,
+    link: &LinkConfig,
+) -> Vec<MeshEnvelope> {
+    // A disconnect can race the state read after receiving a broadcast.
+    let received = outbox
+        .deferred
+        .and_then(|cursor| cursor.pending)
+        .filter(|(src, env)| src != &link.id && topic_allowed(&link.send_topics, &env.payload))
+        .map(|(_, env)| env);
+    pending
+        .into_iter()
+        .flat_map(|p| p.durable)
+        .chain(outbox.batch.into_iter().filter(|e| durable(&e.payload)))
+        .chain(received.filter(|e| durable(&e.payload)))
+        .collect()
+}
+
+// The replay owns the stream until its last packet. A failed write ends
+// the connection, so no live batch can use a partially sent delta baseline.
+async fn replay_packets(
+    state: &RwLock<NodeState>,
+    link: &LinkConfig,
+    delta: &mut WireDeltaState,
+    cipher: &E2eeCipher,
+    carry_durable: &mut Vec<MeshEnvelope>,
+) -> (VecDeque<StreamPacket>, DeferredReplay) {
+    let (mut envs, hard_cap, deferred) = {
+        let g = state.read().await;
+        let hard_cap = g
+            .link_stats
+            .get(&link.id)
+            .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
+        let now = now_unix();
+        (
+            outbound_replay(&g, link, now),
+            hard_cap,
+            DeferredReplay::new(&g, now),
+        )
+    };
+    if !carry_durable.is_empty() {
+        // Keep the timeline order of rebuilt snapshots. Sequence zero
+        // definitions are interned by name by the fresh link codec.
+        let mut seen = HashSet::new();
+        envs.extend(
+            carry_durable
+                .drain(..)
+                .filter(|e| !skew_excluded(e, deferred.eligible_watermark_ds)),
+        );
+        envs.retain(|e| e.seq == 0 || seen.insert((e.origin_name.clone(), e.incarnation, e.seq)));
+    }
+    let packets = stream_packets(
+        cipher,
+        delta,
+        &envs,
+        link.transport == LinkTransport::SshStdio,
+        hard_cap,
+        batch_limit(BudgetTier::HardCap),
+    );
+    (packets, deferred)
+}
+
+fn stream_packets(
+    cipher: &E2eeCipher,
+    delta: &mut WireDeltaState,
+    envs: &[MeshEnvelope],
+    ssh: bool,
+    hard_cap: bool,
+    limit: usize,
+) -> VecDeque<StreamPacket> {
+    let max_frame = stream_frame_limit(ssh, hard_cap);
+    let burst_limit = stream_frame_limit(ssh, true);
+    let mut checkpoints = HashMap::new();
+    let mut json_bytes = 0;
+    let mut frames = VecDeque::new();
+    let mut originals = VecDeque::new();
+    for env in envs {
+        let (encoded, oversized) = delta.encode_queued(env, max_frame, burst_limit);
+        if encoded.is_empty() {
+            continue;
+        }
+        for (i, saved) in oversized {
+            checkpoints.insert(frames.len() + i, saved);
+        }
+        json_bytes += estimate_json_equiv_bytes(&env.payload);
+        frames.extend(encoded);
+        if durable(&env.payload) {
+            // Implicit definitions can span packets. Retire the envelope
+            // only with its final frame, after the actual payload is sent.
+            originals.push_back((frames.len(), env));
+        }
+    }
+    let mut through = 0;
+    let mut packets = VecDeque::new();
+    while !frames.is_empty() {
+        let mut count = frames.len().min(limit);
+        let bytes = loop {
+            let bytes = stream_packet(cipher, &frames.make_contiguous()[..count], ssh);
+            if count == 1 || bytes.len() as u64 + L3_L4_OVERHEAD_TCP <= REPLAY_PACKET_BYTES {
+                break bytes;
+            }
+            count /= 2;
+        };
+        // Every frame above the burst is isolated by the smaller replay packet limit.
+        let checkpoint = checkpoints.remove(&through);
+        through += count;
+        let mut durable = Vec::new();
+        while originals.front().is_some_and(|(end, _)| *end <= through) {
+            durable.push(originals.pop_front().unwrap().1.clone());
+        }
+        packets.push_back(StreamPacket {
+            checkpoint,
+            bytes,
+            frames: frames.drain(..count).collect(),
+            json_bytes: std::mem::take(&mut json_bytes),
+            durable,
+        });
+    }
+    packets
 }
 
 async fn run_udp_link(
@@ -1075,7 +1568,7 @@ async fn run_udp_link(
     let mut tx_delta = WireDeltaState::default();
 
     loop {
-        let batch = outbox.next(&state, &link, relay_rx).await;
+        let batch = outbox.next(&state, &link, relay_rx, false).await;
         if batch.is_empty() {
             return;
         }
@@ -1160,7 +1653,7 @@ async fn send_udp_envelope(
             .link_stats
             .get(&link.id)
             .is_some_and(|s| s.budget_tier == BudgetTier::HardCap);
-        if (hard && !critical(&env.payload))
+        if (hard && !hard_cap_allowed(&env.payload, false))
             || !g.allow_tx(
                 &link.id,
                 now_unix(),
@@ -1194,8 +1687,11 @@ async fn run_ssh_stdio_link(
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
+    let mut carry_durable = Vec::new();
     loop {
-        let hs_envs = outbound_handshake(&state, &link).await;
+        let Some((mut tx_delta, hello)) = outbound_handshake(&state, &link).await else {
+            return;
+        };
         let remote_cmd = link
             .remote_cmd
             .clone()
@@ -1236,12 +1732,11 @@ async fn run_ssh_stdio_link(
         };
 
         let mut reader = BufReader::new(stdout).lines();
-        let mut tx_delta = WireDeltaState::default();
         let mut rx_delta = WireDeltaState::default();
         let mut outbox = Outbox::default();
         let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
         let Some(mut pending) = exchange_handshake(
-            write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &hs_envs),
+            hello.handshake(&state, &link.id, StreamSink::Ssh(&mut stdin)),
             futures_util::stream::poll_fn(|cx| {
                 std::pin::Pin::new(&mut reader)
                     .poll_next_line(cx)
@@ -1258,7 +1753,11 @@ async fn run_ssh_stdio_link(
             continue;
         };
 
+        let (mut pending_tx, deferred) =
+            replay_packets(&state, &link, &mut tx_delta, &cipher, &mut carry_durable).await;
+        outbox.deferred = Some(deferred);
         loop {
+            let queued = !pending_tx.is_empty();
             tokio::select! {
                 line_res = buffered_line(&mut pending, &mut reader) => {
                     match line_res {
@@ -1296,14 +1795,25 @@ async fn run_ssh_stdio_link(
                         _ => break,
                     }
                 }
-                batch = outbox.next(&state, &link, relay_rx) => {
-                    if batch.is_empty() || write_ssh_qwire_batch(&state, &mut stdin, &link.id, &mut tx_delta, &batch).await.is_err() {
+                ready = reserve_front(&mut pending_tx, &state, &link.id, &mut tx_delta, &cipher, true), if queued => {
+                    if matches!(ready, Ok(false)) { continue; }
+                    if ready.is_err() || pending_tx[0].send(&state, &link.id, StreamSink::Ssh(&mut stdin)).await.is_err() {
+                        break;
+                    }
+                    pending_tx.pop_front();
+                }
+                batch = outbox.next(&state, &link, relay_rx, queued) => {
+                    if batch.is_empty() || write_stream_batch(
+                        &state, &link.id, &mut tx_delta, &batch,
+                        StreamSink::Ssh(&mut stdin), Some(&mut pending_tx),
+                    ).await.is_err() {
                         break;
                     }
                 }
             }
         }
 
+        carry_durable = carry_unsent(pending_tx, outbox, &link);
         let _ = child.kill().await;
         mark_link_error(&state, &link.id, "ssh reconnecting").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1398,7 +1908,15 @@ pub(crate) async fn write_inbound_ws_batch(
     tx_delta: &mut WireDeltaState,
     envs: &[MeshEnvelope],
 ) -> std::io::Result<()> {
-    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::InboundWs(sink)).await
+    write_stream_batch(
+        state,
+        link_id,
+        tx_delta,
+        envs,
+        StreamSink::InboundWs(sink),
+        None,
+    )
+    .await
 }
 
 async fn write_ssh_qwire_batch(
@@ -1408,27 +1926,18 @@ async fn write_ssh_qwire_batch(
     tx_delta: &mut WireDeltaState,
     envs: &[MeshEnvelope],
 ) -> std::io::Result<()> {
-    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::Ssh(stdin)).await
+    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::Ssh(stdin), None).await
 }
 
-async fn write_wss_qwire_batch(
-    state: &Arc<RwLock<NodeState>>,
-    sink: &mut WebSocketSink<'_>,
-    link_id: &str,
-    tx_delta: &mut WireDeltaState,
-    envs: &[MeshEnvelope],
-) -> std::io::Result<()> {
-    write_stream_batch(state, link_id, tx_delta, envs, StreamSink::Ws(sink)).await
-}
-
-// Reserve the full encoded cost before any I/O. A refused batch must not
-// advance the dictionary or delta baseline seen by the other end.
+// Configured stream workers drain pending packets in select! alongside
+// inbound reads. A direct writer waits here instead.
 async fn write_stream_batch(
     state: &RwLock<NodeState>,
     link_id: &str,
     tx_delta: &mut WireDeltaState,
     envs: &[MeshEnvelope],
     mut sink: StreamSink<'_>,
+    pending: Option<&mut VecDeque<StreamPacket>>,
 ) -> std::io::Result<()> {
     let ssh = matches!(sink, StreamSink::Ssh(_));
     let (cipher, tier, capped) = {
@@ -1437,18 +1946,9 @@ async fn write_stream_batch(
         (
             E2eeCipher::from_psk(&g.config.cluster_psk),
             stats.map(|s| s.budget_tier).unwrap_or_default(),
-            stats.is_some_and(|s| s.monthly_cap_mb > 0.0),
+            stats.is_some_and(|s| s.monthly_cap_mb != 0.0),
         )
     };
-    let critical_only = envs.iter().all(|e| critical(&e.payload));
-    if tier == BudgetTier::HardCap && !critical_only {
-        return Ok(());
-    }
-    let mut staged = capped.then(|| tx_delta.clone());
-    let frames = staged.as_mut().unwrap_or(tx_delta).encode_link(envs);
-    if frames.is_empty() {
-        return Ok(());
-    }
     // Include implicit dictionary frames in the packet limit. Normal
     // handshakes retain the original v2 chunk size.
     let limit = if tier == BudgetTier::Normal {
@@ -1456,6 +1956,65 @@ async fn write_stream_batch(
     } else {
         batch_limit(tier)
     };
+    if (capped || pending.is_some()) && envs.iter().any(|e| durable(&e.payload)) {
+        // The tier can change after the outbox drained a mixed batch.
+        let filtered;
+        let envs = if tier == BudgetTier::HardCap && envs.iter().any(|e| !durable(&e.payload)) {
+            filtered = envs
+                .iter()
+                .filter(|e| durable(&e.payload))
+                .cloned()
+                .collect::<Vec<_>>();
+            &filtered[..]
+        } else {
+            envs
+        };
+        if let Some(queue) = pending {
+            // No later delta can be encoded until the queue drains. A failed
+            // reservation or write closes the stream and discards its codec.
+            queue.extend(stream_packets(
+                &cipher,
+                tx_delta,
+                envs,
+                ssh,
+                tier == BudgetTier::HardCap,
+                limit,
+            ));
+        } else {
+            let mut next = tx_delta.clone();
+            let mut queue = stream_packets(
+                &cipher,
+                &mut next,
+                envs,
+                ssh,
+                tier == BudgetTier::HardCap,
+                limit,
+            );
+            while reserve_front(&mut queue, state, link_id, &mut next, &cipher, ssh).await? {
+                let packet = queue.pop_front().unwrap();
+                sink.send_packet(
+                    state,
+                    link_id,
+                    packet.bytes,
+                    &packet.frames,
+                    packet.json_bytes,
+                )
+                .await?;
+            }
+            *tx_delta = next;
+        }
+        return Ok(());
+    }
+    // Ephemeral updates may be skipped without advancing the delta baseline.
+    let critical_only = envs.iter().all(|e| hard_cap_allowed(&e.payload, true));
+    if tier == BudgetTier::HardCap && !critical_only {
+        return Ok(());
+    }
+    let mut staged = capped.then(|| tx_delta.clone());
+    let frames = staged
+        .as_mut()
+        .unwrap_or(tx_delta)
+        .encode_stream(envs, stream_frame_limit(ssh, tier == BudgetTier::HardCap));
     let packets: Vec<_> = frames
         .chunks(limit)
         .map(|chunk| stream_packet(&cipher, chunk, ssh))
@@ -1481,10 +2040,36 @@ async fn write_stream_batch(
         .map(|e| estimate_json_equiv_bytes(&e.payload))
         .fold(0u64, u64::saturating_add);
     for (packet, chunk) in packets.into_iter().zip(frames.chunks(limit)) {
+        sink.send_packet(
+            state,
+            link_id,
+            packet,
+            chunk,
+            std::mem::take(&mut json_total),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl StreamSink<'_> {
+    async fn send_packet(
+        &mut self,
+        state: &RwLock<NodeState>,
+        link_id: &str,
+        packet: Vec<u8>,
+        chunk: &[Vec<u8>],
+        json_bytes: u64,
+    ) -> std::io::Result<()> {
+        let ssh = matches!(self, StreamSink::Ssh(_));
         let wire = packet.len() as u64;
-        match &mut sink {
+        match self {
             StreamSink::Ssh(writer) => {
-                writer.write_all(&packet).await?;
+                // A single dictionary frame may exceed the packet target.
+                // Split writes without changing the QW1 line or delta framing.
+                for chunk in packet.chunks(REPLAY_PACKET_BYTES as usize) {
+                    writer.write_all(chunk).await?;
+                }
                 writer.flush().await?;
             }
             StreamSink::Ws(writer) => writer
@@ -1497,7 +2082,7 @@ async fn write_stream_batch(
                 .map_err(std::io::Error::other)?,
         }
         let mut g = state.write().await;
-        if (ssh || matches!(sink, StreamSink::InboundWs(_))) && !g.link_stats.contains_key(link_id)
+        if (ssh || matches!(self, StreamSink::InboundWs(_))) && !g.link_stats.contains_key(link_id)
         {
             g.link_stats.insert(
                 link_id.to_owned(),
@@ -1509,16 +2094,9 @@ async fn write_stream_batch(
                 },
             );
         }
-        account_tx(
-            &mut g,
-            link_id,
-            chunk,
-            wire,
-            L3_L4_OVERHEAD_TCP,
-            std::mem::take(&mut json_total),
-        );
+        account_tx(&mut g, link_id, chunk, wire, L3_L4_OVERHEAD_TCP, json_bytes);
+        Ok(())
     }
-    Ok(())
 }
 
 /// Outbound WSS link with transparent `direct` / `system` / manual `http://` / manual `socks5://` proxy connector!
@@ -1528,8 +2106,11 @@ async fn run_wss_link(
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
     relay_rx: &mut broadcast::Receiver<(String, MeshEnvelope)>,
 ) {
+    let mut carry_durable = Vec::new();
     'connect: loop {
-        let envs = outbound_handshake(&state, &link).await;
+        let Some((mut tx_delta, hello)) = outbound_handshake(&state, &link).await else {
+            return;
+        };
         let eff_proxy = state.read().await.config.effective_proxy(&link.proxy);
         let url_str = if link.endpoint.starts_with("ws://") || link.endpoint.starts_with("wss://") {
             link.endpoint.clone()
@@ -1558,13 +2139,12 @@ async fn run_wss_link(
         };
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
-        let mut tx_delta = WireDeltaState::default();
         let mut rx_delta = WireDeltaState::default();
         let mut outbox = Outbox::default();
         let psk = state.read().await.config.cluster_psk.clone();
         let cipher = E2eeCipher::from_psk(&psk);
         let Some(pending) = exchange_handshake(
-            write_wss_qwire_batch(&state, &mut ws_tx, &link.id, &mut tx_delta, &envs),
+            hello.handshake(&state, &link.id, StreamSink::Ws(&mut ws_tx)),
             &mut ws_rx,
             |message, delta| match message {
                 Message::Binary(p) => has_identity(&cipher, delta, p),
@@ -1581,71 +2161,107 @@ async fn run_wss_link(
             continue 'connect;
         };
         let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
-        loop {
-            tokio::select! {
-                msg = ws_rx.next() => {
-                    match msg {
-                        Some(Ok(Message::Binary(pkt))) => {
-                            let now_u = now_unix();
-                            let psk = state.read().await.config.cluster_psk.clone();
-                            let cipher = E2eeCipher::from_psk(&psk);
-                            let Some(frames) = stream_frames(&cipher, &mut rx_delta, &pkt) else {
-                                break;
-                            };
-                            for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
-                                if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
-                                    if let Some(rtt) = outbox.rtt(echo_seq) {
-                                        if let Some(ls) = state.write().await.link_stats.get_mut(&link.id) {
-                                            ls.rtt_ms = Some(rtt);
-                                        }
-                                    }
-                                }
-                                let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
-                                let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                                handle_inbound_envelope(
-                                    &state,
-                                    &relay_tx,
-                                    &link.id,
-                                    &env,
-                                    plain_len,
-                                    wire_share,
-                                    hdr_share,
-                                    idx == 0,
-                                    now_u,
-                                )
-                                .await;
-                            }
-                        }
-                        Some(Ok(Message::Ping(p))) => {
-                            // WebSocket control frames sit outside the QWIRE codec.
-                            let bytes = p.len() as u64;
-                            {
-                                let mut g = state.write().await;
-                                g.record_traffic(&link.id, now_unix(), false, bytes, L3_L4_OVERHEAD_TCP);
-                                if !g.allow_tx(&link.id, now_unix(), bytes + L3_L4_OVERHEAD_TCP) {
-                                    break;
+        let (mut pending_tx, deferred) =
+            replay_packets(&state, &link, &mut tx_delta, &cipher, &mut carry_durable).await;
+        outbox.deferred = Some(deferred);
+        // The reader must never wait for the sink. Only the newest heartbeat
+        // echo matters, and tungstenite flushes automatic pongs on the next poll.
+        let (echo_tx, mut echo_rx) = tokio::sync::watch::channel(0u64);
+        let read = async {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                match msg {
+                    Message::Binary(pkt) => {
+                        let now_u = now_unix();
+                        let psk = state.read().await.config.cluster_psk.clone();
+                        let cipher = E2eeCipher::from_psk(&psk);
+                        let Some(frames) = stream_frames(&cipher, &mut rx_delta, &pkt) else {
+                            break;
+                        };
+                        for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                            if let WirePayload::Heartbeat { echo_seq, .. } = env.payload {
+                                if echo_seq != 0 {
+                                    echo_tx.send_replace(echo_seq);
                                 }
                             }
-                            if ws_tx.send(Message::Pong(p)).await.is_err() {
-                                break;
-                            }
-                            state.write().await.record_traffic(&link.id, now_unix(), true, bytes, L3_L4_OVERHEAD_TCP);
+                            handle_inbound_envelope(
+                                &state,
+                                &relay_tx,
+                                &link.id,
+                                &env,
+                                plain_len,
+                                if idx == 0 { pkt.len() as u64 } else { 0 },
+                                if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 },
+                                idx == 0,
+                                now_u,
+                            )
+                            .await;
                         }
-                        Some(Ok(Message::Pong(p))) => {
-                            state.write().await.record_traffic(&link.id, now_unix(), false, p.len() as u64, L3_L4_OVERHEAD_TCP);
-                        }
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => {}
                     }
+                    Message::Ping(p) => {
+                        let bytes = p.len() as u64;
+                        let mut g = state.write().await;
+                        g.record_traffic(&link.id, now_unix(), false, bytes, L3_L4_OVERHEAD_TCP);
+                        if !g.allow_tx(&link.id, now_unix(), bytes + L3_L4_OVERHEAD_TCP) {
+                            break;
+                        }
+                        g.record_traffic(&link.id, now_unix(), true, bytes, L3_L4_OVERHEAD_TCP);
+                    }
+                    Message::Pong(p) => {
+                        state.write().await.record_traffic(
+                            &link.id,
+                            now_unix(),
+                            false,
+                            p.len() as u64,
+                            L3_L4_OVERHEAD_TCP,
+                        );
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                batch = outbox.next(&state, &link, relay_rx) => {
-                    if batch.is_empty() || write_wss_qwire_batch(&state, &mut ws_tx, &link.id, &mut tx_delta, &batch).await.is_err() {
-                        break;
+            }
+        };
+        // Keep unencoded durable events available for reconnect if the reader
+        // closes while write_stream_batch is waiting for the state lock.
+        let mut in_flight = Vec::new();
+        let write = async {
+            loop {
+                let queued = !pending_tx.is_empty();
+                tokio::select! {
+                    Ok(()) = echo_rx.changed() => {
+                        let echo = *echo_rx.borrow_and_update();
+                        if let Some(rtt) = outbox.rtt(echo) {
+                            if let Some(ls) = state.write().await.link_stats.get_mut(&link.id) {
+                                ls.rtt_ms = Some(rtt);
+                            }
+                        }
+                    }
+                    ready = reserve_front(&mut pending_tx, &state, &link.id, &mut tx_delta, &cipher, false), if queued => {
+                        if matches!(ready, Ok(false)) { continue; }
+                        if ready.is_err() || pending_tx[0].send(&state, &link.id, StreamSink::Ws(&mut ws_tx)).await.is_err() {
+                            break;
+                        }
+                        pending_tx.pop_front();
+                    }
+                    batch = outbox.next(&state, &link, relay_rx, queued) => {
+                        in_flight = batch;
+                        if in_flight.is_empty() || write_stream_batch(
+                            &state, &link.id, &mut tx_delta, &in_flight,
+                            StreamSink::Ws(&mut ws_tx), Some(&mut pending_tx),
+                        ).await.is_err() {
+                            break;
+                        }
+                        in_flight.clear();
                     }
                 }
             }
+        };
+        tokio::select! {
+            _ = read => {}
+            _ = write => {}
         }
+        outbox.batch.extend(in_flight);
 
+        carry_durable = carry_unsent(pending_tx, outbox, &link);
         drop((ws_tx, ws_rx));
         mark_link_error(&state, &link.id, "ws reconnecting").await;
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1799,6 +2415,30 @@ async fn mark_link_error(state: &Arc<RwLock<NodeState>>, link_id: &str, err: &st
     }
 }
 
+// A full queue and a pending final flush are both healthy while stdout
+// advances. Start a fresh grace period after an idle connection.
+async fn while_stdout_progresses<F: std::future::Future>(
+    work: F,
+    start: Instant,
+    last_stdout_progress_ms: &AtomicU64,
+) -> Option<F::Output> {
+    const STALL_MS: u64 = 1600;
+    let waiting_since = start.elapsed().as_millis() as u64;
+    tokio::pin!(work);
+    loop {
+        let last = waiting_since.max(last_stdout_progress_ms.load(Ordering::Relaxed));
+        let idle = (start.elapsed().as_millis() as u64).saturating_sub(last);
+        if idle >= STALL_MS {
+            return None;
+        }
+        if let Ok(result) =
+            tokio::time::timeout(Duration::from_millis(STALL_MS - idle), &mut work).await
+        {
+            return Some(result);
+        }
+    }
+}
+
 /// SSH only transports encrypted lines. The daemon owns all state and workers.
 pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1826,6 +2466,9 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
     // Tokio's blocking pool, which the runtime waits for during shutdown.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let (done, drained) = tokio::sync::oneshot::channel();
+    let start = Instant::now();
+    let last_stdout_progress_ms = Arc::new(AtomicU64::new(0));
+    let progress = last_stdout_progress_ms.clone();
     std::thread::Builder::new()
         .name("stdio-writer".into())
         .spawn(move || {
@@ -1839,9 +2482,11 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
                 {
                     break;
                 }
+                progress.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
             let _ = done.send(());
         })?;
+    let mut stalled = false;
     let result = tokio::select! {
         r = async {
             while let Some(line) = rx.recv().await {
@@ -1850,15 +2495,22 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
             wr.flush().await
         } => r,
         r = async {
-            let mut buf = [0; 16384];
+            // Bound each blocking write so a 4 KiB/s reader can report
+            // progress every quarter second, even during a long replay.
+            let mut buf = [0; 1024];
             loop {
                 let n = rd.read(&mut buf).await?;
                 if n == 0 { break; }
                 // A stalled queue also prevents reading daemon EOF. Close the
                 // session on sustained backpressure instead of dropping bytes.
                 let send = out_tx.send(buf[..n].to_vec());
-                if !matches!(tokio::time::timeout(Duration::from_secs(1), send).await, Ok(Ok(()))) {
-                    break;
+                match while_stdout_progresses(send, start, &last_stdout_progress_ms).await {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) => break,
+                    None => {
+                        stalled = true;
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -1866,7 +2518,9 @@ pub async fn bridge_stdio(endpoint: &str) -> std::io::Result<()> {
         _ = out_tx.closed() => Ok(()),
     };
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(300), drained).await;
+    if !stalled {
+        let _ = while_stdout_progresses(drained, start, &last_stdout_progress_ms).await;
+    }
     if let Err(e) = result {
         if !matches!(
             e.kind(),
@@ -1894,7 +2548,7 @@ pub async fn run_stdio_peer_loop<
     let mut tx_delta = WireDeltaState::default();
     let mut rx_delta = WireDeltaState::default();
 
-    let handshake = build_dict_handshake_envs(&state).await;
+    let handshake = dict_handshake(&*state.read().await, false);
     let cipher = E2eeCipher::from_psk(&state.read().await.config.cluster_psk);
     let Some(mut pending) = exchange_handshake(
         write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &handshake),
@@ -1912,58 +2566,98 @@ pub async fn run_stdio_peer_loop<
         return;
     };
 
-    loop {
-        tokio::select! {
-            line_res = buffered_line(&mut pending, &mut stdin_lines) => {
-                match line_res {
-                    Ok(Some(line)) => {
-                        let s = line.trim();
-                        let Some(frames) = ssh_frames(&state, &mut rx_delta, s).await else {
-                            break;
-                        };
-                        let now_u = now_unix();
-                        let mut ack_hb_seq = None;
-                        for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
-                            if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                                ack_hb_seq = Some(env.seq);
-                            }
-                            let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
-                            let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                            handle_inbound_envelope(
-                                &state,
-                                &relay_tx,
-                                &link_id,
-                                &env,
-                                plain_len,
-                                wire_share,
-                                hdr_share,
-                                idx == 0,
-                                now_u,
-                            )
-                            .await;
-                        }
-                        if let Some(echo) = ack_hb_seq {
-                            let ack_env = build_heartbeat_env(&mut *state.write().await, echo);
-                            if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[ack_env])
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            res = relay_rx.recv() => {
-                if let Ok((src_id, env)) = res {
-                    if src_id == link_id {
-                        continue;
-                    }
-                    if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &[env]).await.is_err() { break; }
-                }
+    // Only identity is deadline-bound. Use the outbound replay builder so
+    // model definitions, snapshots and durable events share one delta stream.
+    let link = LinkConfig {
+        id: link_id.clone(),
+        transport: LinkTransport::SshStdio,
+        ..Default::default()
+    };
+    let (mut pending_tx, mut deferred) =
+        replay_packets(&state, &link, &mut tx_delta, &cipher, &mut Vec::new()).await;
+    // Keep reading while a write is backpressured, even when both peers
+    // replay at once. One writer owns the codec and never interleaves deltas.
+    let (ack_tx, mut ack_rx) = tokio::sync::watch::channel(0u64);
+    let write = async {
+        while let Ok(true) = reserve_front(
+            &mut pending_tx,
+            &state,
+            &link_id,
+            &mut tx_delta,
+            &cipher,
+            true,
+        )
+        .await
+        {
+            let mut packet = pending_tx.pop_front().unwrap();
+            if packet
+                .send(&state, &link_id, StreamSink::Ssh(&mut stdout))
+                .await
+                .is_err()
+            {
+                return;
             }
         }
+        if !pending_tx.is_empty() {
+            return;
+        }
+        loop {
+            let batch = tokio::select! {
+                // Only the latest heartbeat needs an echo after a slow replay.
+                Ok(()) = ack_rx.changed() => {
+                    let echo = *ack_rx.borrow_and_update();
+                    vec![build_heartbeat_env(&mut *state.write().await, echo)]
+                }
+                res = deferred.next(&state, &link_id, &mut relay_rx) => {
+                    // On lag, close the session so the peer reconnects and replays.
+                    let Ok((batch, _)) = res else { break };
+                    if batch.is_empty() { continue; }
+                    batch
+                }
+            };
+            if write_ssh_qwire_batch(&state, &mut stdout, &link_id, &mut tx_delta, &batch)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    };
+    let read = async {
+        while let Ok(Some(line)) = buffered_line(&mut pending, &mut stdin_lines).await {
+            let s = line.trim();
+            let Some(frames) = ssh_frames(&state, &mut rx_delta, s).await else {
+                break;
+            };
+            let now_u = now_unix();
+            let mut ack_hb_seq = None;
+            for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                    ack_hb_seq = Some(env.seq);
+                }
+                let wire_share = if idx == 0 { s.len() as u64 + 1 } else { 0 };
+                let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
+                handle_inbound_envelope(
+                    &state,
+                    &relay_tx,
+                    &link_id,
+                    &env,
+                    plain_len,
+                    wire_share,
+                    hdr_share,
+                    idx == 0,
+                    now_u,
+                )
+                .await;
+            }
+            if let Some(echo) = ack_hb_seq {
+                ack_tx.send_replace(echo);
+            }
+        }
+    };
+    tokio::select! {
+        _ = read => {}
+        _ = write => {}
     }
     state.write().await.link_stats.remove(&link_id);
 }
@@ -2044,6 +2738,626 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_preserves_credit_drop_before_a_rebound() {
+        let dir = crate::regression::TestDir::new();
+        let mut peer = dir.boot();
+        let poll = |seq, tick, credits: i64| {
+            let mut env = envelope(
+                seq,
+                WirePayload::AnchorResidual {
+                    pool: PoolCode::Codex,
+                    server_rem_ubp: 0,
+                    window_5h_ubp: -1,
+                    reset_ts_sec: 10_000,
+                    credits_x100: credits * 100,
+                },
+            );
+            env.ts_ds = tick;
+            env
+        };
+        assert!(peer.ingest_remote_envelope(&poll(1, 9900, 500), 990.));
+        let mut batch = Vec::new();
+        coalesce_push(&mut batch, poll(2, 10000, 450));
+        let mut absent = poll(3, 10001, 0);
+        if let WirePayload::AnchorResidual { credits_x100, .. } = &mut absent.payload {
+            *credits_x100 = -1;
+        }
+        coalesce_push(&mut batch, absent);
+        assert_eq!(batch.len(), 2);
+        coalesce_push(&mut batch, poll(4, 10002, 500));
+        assert_eq!(batch.len(), 3);
+        for env in &batch {
+            assert!(peer.ingest_remote_envelope(env, 1000.2));
+        }
+        let live = &peer.build_live_json(1000.2)["codex"];
+        assert_eq!(live["credits"], 450.);
+        // The first hour uses a minimum half-hour of coverage.
+        assert_eq!(live["credits_rate_1h"], 100.);
+    }
+
+    #[test]
+    fn codex_coalescing_preserves_both_sides_of_an_intervening_peer_poll() {
+        use crate::regression::codex_wire;
+        let dir = TestDir::new();
+        let mut peer = dir.boot();
+        assert!(peer.ingest_remote_envelope(&codex_wire("q", 1, 1, 1001, 0, 10000, 450), 1002.));
+        let mut batch = Vec::new();
+        coalesce_push(&mut batch, codex_wire("p", 1, 1, 1000, 99, 20000, 500));
+        coalesce_push(&mut batch, codex_wire("p", 1, 2, 1002, 98, 20000, 500));
+        assert_eq!(batch.len(), 2);
+        for env in batch {
+            assert!(peer.ingest_remote_envelope(&env, 1002.));
+        }
+        assert_eq!(peer.build_live_json(1002.)["codex"]["credits"], 500.);
+    }
+
+    #[tokio::test]
+    async fn r14_02_undated_zero_preserves_same_tick_fallback_in_every_order() {
+        use crate::regression::{check_codex_recovery, codex_wire, THREE_POLL_ORDERS};
+        let polls = [
+            codex_wire("q", 1, 1, 1000, 99, 10000, 500),
+            codex_wire("p", 1, 1, 1020, 4, 0, 500),
+            codex_wire("p", 1, 2, 1020, 0, 0, 450),
+        ];
+        for order in THREE_POLL_ORDERS {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            let mut batch = Vec::new();
+            for i in order {
+                coalesce_push(&mut batch, polls[i].clone());
+            }
+            assert_eq!(batch.len(), 3, "{order:?}");
+            for poll in batch {
+                st.ingest_remote_envelope(&poll, 1020.);
+            }
+            check_codex_recovery(&dir, st, |s| {
+                assert_eq!(s.pools[0].rem_pct, Some(4.), "{order:?}");
+                assert_eq!(
+                    s.build_live_json(1020.)["codex"]["rem_pct"],
+                    4.,
+                    "{order:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn r16_03_undated_exhaustion_matches_coalescing_live_and_history() {
+        use crate::regression::codex_wire;
+        for (ubp, exhausted) in [(500, true), (501, true), (504, true), (505, false)] {
+            let mut low = codex_wire("p", 1, 2, 1020, 0, 0, 500);
+            if let WirePayload::AnchorResidual { server_rem_ubp, .. } = &mut low.payload {
+                *server_rem_ubp = ubp;
+            }
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            assert!(st.ingest_remote_envelope(&low, 1020.));
+            assert_eq!(
+                st.build_live_json(1020.)["codex"]["credits_mode"],
+                exhausted
+            );
+            let h = st.history_snapshot(0., 1020.).build_history_json().unwrap();
+            assert_eq!(
+                h["series"][0]["codex_smooth_pct"],
+                if exhausted { 0.005 } else { 0.0051 }
+            );
+
+            let fallback = codex_wire("p", 1, 1, 1020, 4, 0, 500);
+            for polls in [[&low, &fallback], [&fallback, &low]] {
+                let mut batch = Vec::new();
+                for poll in polls {
+                    coalesce_push(&mut batch, poll.clone());
+                }
+                assert_eq!(batch.len(), if exhausted { 2 } else { 1 });
+                let dir = TestDir::new();
+                let mut peer = dir.boot();
+                for poll in batch {
+                    peer.ingest_remote_envelope(&poll, 1020.);
+                }
+                // The delayed opening must disqualify only the exhausted variant.
+                peer.ingest_remote_envelope(&codex_wire("q", 1, 1, 1000, 99, 10000, 500), 1020.);
+                assert_eq!(
+                    peer.pools[0].rem_pct,
+                    Some(if exhausted { 4. } else { 0.00505 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_coalescing_respects_origins_deadlines_and_incarnations() {
+        use crate::regression::codex_wire;
+        let mut batch = Vec::new();
+        for env in [
+            codex_wire("p", 1, 1, 1000, 0, 10000, 500),
+            codex_wire("q", 1, 1, 1010, 0, 10000, 450),
+            codex_wire("p", 1, 2, 1010, 0, 9500, 450),
+            codex_wire("p", 1, 3, 1010, 1, 10000, 450),
+            codex_wire("p", 2, 1, 1020, 0, 10000, 400),
+        ] {
+            coalesce_push(&mut batch, env);
+        }
+        assert_eq!(batch.len(), 5);
+        coalesce_push(&mut batch, codex_wire("p", 2, 2, 1010, 2, 0, 500));
+        coalesce_push(&mut batch, codex_wire("p", 1, 4, 1010, 0, 9500, 400));
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[1].origin_name, "q");
+        assert_eq!(batch[3].incarnation, 2);
+    }
+
+    #[tokio::test]
+    async fn r23_01_dominated_vote_reaches_peers_live_and_after_recovery() {
+        check_losing_vote_relay(400, 3, 1, 500).await;
+    }
+
+    #[tokio::test]
+    async fn r24_01_same_incarnation_loser_keeps_its_longer_route_in_both_orders() {
+        check_losing_vote_relay(500, 2, 2, 490).await;
+    }
+
+    async fn check_losing_vote_relay(loser_credits: i64, inc: u32, seq: u64, winner_credits: i64) {
+        use crate::regression::{check_codex_recovery, codex_wire};
+        let old = codex_wire("p", 1, 1, 1000, 0, 10000, 300);
+        let a = codex_wire("p", 2, 1, 1000, 99, 10000, loser_credits);
+        let mut b = codex_wire("p", inc, seq, 1000, 99, 10000, winner_credits);
+        b.ttl = 1;
+        let short = MeshEnvelope {
+            ttl: 1,
+            ..a.clone()
+        };
+        let downstream = |frames: &[MeshEnvelope]| {
+            assert_eq!(frames.len(), 1);
+            let e = &frames[0];
+            assert_eq!((e.incarnation, e.seq, e.ttl), (2, 1, 3));
+            let dir = TestDir::new();
+            let mut peer = dir.boot_as("downstream");
+            assert!(peer.ingest_remote_envelope(&old, 1000.));
+            assert_eq!(peer.pools[0].rem_pct, Some(0.));
+            assert!(peer.ingest_remote_envelope(e, 1000.));
+            let live = peer.build_live_json(1000.);
+            assert_eq!(live["codex"]["rem_pct"], 99.);
+            assert_eq!(live["codex"]["credits"], loser_credits as f64);
+        };
+        for order in [vec![&a, &b], vec![&b, &a], vec![&b, &short, &a]] {
+            let mut batch = Vec::new();
+            for e in &order {
+                coalesce_push(&mut batch, (*e).clone());
+            }
+            assert_eq!(batch.len(), 2);
+            let udp_dir = TestDir::new();
+            let mut udp = udp_dir.boot_as("udp");
+            for e in batch {
+                udp.ingest_remote_envelope(&e, 1000.);
+            }
+            downstream(udp.outbound_queue.make_contiguous());
+            let dir = TestDir::new();
+            let relay = Arc::new(RwLock::new(dir.boot()));
+            let (tx, mut rx) = broadcast::channel(8);
+            for env in order {
+                handle_inbound_envelope(&relay, &tx, "source", env, 1, 1, 1, true, 1000.).await;
+                if env.incarnation == 2 && env.seq == 1 && env.ttl == 1 {
+                    let s = relay.read().await;
+                    assert_eq!(s.persisted_anchors[1].relay_ttl, Some(0));
+                    assert!(s.reconnect_anchors(1000.).is_empty());
+                    assert!(s.outbound_queue.is_empty() && rx.is_empty());
+                }
+            }
+            let mut relay = Arc::into_inner(relay).unwrap().into_inner();
+            let mut live: Vec<_> = relay.outbound_queue.drain(..).collect();
+            while let Ok((_, e)) = rx.try_recv() {
+                live.push(e);
+            }
+            downstream(&live);
+            assert_eq!(relay.codec_stats.relayed_frames, 1);
+            assert_eq!(relay.codec_stats.dedup_dropped, 0);
+            // Force a WAL rewrite even though both Codex votes must survive.
+            relay.record_local_debit(1000., PoolCode::Gemini, "test", 1000, 1., 0);
+            check_codex_recovery(&dir, relay, |s| {
+                let live = s.build_live_json(1000.);
+                assert_eq!(live["codex"]["rem_pct"], 99.);
+                assert_eq!(live["codex"]["credits"], winner_credits as f64);
+                assert_eq!(s.persisted_anchors.len(), 2);
+                assert!(s.persisted_anchors.iter().all(|a| !a.floor_only));
+                assert_eq!(s.compacted_anchors(1_500_000.), s.persisted_anchors);
+                downstream(&s.reconnect_anchors(1000.));
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r24_02_established_cutoff_relays_losing_rollover_immediately_in_both_orders() {
+        use crate::regression::codex_wire;
+        let p = codex_wire("p", 2, 1, 900, 0, 5000, 500);
+        let a = codex_wire("p", 2, 2, 1000, 99, 10000, 500);
+        let mut b = codex_wire("q", 1, 1, 1000, 99, 10000, 500);
+        b.ttl = 1;
+        for order in [[&p, &a, &b], [&p, &b, &a]] {
+            let dir = TestDir::new();
+            let peer_dir = TestDir::new();
+            let relay = Arc::new(RwLock::new(dir.boot_as("relay")));
+            let mut peer = peer_dir.boot_as("downstream");
+            let (tx, mut rx) = broadcast::channel(8);
+            for env in order {
+                handle_inbound_envelope(&relay, &tx, "source", env, 1, 1, 1, true, 1000.).await;
+                if env.origin_name == "p" {
+                    let (src, frame) = rx.try_recv().unwrap();
+                    assert_eq!(src, "source");
+                    assert_eq!(
+                        (
+                            frame.origin_name.as_str(),
+                            frame.incarnation,
+                            frame.seq,
+                            frame.ttl
+                        ),
+                        ("p", 2, env.seq, 3)
+                    );
+                    assert!(peer.ingest_remote_envelope(&frame, 1000.));
+                    assert_eq!(
+                        peer.pools[0].rem_pct,
+                        Some(if env.seq == 1 { 0. } else { 99. })
+                    );
+                }
+                assert!(rx.is_empty() && relay.read().await.outbound_queue.is_empty());
+            }
+            handle_inbound_envelope(&relay, &tx, "source", &a, 1, 1, 1, true, 1000.).await;
+            let relay = relay.read().await;
+            assert!(rx.is_empty() && relay.outbound_queue.is_empty());
+            assert_eq!(relay.pools[0].last_anchor_origin, "q");
+            assert_eq!(relay.persisted_anchors.len(), 3);
+            assert_eq!(relay.codec_stats.relayed_frames, 2);
+            assert_eq!(relay.codec_stats.dedup_dropped, 1);
+            assert_eq!(peer.build_live_json(1000.)["codex"]["rem_pct"], 99.);
+        }
+    }
+
+    #[tokio::test]
+    async fn r18_03_stronger_routes_reach_the_third_node_once_in_either_order() {
+        for order in [[2, 4], [4, 2]] {
+            let (da, db, dc) = (TestDir::new(), TestDir::new(), TestDir::new());
+            let a = Arc::new(RwLock::new(da.boot_as("a")));
+            let b = Arc::new(RwLock::new(db.boot_as("b")));
+            let mut c = dc.boot_as("c");
+            let (tx, mut rx) = broadcast::channel(8);
+            let mut deliveries = 0;
+            for ttl in order {
+                let mut frames = vec![envelope(1, anchor(PoolCode::Codex)), envelope(2, debit())];
+                for env in &mut frames {
+                    env.ttl = ttl;
+                }
+                for relay in [&a, &b] {
+                    for env in &frames {
+                        handle_inbound_envelope(relay, &tx, "source", env, 1, 1, 1, true, 1020.)
+                            .await;
+                    }
+                    frames.clear();
+                    while let Ok((_, env)) = rx.try_recv() {
+                        frames.push(env);
+                    }
+                    frames.extend(relay.write().await.outbound_queue.drain(..));
+                }
+                for env in frames {
+                    assert_eq!(env.ttl, 2);
+                    assert!(c.ingest_remote_envelope(&env, 1020.));
+                    deliveries += 1;
+                }
+            }
+            assert_eq!(deliveries, 2);
+            for node in [&*a.read().await, &*b.read().await, &c] {
+                assert_eq!(node.persisted_anchors.len(), 1);
+                assert_eq!(node.debits.len(), 1);
+            }
+            // R19-05: the first relay forwards both upgrades and drops
+            // both weaker duplicates in the reverse order.
+            let stats = &a.read().await.codec_stats;
+            let expected = if order == [2, 4] { (4, 0) } else { (2, 2) };
+            assert_eq!((stats.relayed_frames, stats.dedup_dropped), expected);
+        }
+    }
+
+    #[test]
+    fn r18_03_coalescing_keeps_the_highest_anchor_ttl() {
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let mut batch = Vec::new();
+            for ttl in [1, 3, 1] {
+                let mut env = envelope(1, anchor(pool));
+                env.ttl = ttl;
+                coalesce_push(&mut batch, env);
+            }
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].ttl, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn r9_03_losing_cutoff_reaches_peer_before_relay_sees_the_withdrawn_vote() {
+        use crate::regression::codex_wire;
+        let relay_dir = TestDir::new();
+        let downstream_dir = TestDir::new();
+        let relay = Arc::new(RwLock::new(relay_dir.boot_as("relay")));
+        let mut downstream = downstream_dir.boot_as("downstream");
+        let (tx, mut rx) = broadcast::channel(8);
+        let old = codex_wire("p", 1, 1, 1010, 0, 10000, 450);
+        let winner = codex_wire("q", 1, 1, 1000, 99, 10000, 500);
+        let cutoff = codex_wire("p", 2, 1, 1000, 100, 10000, 500);
+        assert!(downstream.ingest_remote_envelope(&old, 1020.));
+        for source in [&winner, &cutoff, &old, &cutoff] {
+            handle_inbound_envelope(&relay, &tx, "source", source, 1, 1, 1, true, 1020.).await;
+        }
+        for source in [&winner, &cutoff, &old] {
+            let (_, forwarded) = rx.try_recv().unwrap();
+            assert_eq!(forwarded.origin_name, source.origin_name);
+            assert_eq!(forwarded.incarnation, source.incarnation);
+            assert_eq!(forwarded.ttl, source.ttl - 1);
+            downstream.ingest_remote_envelope(&forwarded, 1020.);
+        }
+        assert!(rx.try_recv().is_err());
+        for s in [&*relay.read().await, &downstream] {
+            let live = &s.build_live_json(1020.)["codex"];
+            assert_eq!(live["rem_pct"], 99.);
+            assert_eq!(live["credits"], 500.);
+        }
+    }
+
+    #[tokio::test]
+    async fn r9_03_earlier_losing_cutoff_relays_once_and_respects_hop_policy() {
+        use crate::regression::codex_wire;
+        for (enabled, ttl, expected) in [(true, 2, Some(1)), (false, 4, None), (true, 1, None)] {
+            let dir = TestDir::new();
+            let mut node = dir.boot();
+            node.config.links.push(LinkConfig {
+                id: "source".into(),
+                relay_forward: enabled,
+                ..Default::default()
+            });
+            for t in [990, 1000] {
+                assert!(node.ingest_remote_envelope(
+                    &codex_wire("q", 1, t as u64, t, 99, 10000, 500),
+                    1020.
+                ));
+            }
+            assert!(
+                !node.ingest_remote_envelope(&codex_wire("p", 2, 2, 1000, 100, 10000, 500), 1020.)
+            );
+            let relay = Arc::new(RwLock::new(node));
+            let (tx, mut rx) = broadcast::channel(8);
+            // Each distinct losing vote can reach a different set of peers.
+            for (inc, seq) in [(2, 1), (2, 3), (1, 4)] {
+                let mut env = codex_wire("p", inc, seq, 990, 100, 10000, 500);
+                env.ttl = ttl;
+                handle_inbound_envelope(&relay, &tx, "source", &env, 1, 1, 1, true, 1020.).await;
+                assert_eq!(
+                    rx.try_recv().ok().map(|(_, e)| (e.seq, e.ttl)),
+                    expected.map(|ttl| (seq, ttl))
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_incarnation_vote_retracts_later_poll_downstream() {
+        use crate::regression::codex_wire;
+        let relay_dir = TestDir::new();
+        let downstream_dir = TestDir::new();
+        let relay = Arc::new(RwLock::new(relay_dir.boot_as("relay")));
+        let mut downstream = downstream_dir.boot_as("downstream");
+        let (tx, mut rx) = broadcast::channel(8);
+        for source in [
+            codex_wire("q", 1, 1, 1000, 99, 10000, 500),
+            codex_wire("p", 1, 1, 1010, 0, 10000, 450),
+            codex_wire("p", 2, 1, 1000, 100, 10000, 500),
+        ] {
+            handle_inbound_envelope(&relay, &tx, "source", &source, 1, 1, 1, true, 1020.).await;
+            let (_, forwarded) = rx.try_recv().unwrap();
+            assert_eq!(forwarded.ttl, source.ttl - 1);
+            assert_eq!(forwarded.incarnation, source.incarnation);
+            assert!(downstream.ingest_remote_envelope(&forwarded, 1020.));
+            let relay = relay.read().await;
+            for s in [&*relay, &downstream] {
+                let live = &s.build_live_json(1020.)["codex"];
+                let low = source.ts_ds == 10100;
+                assert_eq!(live["credits"], if low { 450. } else { 500. });
+                assert_eq!(live["rem_pct"], if low { 0. } else { 99. });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r15_04_non_forwarding_trigger_preserves_original_vote_hop_budgets() {
+        use crate::regression::{codex_wire, reading};
+        for (origin, ttl, expected) in [("local", 0, Some(4)), ("r", 3, Some(2)), ("r", 1, None)] {
+            let p_dir = TestDir::new();
+            let q_dir = TestDir::new();
+            let mut p = p_dir.boot();
+            let mut q = q_dir.boot_as("q");
+            p.config.links.push(LinkConfig {
+                id: "source".into(),
+                relay_forward: false,
+                ..Default::default()
+            });
+            for (t, rem) in [(1000., 99.), (1100., 4.)] {
+                let mut poll = reading(PoolCode::Codex, t, rem);
+                poll.origin_node = "q".into();
+                poll.credits = Some(500.);
+                poll.reset_ts_sec = 10000;
+                assert!(q.record_anchor(poll, true, true));
+            }
+            let a = q.outbound_queue.pop_front().unwrap();
+            let b = q.outbound_queue.pop_front().unwrap();
+            assert!(p.ingest_remote_envelope(&a, 1200.));
+            assert_eq!(p.outbound_queue.pop_front().unwrap().seq, a.seq);
+            if origin == "local" {
+                let mut c = reading(PoolCode::Codex, 1200., 0.);
+                c.credits = Some(450.);
+                assert!(!p.record_anchor(c, true, true));
+            } else {
+                let mut c = codex_wire(origin, 1, 1, 1200, 0, 0, 450);
+                c.ttl = ttl;
+                assert!(!p.ingest_remote_envelope(&c, 1200.));
+            }
+            // Local and remote votes travel on admission. Promotion must
+            // neither repeat the vote nor change its original hop budget.
+            let immediate = p.outbound_queue.pop_front();
+            assert_eq!(immediate.as_ref().map(|e| e.ttl), expected);
+            assert!(p.outbound_queue.is_empty());
+            let state = Arc::new(RwLock::new(p));
+            let (tx, mut rx) = broadcast::channel(8);
+            handle_inbound_envelope(&state, &tx, "source", &b, 1, 1, 1, true, 1200.).await;
+            assert!(rx.try_recv().is_err());
+            let p = state.read().await;
+            assert!(p.outbound_queue.is_empty());
+            if let Some(c) = immediate {
+                assert_eq!((c.origin_name.as_str(), c.ts_ds), (origin, 12000));
+                assert!(q.ingest_remote_envelope(&c, 1200.));
+                for s in [&*p, &q] {
+                    assert_eq!(s.pools[0].rem_pct, Some(0.));
+                    assert_eq!(s.build_live_json(1200.)["codex"]["credits"], 450.);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dormant_relay_recovers_versions_after_restart_or_cache_eviction() {
+        use crate::regression::codex_wire;
+        for restart in [true, false] {
+            let relay_dir = TestDir::new();
+            let downstream_dir = TestDir::new();
+            let relay = Arc::new(RwLock::new(relay_dir.boot_as("relay")));
+            let mut downstream = downstream_dir.boot_as("downstream");
+            let (tx, mut rx) = broadcast::channel(8);
+            let b = codex_wire("p", 1, 2, 1010, 0, 10200, 500);
+            let mut c = codex_wire("p", 1, 3, 1020, 0, 9800, 450);
+            c.ttl = 2;
+            for env in [&b, &c] {
+                handle_inbound_envelope(&relay, &tx, "source", env, 1, 1, 1, true, 1020.).await;
+                let (_, forwarded) = rx.try_recv().unwrap();
+                assert_eq!((forwarded.seq, forwarded.ttl), (env.seq, env.ttl - 1));
+                downstream.ingest_remote_envelope(&forwarded, 1020.);
+            }
+            assert!(rx.try_recv().is_err());
+            let relay = if restart {
+                relay.write().await.store.flush_wal().unwrap();
+                drop(relay);
+                Arc::new(RwLock::new(relay_dir.boot_as("relay")))
+            } else {
+                for i in 1..=256 {
+                    let stale = codex_wire("q", 1, i, 1020 + i as i64, 0, 1000, 0);
+                    let mut s = relay.write().await;
+                    assert!(!s.ingest_remote_envelope(&stale, 1300.));
+                    assert_eq!(s.outbound_queue.pop_front().unwrap().seq, i);
+                }
+                relay
+            };
+            let a = codex_wire("p", 1, 1, 1000, 0, 10000, 500);
+            handle_inbound_envelope(&relay, &tx, "source", &a, 1, 1, 1, true, 1020.).await;
+            downstream.ingest_remote_envelope(&rx.try_recv().unwrap().1, 1020.);
+            let relay = relay.read().await;
+            let promoted = relay
+                .reconnect_anchors(1020.)
+                .into_iter()
+                .find(|e| e.origin_name == "p" && e.seq == 3)
+                .unwrap();
+            assert_eq!(
+                (
+                    promoted.ts_ds,
+                    promoted.incarnation,
+                    promoted.seq,
+                    promoted.ttl
+                ),
+                (10200, 1, 3, 1)
+            );
+            assert_eq!(promoted.origin_name, "p");
+            assert!(relay.outbound_queue.is_empty());
+            assert!(!downstream.ingest_remote_envelope(&promoted, 1020.));
+            for s in [&*relay, &downstream] {
+                assert_eq!(s.build_live_json(1020.)["codex"]["credits"], 450.);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dormant_codex_poll_reaches_downstream_once_before_promotion() {
+        use crate::regression::codex_wire;
+        for (events, rem, credits) in [
+            (
+                [
+                    codex_wire("p", 1, 2, 1010, 0, 10200, 500),
+                    codex_wire("p", 1, 3, 1020, 0, 9800, 450),
+                    codex_wire("p", 1, 1, 1000, 0, 10000, 500),
+                ],
+                0.,
+                450.,
+            ),
+            (
+                [
+                    codex_wire("p", 1, 1, 1000, 0, 10000, 0),
+                    codex_wire("q", 1, 1, 1000, 1, 10000, 50),
+                    codex_wire("p", 2, 1, 1000, 2, 10000, 100),
+                ],
+                1.,
+                50.,
+            ),
+        ] {
+            let relay_dir = TestDir::new();
+            let downstream_dir = TestDir::new();
+            let relay = Arc::new(RwLock::new(relay_dir.boot_as("relay")));
+            let mut downstream = downstream_dir.boot_as("downstream");
+            let (tx, mut rx) = broadcast::channel(8);
+            for source in &events {
+                handle_inbound_envelope(&relay, &tx, "source", source, 1, 1, 1, true, 1020.).await;
+                let (_, forwarded) = rx.try_recv().unwrap();
+                assert_eq!(forwarded.origin_name, source.origin_name);
+                assert_eq!(
+                    (forwarded.incarnation, forwarded.seq, forwarded.ttl),
+                    (source.incarnation, source.seq, source.ttl - 1)
+                );
+                downstream.ingest_remote_envelope(&forwarded, 1020.);
+            }
+            let relay = relay.read().await;
+            assert_eq!(relay.codec_stats.relayed_frames, 3);
+            assert!(rx.is_empty());
+            assert!(relay.outbound_queue.is_empty());
+            for node in [&*relay, &downstream] {
+                let live = &node.build_live_json(1020.)["codex"];
+                assert_eq!(live["rem_pct"], rem);
+                assert_eq!(live["credits"], credits);
+            }
+        }
+    }
+
+    #[test]
+    fn coalescing_keeps_the_current_codex_poll_alongside_a_late_correction() {
+        let dir = crate::regression::TestDir::new();
+        let mut peer = dir.boot();
+        let mut batch = Vec::new();
+        for (seq, tick, credits) in [(2, 11000, 450), (3, 10500, 500)] {
+            let mut env = envelope(
+                seq,
+                WirePayload::AnchorResidual {
+                    pool: PoolCode::Codex,
+                    server_rem_ubp: 0,
+                    window_5h_ubp: -1,
+                    reset_ts_sec: 10_000,
+                    credits_x100: credits * 100,
+                },
+            );
+            env.ts_ds = tick;
+            coalesce_push(&mut batch, env);
+        }
+        assert_eq!(
+            batch.iter().map(|e| e.ts_ds).collect::<Vec<_>>(),
+            [11000, 10500]
+        );
+        for env in &batch {
+            assert!(peer.ingest_remote_envelope(env, 1100.));
+        }
+        assert_eq!(peer.build_live_json(1100.)["codex"]["credits"], 450.);
+    }
+
+    #[test]
     fn coalesce_push_replaces_snapshots_in_order_and_preserves_debits() {
         let mut batch = Vec::new();
         for seq in [1, 2] {
@@ -2092,9 +3406,11 @@ mod tests {
             batch,
             ..Default::default()
         };
-        out.filter(BudgetTier::HardCap);
+        out.filter(BudgetTier::HardCap, true);
+        assert_eq!(out.batch.len(), 8);
+        assert!(out.batch.iter().all(|e| durable(&e.payload)));
+        out.filter(BudgetTier::HardCap, false);
         assert_eq!(out.batch.len(), 4);
-        assert!(out.batch.iter().all(|e| critical(&e.payload)));
     }
 
     #[test]
@@ -2156,17 +3472,17 @@ mod tests {
             ),
         ] {
             out.batch = vec![envelope(1, WirePayload::LinkDigest { edges: vec![edge] })];
-            out.filter(BudgetTier::Throttled);
+            out.filter(BudgetTier::Throttled, true);
             assert_eq!(out.batch.len(), count);
         }
         let steady = out.batch[0].clone();
-        out.filter(BudgetTier::Throttled);
+        out.filter(BudgetTier::Throttled, true);
         assert!(out.batch.is_empty());
         out.digests.get_mut(&steady.origin_name).unwrap().1 -= Duration::from_secs(120);
         out.batch.push(steady);
-        out.filter(BudgetTier::Throttled);
+        out.filter(BudgetTier::Throttled, true);
         assert_eq!(out.batch.len(), 1);
-        out.filter(BudgetTier::HardCap);
+        out.filter(BudgetTier::HardCap, true);
         assert!(out.batch.is_empty());
     }
 
@@ -2203,19 +3519,743 @@ mod tests {
             started: Some(Instant::now() - Duration::from_secs(11)),
             ..Default::default()
         };
-        let batch = out.next(&state, &link, &mut rx).await;
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].seq, 10);
+        let batch = out.next(&state, &link, &mut rx, false).await;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].seq, 9);
+        assert_eq!(batch[1].seq, 10);
         state
             .write()
             .await
             .record_traffic("test", now_unix(), false, crate::state::MB as u64, 0);
-        assert!(out.next(&state, &link, &mut rx).await.is_empty());
+        assert!(out.next(&state, &link, &mut rx, false).await.is_empty());
         assert!(
             tokio::time::timeout(Duration::from_millis(20), outbound_handshake(&state, &link))
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn r14_08_websocket_peers_drain_large_simultaneous_replays_then_live_events() {
+        use crate::regression::test_api;
+        const COUNT: usize = 384;
+        let (left, right) = (TestDir::new(), TestDir::new());
+        let now = now_unix();
+        let seed = |dir: &TestDir, name: &str| {
+            let mut node = dir.boot_as(name);
+            // Distinct origins force an inline dictionary definition for each
+            // replayed debit, without inflating either identity handshake.
+            for i in 0..COUNT {
+                let mut env = envelope(1, debit());
+                env.origin_name = format!("{name}-{i:01024}");
+                env.ts_ds = (now * 10.) as i64;
+                env.ttl = 2;
+                assert!(node.ingest_remote_envelope(&env, now));
+            }
+            assert_eq!(node.reconnect_debits(now).len(), COUNT);
+            node
+        };
+        let client = Arc::new(RwLock::new(seed(&left, "left")));
+        let mut ctx = test_api(seed(&right, "right"));
+        let server = ctx.state.clone();
+        server.write().await.config.cluster_psk = client.read().await.config.cluster_psk.clone();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        ctx.shutdown = shutdown;
+        let server_tx = ctx.relay_tx.clone();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(16 * 1024).unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let listener = socket.listen(1).unwrap();
+        let link = LinkConfig {
+            id: "test".into(),
+            transport: LinkTransport::Wss,
+            endpoint: format!("ws://{}/mesh/ws", listener.local_addr().unwrap()),
+            proxy: "direct".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = broadcast::channel(16);
+        let worker = run_single_link_worker(client.clone(), link, tx.clone(), rx);
+        let serve = axum::serve(listener, crate::api::build_mesh_ws_router(ctx));
+        let verify = async {
+            for expected in [COUNT * 2, COUNT * 2 + 1] {
+                for node in [&client, &server] {
+                    loop {
+                        let g = node.read().await;
+                        if g.uncompacted_debits.len() >= expected {
+                            assert_eq!(g.uncompacted_debits.len(), expected);
+                            assert!(g.codec_stats.wire_bytes_rx > 256 * 1024);
+                            break;
+                        }
+                        drop(g);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                if expected == COUNT * 2 {
+                    for (name, channel) in [("left", &tx), ("right", &server_tx)] {
+                        let mut env = envelope(2, debit());
+                        env.origin_name = name.into();
+                        env.ttl = 1;
+                        env.ts_ds = (now * 10.) as i64;
+                        channel.send(("local".into(), env)).unwrap();
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = worker => panic!("WebSocket worker exited"),
+            _ = serve => panic!("WebSocket server exited"),
+            _ = verify => {}
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("bidirectional replay stalled"),
+        }
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&server) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("WebSocket session did not release the store");
+    }
+
+    #[tokio::test]
+    async fn r15_05_oversized_dictionary_does_not_block_ws_anchor_and_debit_replay() {
+        check_oversized_ws_replay(0., BudgetTier::Normal, false).await;
+        check_oversized_ws_replay(32_768., BudgetTier::HardCap, false).await;
+    }
+
+    #[tokio::test]
+    async fn r16_04_positive_cap_allows_large_ws_dictionary_until_hard_cap() {
+        check_oversized_ws_replay(50., BudgetTier::Normal, false).await;
+        check_oversized_ws_replay(50., BudgetTier::Normal, true).await;
+    }
+
+    async fn check_oversized_ws_replay(cap: f64, initial: BudgetTier, transition: bool) {
+        use crate::regression::reading;
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        let now = now_unix();
+        budget_link(&mut node, cap);
+        let initially_hard = initial == BudgetTier::HardCap;
+        if initially_hard {
+            node.record_traffic(
+                "test",
+                now,
+                false,
+                ((cap - 1.) * crate::state::MB) as u64,
+                0,
+            );
+        }
+        assert_eq!(node.link_stats["test"].budget_tier, initial);
+        let link = LinkConfig {
+            id: "test".into(),
+            transport: LinkTransport::Wss,
+            monthly_cap_mb: cap,
+            ..Default::default()
+        };
+        // HardCap omits eager definitions. Force an implicit one before
+        // the anchor, then use the same name again during debit replay.
+        let big = "m".repeat(8192);
+        let mut snapshot = envelope(node.next_seq(), curve(&big));
+        snapshot.origin_name = node.config.node_id.clone();
+        snapshot.incarnation = node.incarnation;
+        node.push_outbound(snapshot);
+        assert!(node.record_anchor(reading(PoolCode::Codex, now - 5., 80.), true, true));
+        node.record_local_debit(now - 2., PoolCode::Codex, &big, 1000, 1., 500);
+        node.record_local_debit(now, PoolCode::Codex, "small", 1000, 1., 500);
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        let (mut tx, hello) = outbound_handshake(&state, &link).await.unwrap();
+        let (mut packets, _) =
+            replay_packets(&state, &link, &mut tx, &cipher, &mut Vec::new()).await;
+        packets.push_front(hello);
+        let (writer, reader) = tokio::io::duplex(32_768);
+        let mut sink = WebSocketStream::from_raw_socket(writer, Role::Client, None).await;
+        let mut source = WebSocketStream::from_raw_socket(reader, Role::Server, None).await;
+        let mut rx = WireDeltaState::default();
+        let mut received = Vec::new();
+        let mut transitioned = false;
+        while !packets.is_empty() {
+            if transition && packets[0].bytes.len() > 8192 {
+                assert!(!transitioned);
+                transitioned = true;
+                state
+                    .write()
+                    .await
+                    .link_stats
+                    .get_mut("test")
+                    .unwrap()
+                    .budget_tier = BudgetTier::HardCap;
+            }
+            assert!(tokio::time::timeout(
+                Duration::from_secs(1),
+                reserve_front(&mut packets, &state, "test", &mut tx, &cipher, false)
+            )
+            .await
+            .unwrap()
+            .unwrap());
+            let mut packet = packets.pop_front().unwrap();
+            packet
+                .send(&state, "test", StreamSink::Ws(&mut sink))
+                .await
+                .unwrap();
+            let bytes = source.next().await.unwrap().unwrap().into_data();
+            for (env, _) in stream_frames(&cipher, &mut rx, &bytes).unwrap() {
+                match env.payload {
+                    WirePayload::AnchorResidual {
+                        pool: PoolCode::Codex,
+                        ..
+                    } => received.push("anchor".to_owned()),
+                    WirePayload::DebitResidual { model_name, .. } => received.push(model_name),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(transitioned, transition);
+        assert_eq!(
+            rx.peer_models.values().any(|name| name == &big),
+            !initially_hard && !transition
+        );
+        if !initially_hard && !transition {
+            assert_eq!(received, ["anchor", &big, "small"]);
+        } else {
+            assert_eq!(received, ["anchor", "small"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn r16_04_live_queue_preserves_sent_origin_when_skipping_implicit_model() {
+        for tier in [
+            BudgetTier::Normal,
+            BudgetTier::Coalesce,
+            BudgetTier::Throttled,
+        ] {
+            let dir = TestDir::new();
+            let mut node = dir.boot();
+            budget_link(&mut node, 50.);
+            node.link_stats.get_mut("test").unwrap().budget_tier = tier;
+            let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+            let state = RwLock::new(node);
+            let mut tx = WireDeltaState::default();
+            let mut rx = WireDeltaState::default();
+            let mut queue = VecDeque::new();
+            let mut wire = Vec::new();
+            let mut next = envelope(2, debit());
+            next.ts_ds += 123;
+            write_stream_batch(
+                &state,
+                "test",
+                &mut tx,
+                &[envelope(1, curve(&"m".repeat(8192))), next.clone()],
+                StreamSink::Ssh(&mut wire),
+                Some(&mut queue),
+            )
+            .await
+            .unwrap();
+            assert!(queue.iter().any(|p| p.bytes.len() > 8192));
+            let mut received = Vec::new();
+            while !queue.is_empty() {
+                if queue[0].bytes.len() > 8192 {
+                    assert_eq!(rx.peer_nodes[&1], "remote");
+                    state
+                        .write()
+                        .await
+                        .link_stats
+                        .get_mut("test")
+                        .unwrap()
+                        .budget_tier = BudgetTier::HardCap;
+                }
+                assert!(
+                    reserve_front(&mut queue, &state, "test", &mut tx, &cipher, true)
+                        .await
+                        .unwrap()
+                );
+                let packet = queue.pop_front().unwrap();
+                for frame in packet.frames {
+                    let env = rx.decode_envelope(&frame).unwrap();
+                    if !matches!(env.payload, WirePayload::DictDefine { .. }) {
+                        received.push((env.origin_name, env.seq, env.ts_ds));
+                    }
+                }
+            }
+            assert_eq!(received, [(next.origin_name, next.seq, next.ts_ds)]);
+            assert_eq!(rx.peer_models[&9], "model");
+        }
+    }
+
+    #[tokio::test]
+    async fn r9_05_hard_cap_ws_identifies_then_streams_512_changing_credit_polls() {
+        check_hard_cap_ws_replay(false).await;
+    }
+
+    #[tokio::test]
+    async fn r11_02_hard_cap_ws_drains_live_rollover_and_320_broadcasts_during_retry() {
+        check_hard_cap_ws_replay(true).await;
+    }
+
+    async fn check_hard_cap_ws_replay(broadcast_during_retry: bool) {
+        use crate::regression::codex_wire;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        // Project above the cap with enough actual allowance left and a
+        // fast refill, without changing the production 8192-byte burst.
+        let cap = 32_768.;
+        budget_link(&mut node, cap);
+        node.record_traffic(
+            "test",
+            now_unix(),
+            false,
+            ((cap - 1.) * crate::state::MB) as u64,
+            0,
+        );
+        assert_eq!(node.link_stats["test"].budget_tier, BudgetTier::HardCap);
+        let link = LinkConfig {
+            id: "test".into(),
+            transport: LinkTransport::Wss,
+            endpoint: format!("ws://{}/mesh/ws", listener.local_addr().unwrap()),
+            monthly_cap_mb: cap,
+            ..Default::default()
+        };
+        let now = now_unix() as i64;
+        let poll = |i: i64| codex_wire("p", 1, i as u64, now - 512 + i, 80, now + 10000, 1000 - i);
+        for i in 1..=512 {
+            assert!(node.ingest_remote_envelope(&poll(i), now as f64));
+        }
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        let (tx, rx) = broadcast::channel(256);
+        let worker = tokio::spawn(run_single_link_worker(state.clone(), link, tx.clone(), rx));
+        let downstream = TestDir::new();
+        let mut peer = downstream.boot_as("receiver");
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut rx = WireDeltaState::default();
+            let hello = ws.next().await.unwrap().unwrap().into_data();
+            assert!(hello.len() as u64 + L3_L4_OVERHEAD_TCP <= REPLAY_PACKET_BYTES);
+            let frames = stream_frames(&cipher, &mut rx, &hello).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert!(matches!(
+                frames[0].0.payload,
+                WirePayload::DictDefine { is_node: true, .. }
+            ));
+            let response = WireDeltaState::default().encode_link(&dict_handshake(&peer, false));
+            if broadcast_during_retry {
+                // Hold the first replay packet behind an empty token bucket.
+                let mut g = state.write().await;
+                assert!(g.allow_tx("test", now_unix() + 1., crate::state::BURST as u64));
+            }
+            ws.send(Message::Binary(cipher.seal_batch(&response).into()))
+                .await
+                .unwrap();
+            if broadcast_during_retry {
+                while !state.read().await.link_stats["test"].online {
+                    tokio::task::yield_now().await;
+                }
+                let rollover = codex_wire("p", 1, 513, now + 1, 99, now + 605800, 488);
+                assert!(state
+                    .write()
+                    .await
+                    .ingest_remote_envelope(&rollover, now as f64));
+                let mut batch = vec![rollover];
+                // Exercise multiple turns of the 256-slot bus. Exactly 64
+                // durable events must flush without a coalescing timeout.
+                for i in 1..=320 {
+                    let e = if i <= 63 {
+                        envelope(i, debit())
+                    } else {
+                        flight("m")
+                    };
+                    batch.push(e);
+                }
+                broadcast_local_batch(&tx, batch).await;
+                while !tx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                // The bus drained before any refill. Let the real token
+                // bucket pace the remaining replay and live traffic.
+                assert_eq!(state.read().await.available_tx("test", now_unix()), 0.);
+            }
+            let mut total = 0;
+            let mut received = 0;
+            while received < 512 {
+                let packet = ws.next().await.unwrap().unwrap().into_data();
+                let cost = packet.len() as u64 + L3_L4_OVERHEAD_TCP;
+                assert!(cost <= REPLAY_PACKET_BYTES);
+                total += cost;
+                for (env, _) in stream_frames(&cipher, &mut rx, &packet).unwrap() {
+                    if let WirePayload::AnchorResidual { credits_x100, .. } = env.payload {
+                        received += 1;
+                        assert_eq!(env.seq, received);
+                        assert_eq!(credits_x100, (1000 - received as i64) * 100);
+                        assert!(peer.ingest_remote_envelope(&env, now as f64));
+                    }
+                }
+            }
+            assert!(total > 8192);
+            assert_eq!(peer.build_live_json(now as f64)["codex"]["credits"], 488.);
+            if broadcast_during_retry {
+                let mut debits = 0;
+                while debits < 63 {
+                    let packet = ws.next().await.unwrap().unwrap().into_data();
+                    for (env, _) in stream_frames(&cipher, &mut rx, &packet).unwrap() {
+                        match env.payload {
+                            WirePayload::AnchorResidual { .. } => {
+                                assert_eq!(env.seq, 513);
+                                assert!(peer.ingest_remote_envelope(&env, now as f64 + 1.));
+                            }
+                            WirePayload::DebitResidual { .. } => debits += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(peer.pools[0].rem_pct, Some(99.));
+            }
+            let g = state.read().await;
+            assert!(g.link_stats["test"].online);
+            assert_eq!(g.link_stats["test"].budget_tier, BudgetTier::HardCap);
+        })
+        .await;
+        worker.abort();
+        let _ = worker.await;
+        result.expect("HardCap handshake or incremental replay stalled");
+    }
+
+    #[tokio::test]
+    async fn r12_04_lag_recovers_waiting_and_evicted_debits_on_both_streams() {
+        use crate::regression::{compact, reading};
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        for transport in [LinkTransport::Wss, LinkTransport::SshStdio] {
+            let dir = TestDir::new();
+            let mut node = dir.boot();
+            budget_link(&mut node, 10.);
+            let link = LinkConfig {
+                id: "test".into(),
+                transport,
+                monthly_cap_mb: 10.,
+                ..Default::default()
+            };
+            let ssh = link.transport == LinkTransport::SshStdio;
+            let now = now_unix();
+            let mut poll = reading(PoolCode::Codex, now - 10., 0.5);
+            poll.credits = Some(500.);
+            assert!(node.record_anchor(poll, true, true));
+            let opening = node.outbound_queue.pop_front().unwrap();
+            node.record_local_debit(now, PoolCode::Codex, "gpt-5", 526_316, 10., 720);
+            let debit = node.outbound_queue.pop_front().unwrap();
+            let version = (debit.incarnation, debit.seq);
+            assert_eq!(node.uncompacted_debits[0].source_version, Some(version));
+            assert_eq!(node.uncompacted_debits[0].actual_ubp, 50_000);
+            assert_eq!(node.pools[0].rem_pct, Some(0.));
+            assert_eq!(node.build_live_json(now)["codex"]["credits_mode"], true);
+            node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+            assert!(node.allow_tx("test", now, crate::state::BURST as u64));
+            let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+            let state = RwLock::new(node);
+            for waiting in [true, false] {
+                let downstream = TestDir::new();
+                let mut peer = downstream.boot_as("receiver");
+                assert!(peer.ingest_remote_envelope(&opening, now));
+                assert_eq!(peer.pools[0].rem_pct, Some(0.5));
+                if !waiting {
+                    // A later snapshot can already have moved the shared
+                    // 128-sequence window past the evicted debit.
+                    let mut later = flight("m");
+                    later.origin_name = debit.origin_name.clone();
+                    later.incarnation = debit.incarnation;
+                    later.seq = debit.seq + 256;
+                    assert!(peer.ingest_remote_envelope(&later, now));
+                }
+                let (tx, mut rx) = broadcast::channel(2);
+                let mut out = Outbox::default();
+                let mut queue = VecDeque::new();
+                if waiting {
+                    queue = stream_packets(
+                        &cipher,
+                        &mut WireDeltaState::default(),
+                        std::slice::from_ref(&debit),
+                        ssh,
+                        true,
+                        64,
+                    );
+                    assert!(tokio::time::timeout(
+                        Duration::from_millis(10),
+                        queue[0].reserve(&state, "test")
+                    )
+                    .await
+                    .is_err());
+                    // Also keep an uncached relay still in the unencoded outbox.
+                    out.batch.push(envelope(4, curve("relay-model")));
+                } else {
+                    tx.send(("__local__".into(), debit.clone())).unwrap();
+                }
+                for _ in 0..4 {
+                    tx.send(("other".into(), flight("m"))).unwrap();
+                }
+                assert!(out.next(&state, &link, &mut rx, true).await.is_empty());
+                let mut carry = carry_unsent(queue, out, &link);
+                assert_eq!(carry.len(), if waiting { 2 } else { 0 });
+                let mut delta = WireDeltaState::default();
+                let (replay, _) =
+                    replay_packets(&state, &link, &mut delta, &cipher, &mut carry).await;
+                assert!(carry.is_empty());
+                let mut decoder = WireDeltaState::default();
+                let mut received = 0;
+                let mut relayed = false;
+                // Advance the bucket to fund the reconnect, then exercise the
+                // real reservation and stream writers with a fresh codec.
+                let (writer, reader) = tokio::io::duplex(16384);
+                let mut sink = WebSocketStream::from_raw_socket(writer, Role::Client, None).await;
+                let mut source = WebSocketStream::from_raw_socket(reader, Role::Server, None).await;
+                {
+                    let mut g = state.write().await;
+                    g.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+                    assert!(g.allow_tx("test", now + 600., 0));
+                }
+                for mut packet in replay {
+                    tokio::time::timeout(Duration::from_secs(1), packet.reserve(&state, "test"))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let bytes = if ssh {
+                        let mut wire = Vec::new();
+                        packet
+                            .send(&state, "test", StreamSink::Ssh(&mut wire))
+                            .await
+                            .unwrap();
+                        line_packet(std::str::from_utf8(&wire).unwrap()).unwrap()
+                    } else {
+                        packet
+                            .send(&state, "test", StreamSink::Ws(&mut sink))
+                            .await
+                            .unwrap();
+                        source.next().await.unwrap().unwrap().into_data().to_vec()
+                    };
+                    for (env, _) in stream_frames(&cipher, &mut decoder, &bytes).unwrap() {
+                        if matches!(env.payload, WirePayload::DebitResidual { .. }) {
+                            assert_eq!((env.incarnation, env.seq), version);
+                            received += 1;
+                        }
+                        relayed |= matches!(env.payload, WirePayload::CurveCrdt { .. });
+                        peer.ingest_remote_envelope(&env, now);
+                    }
+                }
+                assert_eq!(received, 1);
+                assert_eq!(relayed, waiting);
+                assert!(!peer.ingest_remote_envelope(&debit, now));
+                assert_eq!(peer.uncompacted_debits.len(), 1);
+                let live = &peer.build_live_json(now)["codex"];
+                assert_eq!(live["rem_pct"], 0.);
+                assert_eq!(live["credits_mode"], true);
+                compact(peer).await;
+                let mut cold = downstream.boot_as("receiver");
+                assert!(!cold.ingest_remote_envelope(&debit, now));
+                assert_eq!(cold.pools[0].rem_pct, Some(0.));
+            }
+            let mut node = state.into_inner();
+            node.store.flush_wal().unwrap();
+            drop(node);
+            let node = dir.boot();
+            assert_eq!(node.uncompacted_debits[0].source_version, Some(version));
+            compact(node).await;
+            let archived = dir.boot().reconnect_debits(now);
+            assert_eq!(archived.len(), 1);
+            assert_eq!((archived[0].incarnation, archived[0].seq), version);
+        }
+    }
+
+    #[tokio::test]
+    async fn r11_02_lagged_streams_close_and_replay_the_evicted_rollover() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        let rollover = crate::regression::codex_wire("p", 1, 2, 1000, 99, 10000, 500);
+        assert!(node.ingest_remote_envelope(&rollover, 1000.));
+        let state = RwLock::new(node);
+        for transport in [LinkTransport::Wss, LinkTransport::SshStdio] {
+            let link = LinkConfig {
+                transport,
+                ..Default::default()
+            };
+            let (tx, mut rx) = broadcast::channel(256);
+            tx.send(("other".into(), rollover.clone())).unwrap();
+            for _ in 0..320 {
+                tx.send(("other".into(), flight("m"))).unwrap();
+            }
+            let mut out = Outbox::default();
+            let batch = tokio::time::timeout(
+                Duration::from_secs(1),
+                out.next(&state, &link, &mut rx, true),
+            )
+            .await
+            .unwrap();
+            assert!(batch.is_empty());
+            let replay = outbound_replay(&*state.read().await, &link, now_unix());
+            let downstream = TestDir::new();
+            let mut peer = downstream.boot_as("receiver");
+            for env in replay {
+                peer.ingest_remote_envelope(&env, 1000.);
+            }
+            assert_eq!(peer.pools[0].rem_pct, Some(99.));
+        }
+    }
+
+    #[tokio::test]
+    async fn r10_03_hard_cap_ws_retries_live_rollover_after_replay_drains_bucket() {
+        use crate::regression::codex_wire;
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        budget_link(&mut node, 10.);
+        let link = LinkConfig {
+            id: "test".into(),
+            transport: LinkTransport::Wss,
+            monthly_cap_mb: 10.,
+            ..Default::default()
+        };
+        let now = now_unix();
+        let t = now as i64;
+        node.record_traffic("test", now, false, 9 * crate::state::MB as u64, 0);
+        for i in 1..=192 {
+            let poll = codex_wire("p", 1, i as u64, t - 193 + i, 0, t + 1000, 500 - i);
+            assert!(node.ingest_remote_envelope(&poll, now));
+        }
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = RwLock::new(node);
+        let (writer, reader) = tokio::io::duplex(16384);
+        let mut sink = WebSocketStream::from_raw_socket(writer, Role::Client, None).await;
+        let mut source = WebSocketStream::from_raw_socket(reader, Role::Server, None).await;
+        let mut tx = WireDeltaState::default();
+        let mut rx = WireDeltaState::default();
+        let (mut queue, _) = replay_packets(&state, &link, &mut tx, &cipher, &mut Vec::new()).await;
+        let cost: u64 = queue
+            .iter()
+            .map(|p| p.bytes.len() as u64 + L3_L4_OVERHEAD_TCP)
+            .sum();
+        assert!((1..=8192).contains(&cost));
+        // Leave exactly enough of the initial burst for reconnect replay.
+        let hard = |g: &mut NodeState| {
+            g.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+        };
+        {
+            let mut g = state.write().await;
+            hard(&mut g);
+            assert!(g.allow_tx("test", now, 8192 - cost));
+        }
+        let downstream = TestDir::new();
+        let mut peer = downstream.boot_as("receiver");
+        while let Some(mut packet) = queue.pop_front() {
+            hard(&mut *state.write().await);
+            packet.reserve(&state, "test").await.unwrap();
+            packet
+                .send(&state, "test", StreamSink::Ws(&mut sink))
+                .await
+                .unwrap();
+            let data = source.next().await.unwrap().unwrap().into_data();
+            for (env, _) in stream_frames(&cipher, &mut rx, &data).unwrap() {
+                peer.ingest_remote_envelope(&env, now);
+            }
+        }
+        assert_eq!(peer.pools[0].rem_pct, Some(0.));
+        let rollover = codex_wire("p", 1, 193, t, 99, t + 605800, 308);
+        {
+            let mut g = state.write().await;
+            hard(&mut g);
+            assert!(g.ingest_remote_envelope(&rollover, now));
+            // Advance the ledger by the ten-second coalescing window.
+            assert!(g.allow_tx("test", now + 10., 0));
+            assert!(g.available_tx("test", now + 10.) < L3_L4_OVERHEAD_TCP as f64);
+        }
+        write_stream_batch(
+            &state,
+            "test",
+            &mut tx,
+            &[flight("m"), rollover],
+            StreamSink::Ws(&mut sink),
+            Some(&mut queue),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue.len(), 1);
+        // Servicing an inbound read cancels the wait, never the queued packet.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), queue[0].reserve(&state, "test"))
+                .await
+                .is_err()
+        );
+        assert!(state.write().await.allow_tx("test", now + 60., 0));
+        let mut packet = queue.pop_front().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), packet.reserve(&state, "test"))
+            .await
+            .unwrap()
+            .unwrap();
+        packet
+            .send(&state, "test", StreamSink::Ws(&mut sink))
+            .await
+            .unwrap();
+        let data = source.next().await.unwrap().unwrap().into_data();
+        let frames = stream_frames(&cipher, &mut rx, &data).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(peer.ingest_remote_envelope(&frames[0].0, now));
+        assert_eq!(peer.pools[0].rem_pct, Some(99.));
+    }
+
+    #[tokio::test]
+    async fn r9_05_replay_sizes_implicit_dictionaries_and_filters_cached_snapshots() {
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        budget_link(&mut node, 1.);
+        node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+        let model = "m".repeat(2200);
+        for mut env in [
+            envelope(1, curve(&model)),
+            envelope(2, curve(&model)),
+            envelope(3, curve(&"n".repeat(2200))),
+            flight(&"f".repeat(4200)),
+        ] {
+            env.origin_name = node.config.node_id.clone();
+            node.push_outbound(env);
+        }
+        node.outbound_queue.clear();
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        for transport in [LinkTransport::Wss, LinkTransport::SshStdio] {
+            let mut link = LinkConfig {
+                id: "test".into(),
+                transport,
+                ..Default::default()
+            };
+            let (mut delta, _) = outbound_handshake(&state, &link).await.unwrap();
+            let (packets, _) =
+                replay_packets(&state, &link, &mut delta, &cipher, &mut Vec::new()).await;
+            let mut large = 0;
+            for packet in packets {
+                let cost = packet.bytes.len() as u64 + L3_L4_OVERHEAD_TCP;
+                assert!(cost < 8192);
+                if cost > REPLAY_PACKET_BYTES {
+                    assert_eq!(packet.frames.len(), 1);
+                    large += 1;
+                }
+            }
+            assert_eq!(large, 1);
+            let g = state.read().await;
+            let versions = |link: &LinkConfig| {
+                outbound_replay(&g, link, now_unix())
+                    .iter()
+                    .map(|env| env.seq)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(versions(&link), [2, 3, 8]);
+            link.send_topics = vec![SyncTopic::Flights];
+            assert_eq!(versions(&link), [8]);
+        }
     }
 
     #[tokio::test]
@@ -2236,6 +4276,7 @@ mod tests {
         assert!(wire.is_empty());
         let mut rejected = envelope(9, anchor(PoolCode::Codex));
         rejected.origin_name = "x".repeat(8500);
+        // An unsendable dictionary entry is skipped without closing the stream.
         write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[rejected])
             .await
             .unwrap();
@@ -2243,9 +4284,19 @@ mod tests {
         assert!(wire.is_empty());
         for seq in 1..=150 {
             let env = envelope(seq, anchor(PoolCode::Codex));
-            write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[env])
-                .await
-                .unwrap();
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                write_ssh_qwire_batch(&st, &mut wire, "test", &mut tx, &[env]),
+            )
+            .await
+            {
+                Ok(result) => result.unwrap(),
+                Err(_) => {
+                    // The first refill wait must not commit a refused delta.
+                    assert_eq!(tx.last_seq, seq - 1);
+                    break;
+                }
+            }
             st.write()
                 .await
                 .link_stats
@@ -2285,9 +4336,16 @@ mod tests {
         let mut source = WebSocketStream::from_raw_socket(&mut reader, Role::Server, None).await;
         let mut tx = WireDeltaState::default();
         let envs: Vec<_> = (1..=32).map(|seq| envelope(seq, debit())).collect();
-        write_wss_qwire_batch(&state, &mut sink, "test", &mut tx, &envs)
-            .await
-            .unwrap();
+        write_stream_batch(
+            &state,
+            "test",
+            &mut tx,
+            &envs,
+            StreamSink::Ws(&mut sink),
+            None,
+        )
+        .await
+        .unwrap();
         let mut rx = WireDeltaState::default();
         let mut total = 0;
         for count in [32, 2] {
@@ -2409,6 +4467,43 @@ mod tests {
         .unwrap();
         worker.abort();
         let _ = worker.await;
+    }
+
+    #[tokio::test]
+    async fn outbound_reconnect_preserves_rebuilt_floor_and_topic_filter() {
+        use crate::regression::codex_wire;
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        for (seq, t, credits) in [(1, 1000, 500), (3, 1020, 500), (2, 1010, 450)] {
+            assert!(
+                node.ingest_remote_envelope(&codex_wire("p", 1, seq, t, 0, 10000, credits), 1020.)
+            );
+        }
+        let state = Arc::new(RwLock::new(node));
+        for transport in [LinkTransport::Wss, LinkTransport::SshStdio] {
+            let mut link = LinkConfig {
+                transport,
+                send_topics: vec![SyncTopic::Anchors],
+                ..Default::default()
+            };
+            let mut batch = Vec::new();
+            for env in outbound_replay(&*state.read().await, &link, now_unix()) {
+                if env.anchor_rank().is_some() {
+                    coalesce_push(&mut batch, env);
+                }
+            }
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|e| (e.ts_ds, e.seq, e.ttl))
+                    .collect::<Vec<_>>(),
+                [(10000, 1, 3), (10100, 2, 3), (10200, 3, 3)]
+            );
+            link.send_topics.clear();
+            assert!(outbound_replay(&*state.read().await, &link, now_unix())
+                .iter()
+                .all(|e| e.anchor_rank().is_none()));
+        }
     }
 
     #[tokio::test]
@@ -2627,6 +4722,364 @@ mod tests {
         let _ = listener.await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn r26_05_broadcast_arms_idle_hard_cap_streams_and_preserves_topics() {
+        for transport in [
+            LinkTransport::TcpE2ee,
+            LinkTransport::Wss,
+            LinkTransport::SshStdio,
+        ] {
+            let dir = TestDir::new();
+            let mut node = dir.boot();
+            budget_link(&mut node, 1.);
+            node.link_stats.get_mut("test").unwrap().budget_tier = BudgetTier::HardCap;
+            let link = LinkConfig {
+                id: "test".into(),
+                transport,
+                send_topics: vec![SyncTopic::Debits],
+                ..Default::default()
+            };
+            let mut out = Outbox {
+                deferred: Some(DeferredReplay::new(&node, 1000.)),
+                ..Default::default()
+            };
+            let (tx, mut rx) = broadcast::channel(8);
+            let anchor = crate::regression::codex_wire("p", 1, 1, 1003, 99, 605800, 500);
+            assert!(node.ingest_for_mesh(&anchor, 1000., true));
+            node.record_local_debit(1003., PoolCode::Codex, "gpt-5", 526_316, 10., 720);
+            tx.send(("__local__".into(), node.outbound_queue.pop_back().unwrap()))
+                .unwrap();
+            let state = RwLock::new(node);
+            let start = tokio::time::Instant::now();
+            let batch = tokio::time::timeout(
+                Duration::from_millis(1200),
+                TEST_CLOCK.scope((1000., start), out.next(&state, &link, &mut rx, false)),
+            )
+            .await
+            .unwrap();
+            assert!(start.elapsed() >= Duration::from_secs(1));
+            assert_eq!(batch.len(), 1);
+            assert!(matches!(
+                batch[0].payload,
+                WirePayload::DebitResidual {
+                    actual_ubp: 50_000,
+                    ..
+                }
+            ));
+            assert_eq!(out.deferred.unwrap().next_future_ds, None);
+        }
+        for next in [None, Some(i64::MAX)] {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), DeferredReplay::wait(next))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r26_05_idle_stdio_stream_delivers_rollover_and_debit_at_eligibility() {
+        let dir = TestDir::new();
+        let node = crate::regression::r26_future_relay(&dir);
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        let downstream = TestDir::new();
+        let mut peer = downstream.boot_as("downstream");
+        let (mut client, server) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(server);
+        let start = tokio::time::Instant::now();
+        let session = tokio::spawn(TEST_CLOCK.scope(
+            (1000., start),
+            run_stdio_peer_loop(
+                state,
+                broadcast::channel(8).0,
+                BufReader::new(read).lines(),
+                write,
+            ),
+        ));
+        let frames = WireDeltaState::default().encode_link(&dict_handshake(&peer, false));
+        client
+            .write_all(&stream_packet(&cipher, &frames, true))
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let mut rx = WireDeltaState::default();
+        let mut versions = Vec::new();
+        // Only the identity goes upstream. The paused clock advances solely
+        // to pending timers after the initial reconnect packet drains.
+        tokio::time::timeout(Duration::from_millis(1200), async {
+            while versions.len() < 3 {
+                let line = lines.next_line().await.unwrap().expect("peer disconnected");
+                let packet = line_packet(&line).unwrap();
+                for (env, _) in stream_frames(&cipher, &mut rx, &packet).unwrap() {
+                    if matches!(env.payload, WirePayload::DictDefine { .. }) {
+                        continue;
+                    }
+                    let elapsed = start.elapsed();
+                    if env.ts_ds == 9000 {
+                        assert!(elapsed < Duration::from_secs(1));
+                    } else {
+                        assert_eq!(env.ts_ds, 10_030);
+                        assert!(elapsed >= Duration::from_secs(1));
+                    }
+                    assert!(peer.ingest_remote_envelope(&env, 1000. + elapsed.as_secs_f64()));
+                    versions.push((env.origin_name, env.incarnation, env.seq, env.ttl));
+                    if versions.len() == 1 {
+                        assert_eq!(peer.pools[0].rem_pct, Some(0.));
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            versions,
+            [
+                ("source".into(), 7, 1, 3),
+                ("source".into(), 7, 2, 3),
+                ("source".into(), 7, 3, 2),
+            ]
+        );
+        assert_eq!(peer.pools[0].last_anchor_rem_pct, Some(99.));
+        assert_eq!(peer.uncompacted_debits[0].actual_ubp, 50_000);
+        assert_eq!(peer.pools[0].rem_pct, Some(98.5));
+        drop(lines);
+        session.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r13_06_inbound_ssh_replay_outlives_identity_deadline_on_a_slow_stream() {
+        use crate::regression::reading;
+        const DEBITS: usize = 4096;
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        let now = now_unix();
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            assert!(node.record_anchor(reading(pool, now - 6000., 99.), true, true));
+        }
+        for mut snapshot in [envelope(7, curve("custom")), flight("custom")] {
+            snapshot.origin_name = node.config.node_id.clone();
+            snapshot.incarnation = node.incarnation;
+            snapshot.seq = node.next_seq();
+            node.push_outbound(snapshot);
+        }
+        for i in 0..DEBITS {
+            node.record_local_debit(
+                now - 5000. + i as f64,
+                PoolCode::Codex,
+                "custom",
+                1000,
+                10.,
+                720,
+            );
+        }
+        node.outbound_queue.clear();
+        let cipher = E2eeCipher::from_psk(&node.config.cluster_psk);
+        let state = Arc::new(RwLock::new(node));
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(server);
+        let peer = tokio::spawn(run_stdio_peer_loop(
+            state.clone(),
+            broadcast::channel(8).0,
+            BufReader::new(read).lines(),
+            write,
+        ));
+        let hello = envelope(
+            0,
+            WirePayload::DictDefine {
+                is_node: true,
+                id: 1,
+                name: "remote".into(),
+            },
+        );
+        let frames = WireDeltaState::default().encode_link(&[hello]);
+        let start = tokio::time::Instant::now();
+        client
+            .write_all(&stream_packet(&cipher, &frames, true))
+            .await
+            .unwrap();
+        let mut lines = BufReader::with_capacity(1024, client).lines();
+        let mut rx = WireDeltaState::default();
+        let identity = lines.next_line().await.unwrap().unwrap();
+        let first = stream_frames(&cipher, &mut rx, &line_packet(&identity).unwrap()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            first[0].0.payload,
+            WirePayload::DictDefine { is_node: true, .. }
+        ));
+        assert!(start.elapsed() < HANDSHAKE_TIMEOUT);
+
+        let (mut bytes, mut debits, mut anchors, mut curves, mut flights) = (0, 0, 0, 0, 0);
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while debits < DEBITS {
+                let line = lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("replay disconnected");
+                let size = line.len() + 1;
+                assert!(size <= 4096);
+                bytes += size;
+                // Limit the reader to 4 KiB/s with only 1 KiB of pipe buffering.
+                tokio::time::sleep(Duration::from_secs_f64(size as f64 / 4096.)).await;
+                for (env, _) in
+                    stream_frames(&cipher, &mut rx, &line_packet(&line).unwrap()).unwrap()
+                {
+                    match env.payload {
+                        WirePayload::DebitResidual { model_name, .. } => {
+                            assert_eq!(model_name, "custom");
+                            debits += 1;
+                        }
+                        WirePayload::AnchorResidual { .. } => anchors += 1,
+                        WirePayload::CurveCrdt { .. } => curves += 1,
+                        WirePayload::FlightDelta { .. } => flights += 1,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bytes > 80 * 1024);
+        assert!(start.elapsed() > HANDSHAKE_TIMEOUT);
+        assert_eq!((debits, anchors, curves, flights), (DEBITS, 3, 1, 1));
+        assert!(state.read().await.codec_stats.frames_rx > 0);
+        drop(lines);
+        peer.await.unwrap();
+    }
+
+    fn start_stdio_test_peer(
+        state: Arc<RwLock<NodeState>>,
+        pipe: tokio::io::DuplexStream,
+    ) -> (
+        broadcast::Sender<(String, MeshEnvelope)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (read, write) = tokio::io::split(pipe);
+        let (tx, _) = broadcast::channel(8);
+        let task = tokio::spawn(run_stdio_peer_loop(
+            state,
+            tx.clone(),
+            BufReader::new(read).lines(),
+            write,
+        ));
+        (tx, task)
+    }
+
+    #[tokio::test]
+    async fn r28_04_legacy_out_of_range_anchor_does_not_break_mesh_reconnect() {
+        use crate::regression::{codex_wire, compact, reading};
+        use crate::storage::AnchorRecord;
+
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        let pool = PoolCode::Codex;
+        // Bypass today's encoder. Include a negative present window which
+        // rounds to the wire sentinel, plus an invalid future reading.
+        for (seq, t, rem, window, reset) in [
+            (1, 1000., 100.00001, 50., 10000),
+            (2, 1001., -0.00001, 50., 10000),
+            (3, 1002., 80., 100.00001, 10000),
+            (4, 1003., 80., -0.00001, 10000),
+            (5, 1010., 70., 50., 10000),
+            (6, 1020., 100., 50., 20000),
+            (7, 1100., 99., 100.00001, 20000),
+        ] {
+            let a = AnchorRecord {
+                origin_node: "source".into(),
+                source_version: Some((1, seq)),
+                relay_ttl: Some(3),
+                event_ordinal: node.store.alloc_ordinal(),
+                window_5h_pct: Some(window),
+                reset_ts_sec: reset,
+                reset_time: chrono::DateTime::from_timestamp(reset, 0).map(|d| d.to_rfc3339()),
+                ..reading(pool, t, rem)
+            };
+            node.store.stage_anchor(&a);
+        }
+        node.record_local_debit(1025., pool, "gpt-5", 100_000, 5., 700);
+        node.store.flush_wal().unwrap();
+        drop(node);
+
+        let check = |s: &mut NodeState| {
+            assert_eq!(s.persisted_anchors.len(), 7);
+            for seq in [1, 2, 3, 4, 7] {
+                // Even a valid payload cannot reuse a retained legacy version.
+                let duplicate = codex_wire("source", 1, seq, 1200, 42, 30000, 500);
+                assert!(!s.ingest_remote_envelope(&duplicate, 1200.));
+            }
+            assert_eq!(s.persisted_anchors.len(), 7);
+            assert!(s.outbound_queue.is_empty());
+            assert_eq!(s.next_future_eligible_ds(9999), Some(10100));
+            assert_eq!(s.next_future_eligible_ds(10250), None);
+            let (due, next) = s.deferred_future_envelopes(10250, 1200.);
+            assert!(due.is_empty() && next.is_none());
+            let replay = s.reconnect_anchors(1200.);
+            assert_eq!(replay.iter().map(|a| a.seq).collect::<Vec<_>>(), [5, 6]);
+        };
+        let mut recovered = dir.boot();
+        check(&mut recovered);
+        compact(recovered).await;
+        let mut recovered = dir.boot();
+        check(&mut recovered);
+
+        let other = TestDir::new();
+        let mut peer = other.boot_as("peer");
+        peer.config.cluster_psk = recovered.config.cluster_psk.clone();
+        let sender = Arc::new(RwLock::new(recovered));
+        let receiver = Arc::new(RwLock::new(peer));
+        // Force a reconnect with a new offline debit, then prove each stream
+        // also carries a live debit after the durable replay has drained.
+        for round in 0..2 {
+            if round == 1 {
+                sender
+                    .write()
+                    .await
+                    .record_local_debit(1040., pool, "gpt-5", 100_000, 5., 700);
+            }
+            let (left, right) = tokio::io::duplex(4096);
+            let (tx, a) = start_stdio_test_peer(sender.clone(), left);
+            let (_peer_tx, b) = start_stdio_test_peer(receiver.clone(), right);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while receiver.read().await.debits.len() < 1 + 2 * round {
+                    tokio::task::yield_now().await;
+                }
+                {
+                    let mut s = sender.write().await;
+                    s.record_local_debit(
+                        1030. + round as f64 * 20.,
+                        pool,
+                        "gpt-5",
+                        100_000,
+                        5.,
+                        700,
+                    );
+                    tx.send((String::new(), s.outbound_queue.pop_back().unwrap()))
+                        .unwrap();
+                }
+                while receiver.read().await.debits.len() < 2 + 2 * round {
+                    tokio::task::yield_now().await;
+                }
+                let peer = receiver.read().await;
+                assert_eq!(peer.persisted_anchors.len(), 2);
+                assert_eq!(peer.pools[0].reset_ts_sec, 20000);
+                assert_eq!(peer.pools[0].last_anchor_ts, 1020.);
+                assert_eq!(
+                    sender.read().await.build_live_json(1200.)["codex"],
+                    peer.build_live_json(1200.)["codex"]
+                );
+                let times: Vec<_> = peer.debits.iter().map(|d| d.t).collect();
+                assert_eq!(times, [1025., 1030., 1040., 1050.][..2 + 2 * round]);
+                assert!(!a.is_finished() && !b.is_finished());
+            })
+            .await
+            .expect("reliable replay or subsequent live debit stalled");
+            a.abort();
+            b.abort();
+            let _ = tokio::join!(a, b);
+        }
+    }
+
     #[tokio::test]
     async fn live_stdio_peers_rotate_psk_and_reject_old_key() {
         let left = TestDir::new();
@@ -2634,23 +5087,12 @@ mod tests {
         let a = Arc::new(RwLock::new(left.boot_as("left")));
         let b = Arc::new(RwLock::new(right.boot_as("right")));
         let (client, server) = tokio::io::duplex(4096);
-        let start = |state, pipe| {
-            let (read, write) = tokio::io::split(pipe);
-            let (tx, _) = broadcast::channel(8);
-            let task = tokio::spawn(run_stdio_peer_loop(
-                state,
-                tx.clone(),
-                BufReader::new(read).lines(),
-                write,
-            ));
-            (tx, task)
-        };
         let old = a.read().await.config.cluster_psk.clone();
         let next = b.read().await.config.cluster_psk.clone();
         b.write().await.config.cluster_psk = old.clone();
 
-        let (tx_a, task_a) = start(a.clone(), client);
-        let (tx_b, task_b) = start(b.clone(), server);
+        let (tx_a, task_a) = start_stdio_test_peer(a.clone(), client);
+        let (tx_b, task_b) = start_stdio_test_peer(b.clone(), server);
         tokio::time::timeout(Duration::from_secs(5), async {
             for state in [&a, &b] {
                 while state.read().await.codec_stats.frames_rx == 0 {

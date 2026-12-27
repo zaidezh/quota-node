@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_PACE_WINDOW_SEC: u64 = 300;
+pub const MIN_PACE_WINDOW_SEC: u64 = 30;
+pub const MAX_PACE_WINDOW_SEC: u64 = 86400;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeRole {
@@ -74,9 +78,20 @@ pub struct LinkConfig {
     /// Whether packets received on this link may be forwarded (relayed) to other links (loop-free via TTL+VersionVector)
     pub relay_forward: bool,
     /// Hard monthly traffic cap in MB (full L3/L4 header-inclusive budget governor; 0 = unlimited, e.g. LAN)
+    #[serde(deserialize_with = "deserialize_monthly_cap")]
     pub monthly_cap_mb: f64,
     /// Micro-batch coalesce window in ms (0 = immediate 0ms edge push)
     pub coalesce_ms: u64,
+}
+
+fn deserialize_monthly_cap<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let cap = f64::deserialize(d)?;
+    if !cap.is_finite() || cap < 0.0 || !(cap * crate::state::MB).is_finite() {
+        return Err(serde::de::Error::custom(
+            "monthly_cap_mb must be finite and non-negative, including after conversion to bytes",
+        ));
+    }
+    Ok(cap)
 }
 
 impl Default for LinkConfig {
@@ -119,6 +134,8 @@ pub struct NodeConfig {
     pub cluster_psk: String,
     /// Anchor lease deduplication TTL in seconds (skip redundant official CLI probes if fresh peer anchor < lease_sec)
     pub anchor_lease_sec: f64,
+    /// Burn-rate window for ETA, pace and chart forecasts, in seconds.
+    pub pace_window_sec: u64,
     #[serde(default)]
     pub claude_auto_start_cycle: bool,
     /// Data directory for append-only WAL & daily columnar Zstd blocks
@@ -156,6 +173,7 @@ impl Default for NodeConfig {
             mesh_ws_bind: String::new(),
             cluster_psk: generate_random_psk(),
             anchor_lease_sec: 135.0,
+            pace_window_sec: DEFAULT_PACE_WINDOW_SEC,
             claude_auto_start_cycle: false,
             data_dir,
             default_proxy: "system".to_string(),
@@ -166,6 +184,11 @@ impl Default for NodeConfig {
 }
 
 impl NodeConfig {
+    pub fn effective_pace_window_sec(&self) -> u64 {
+        self.pace_window_sec
+            .clamp(MIN_PACE_WINDOW_SEC, MAX_PACE_WINDOW_SEC)
+    }
+
     pub fn has_role(&self, role: NodeRole) -> bool {
         self.roles.iter().any(|r| *r == role)
     }
@@ -276,6 +299,26 @@ pub fn save_config(path: &Path, cfg: &NodeConfig) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r12_06_rejects_caps_that_overflow_in_bytes() {
+        let error = toml::from_str::<LinkConfig>("monthly_cap_mb = 1e308").unwrap_err();
+        assert!(error.to_string().contains("conversion to bytes"));
+        assert!(toml::from_str::<LinkConfig>("monthly_cap_mb = 1e300").is_ok());
+    }
+
+    #[test]
+    fn r10_01_rejects_invalid_caps_on_every_link_without_overwriting_config() {
+        let dir = crate::regression::TestDir::new();
+        let path = dir.0.join("node.toml");
+        for cap in ["nan", "inf", "-inf", "-0.1"] {
+            let raw = format!("[[links]]\nmonthly_cap_mb = 0\n[[links]]\nmonthly_cap_mb = {cap}\n");
+            fs::write(&path, &raw).unwrap();
+            let error = load_or_create_config(&path).unwrap_err();
+            assert!(error.contains("must be finite and non-negative"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn test_malformed_config_never_overwritten() {

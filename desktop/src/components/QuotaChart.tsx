@@ -1,8 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
 import { useI18n } from "../i18n";
-import { resolveModelAlias } from "../modelAliases";
-import { buildCodexStepPoints, buildContinuousCodexSeries, isQuotaReset, isSeriesBreak } from "../chartSeries";
+import { createModelAliasResolver } from "../modelAliases";
+import {
+  buildCodexCreditsSeries,
+  buildCodexStepPoints,
+  buildContinuousCodexSeries,
+  chronological,
+  isCodexRollover,
+  isCreditsSeriesBreak,
+  isQuotaReset,
+  isSeriesBreak,
+  latestCodexAnchorTs,
+  latestCodexCreditsTs,
+  lowerBoundT,
+  shouldAutoUseCreditsAxis,
+  sortFinitePoints,
+  toDeciseconds,
+  upperBoundT,
+} from "../chartSeries";
+import {
+  fmtCreditsAxis,
+  fmtCreditsHero,
+  fmtCreditsNumber,
+  isCodexRemExhausted,
+} from "../creditsFormat";
 
 export type AxisMode = "reset_split" | "reset_align" | "unified";
 export type ViewMode = "buckets" | "overlay";
@@ -13,12 +35,19 @@ export interface PoolMeta {
   remPct: number | null;
   serverRemInt?: number | null;
   lastAnchorTs?: number | null;
+  stateRev?: number | null;
   ratePctPerH: number;
   resetUnix: number | null;
+  credits?: number | null;
+  creditsMode?: boolean;
+  creditsRatePerH?: number;
 }
 
 interface QuotaChartProps {
   series: HistorySeriesPoint[];
+  historyCodexStateRev?: number | null;
+  historyCodexCreditsMode?: boolean | null;
+  historyCodexCredits?: number | null;
   bucketEvents?: BucketDebitEvent[];
   axisMode: AxisMode;
   viewMode: ViewMode;
@@ -75,42 +104,55 @@ const FALLBACK_PALETTE = [
   "#818CF8",
 ];
 
+const MODEL_FAMILY_CACHE = new Map<string, string>();
+
 function modelToFamily(model: string): string {
-  const m = (model || "").toLowerCase();
-  if (m.includes("6.3") && m.includes("astra")) return "6.3-Astra";
-  if (m.includes("6.2") && m.includes("astra")) return "6.2-Astra";
-  if (m.includes("6.2") && m.includes("sol")) return "6.2-Sol";
-  if (m.includes("6.1") && m.includes("terra")) return "6.1-Terra";
-  if (m.includes("6.1") && m.includes("sol")) return "6.1-Sol";
-  if (m.includes("neon")) return "G4-Neon";
-  if (m.includes("carbon")) return "G4-Carbon";
-  if (m.includes("hydrogen")) return "G4-Hydrogen";
-  if (m.includes("orchestrator")) return "Orchestrator";
-  if (m.includes("2.5-pro")) return "G-2.5-Pro";
-  if (m.includes("flash")) return "Flash";
-  if (m.includes("opus")) return "Opus";
-  if (m.includes("sonnet")) return "Sonnet";
-  if (m.includes("haiku")) return "Haiku";
-  if (m === "gpt-5" || m.startsWith("gpt-5-")) return "GPT-5";
-  if (m === "gpt-4.1" || m.startsWith("gpt-4.1-")) return "GPT-4.1";
-  if (m === "codex") return "Codex";
-  if (m === "gemini") return "Gemini";
-  const cleaned = (model || "Other")
-    .replace(/^gemini-/, "G-")
-    .replace(/-(high|medium|low|xhigh|preview|latest)$/i, "");
-  // Keep "GPT-" prefix when stripping would leave a bare number (e.g. "gpt-5" -> "GPT-5", never "5")
-  const noGpt = cleaned.replace(/^gpt-/i, "");
-  const display =
-    cleaned.toLowerCase().startsWith("gpt-") && /^\d/.test(noGpt) && !noGpt.includes("-")
-      ? `GPT-${noGpt}`
-      : cleaned.toLowerCase().startsWith("gpt-")
-        ? noGpt
-        : cleaned;
-  return display.length > 13 ? display.slice(0, 13) : display || "Other";
+  const key = model || "";
+  const hit = MODEL_FAMILY_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const m = key.toLowerCase();
+  let res: string;
+  if (m.includes("6.3") && m.includes("astra")) res = "6.3-Astra";
+  else if (m.includes("6.2") && m.includes("astra")) res = "6.2-Astra";
+  else if (m.includes("6.2") && m.includes("sol")) res = "6.2-Sol";
+  else if (m.includes("6.1") && m.includes("terra")) res = "6.1-Terra";
+  else if (m.includes("6.1") && m.includes("sol")) res = "6.1-Sol";
+  else if (m.includes("neon")) res = "G4-Neon";
+  else if (m.includes("carbon")) res = "G4-Carbon";
+  else if (m.includes("hydrogen")) res = "G4-Hydrogen";
+  else if (m.includes("orchestrator")) res = "Orchestrator";
+  else if (m.includes("2.5-pro")) res = "G-2.5-Pro";
+  else if (m.includes("flash")) res = "Flash";
+  else if (m.includes("opus")) res = "Opus";
+  else if (m.includes("sonnet")) res = "Sonnet";
+  else if (m.includes("haiku")) res = "Haiku";
+  else if (m === "gpt-5" || m.startsWith("gpt-5-")) res = "GPT-5";
+  else if (m === "gpt-4.1" || m.startsWith("gpt-4.1-")) res = "GPT-4.1";
+  else if (m === "codex") res = "Codex";
+  else if (m === "gemini") res = "Gemini";
+  else {
+    const cleaned = (model || "Other")
+      .replace(/^gemini-/, "G-")
+      .replace(/-(high|medium|low|xhigh|preview|latest)$/i, "");
+    // Keep "GPT-" prefix when stripping would leave a bare number (e.g. "gpt-5" -> "GPT-5", never "5")
+    const noGpt = cleaned.replace(/^gpt-/i, "");
+    const display =
+      cleaned.toLowerCase().startsWith("gpt-") && /^\d/.test(noGpt) && !noGpt.includes("-")
+        ? `GPT-${noGpt}`
+        : cleaned.toLowerCase().startsWith("gpt-")
+          ? noGpt
+          : cleaned;
+    res = display.length > 13 ? display.slice(0, 13) : display || "Other";
+  }
+  if (MODEL_FAMILY_CACHE.size > 2048) MODEL_FAMILY_CACHE.clear();
+  MODEL_FAMILY_CACHE.set(key, res);
+  return res;
 }
 
 function getFamilyColor(fam: string): string {
-  if (KNOWN_FAMILY_COLORS[fam]) return KNOWN_FAMILY_COLORS[fam];
+  if (Object.prototype.hasOwnProperty.call(KNOWN_FAMILY_COLORS, fam)) {
+    return KNOWN_FAMILY_COLORS[fam];
+  }
   let h = 0;
   for (let i = 0; i < fam.length; i++) {
     h = (h * 31 + fam.charCodeAt(i)) >>> 0;
@@ -189,6 +231,201 @@ export function unlinkedFraction({ knownBp, unlinkedBp, calls }: AggregatedBucke
   return Math.min(0.85, Math.max(0.15, unlinkedBp / (knownBp + unlinkedBp)));
 }
 
+interface PreClassifiedBucketEvent {
+  t: number;
+  unlinked: boolean;
+  bp: number;
+  dur: number;
+  fam: string;
+}
+
+interface PreAggregatedPoolIndex {
+  events: PreClassifiedBucketEvent[];
+  buckets: AggregatedBucket[];
+}
+
+function compareFamilyEntry(a: [string, number], b: [string, number]): number {
+  if (b[1] !== a[1]) return b[1] - a[1];
+  return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+}
+
+function buildPreClassifiedPools(
+  events: BucketDebitEvent[],
+  modelAliases?: Record<string, string>
+): Record<"codex" | "gemini" | "claude", PreClassifiedBucketEvent[]> {
+  const byPool: Record<"codex" | "gemini" | "claude", PreClassifiedBucketEvent[]> = {
+    codex: [],
+    gemini: [],
+    claude: [],
+  };
+  const resolveAlias = createModelAliasResolver(modelAliases);
+  for (const ev of events) {
+    if (ev.pool !== "codex" && ev.pool !== "gemini" && ev.pool !== "claude") continue;
+    if (typeof ev.t !== "number" || !Number.isFinite(ev.t)) continue;
+    const unlinked = Boolean(ev.unlinked || ev.model === "__unlinked__");
+    byPool[ev.pool].push({
+      t: ev.t,
+      unlinked,
+      bp: Math.max(0, ev.bp || 0),
+      dur: Math.max(1.0, ev.dur || 6.0),
+      fam: unlinked
+        ? ""
+        : resolveAlias(ev.model, ev.shortName ?? ev.model, modelToFamily(ev.model)),
+    });
+  }
+  for (const key of ["codex", "gemini", "claude"] as const) {
+    const arr = byPool[key];
+    let sorted = true;
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i].t < arr[i - 1].t) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) arr.sort((a, b) => a.t - b.t);
+  }
+  return byPool;
+}
+
+function buildPoolBucketIndex(
+  events: PreClassifiedBucketEvent[],
+  bucketSec: number
+): PreAggregatedPoolIndex {
+  const bucketByT0 = new Map<number, AggregatedBucket>();
+  for (const ev of events) {
+    const b0 = Math.floor(ev.t / bucketSec) * bucketSec;
+    let b = bucketByT0.get(b0);
+    if (!b) {
+      b = {
+        t0: b0,
+        t1: b0 + bucketSec,
+        knownBp: 0,
+        unlinkedBp: 0,
+        calls: 0,
+        concurrency: 0,
+        callsByFam: Object.create(null) as Record<string, number>,
+        bpByFam: Object.create(null) as Record<string, number>,
+      };
+      bucketByT0.set(b0, b);
+    }
+    if (ev.unlinked) {
+      b.unlinkedBp += ev.bp;
+      continue;
+    }
+    b.knownBp += ev.bp;
+    b.calls += 1;
+    b.concurrency += ev.dur / bucketSec;
+    b.callsByFam[ev.fam] = (b.callsByFam[ev.fam] || 0) + 1;
+    b.bpByFam[ev.fam] = (b.bpByFam[ev.fam] || 0) + ev.bp;
+  }
+  const buckets = Array.from(bucketByT0.values())
+    .filter((b) => b.calls > 0 || b.unlinkedBp > 0)
+    .sort((a, b) => a.t0 - b.t0);
+  return { events, buckets };
+}
+
+function slicePreAggregatedBuckets(
+  index: PreAggregatedPoolIndex,
+  fromUnix: number,
+  toUnix: number,
+  bucketSec: number
+): { buckets: AggregatedBucket[]; families: string[]; maxConc: number; totalCalls: number } {
+  if (index.buckets.length === 0 || fromUnix >= toUnix) {
+    return { buckets: [], families: [], maxConc: 1.0, totalCalls: 0 };
+  }
+  const firstB0 = Math.floor(fromUnix / bucketSec) * bucketSec;
+  const endStart = Math.floor(toUnix / bucketSec) * bucketSec;
+  const lastB0 = endStart === toUnix ? endStart - bucketSec : endStart;
+
+  const partialFirst = fromUnix > firstB0;
+  const partialLast = toUnix < lastB0 + bucketSec || endStart === toUnix;
+  const interiorStartB0 = partialFirst ? firstB0 + bucketSec : firstB0;
+  const interiorEndB0 = partialLast ? lastB0 - bucketSec : lastB0;
+
+  const out: AggregatedBucket[] = [];
+  const famTotals = new Map<string, number>();
+  let totalCalls = 0;
+  let maxConc = 1.0;
+
+  const accumulateEventsInto = (b0: number, loT: number, hiT: number) => {
+    const startIdx = lowerBoundT(index.events, loT);
+    const endIdx = upperBoundT(index.events, hiT);
+    if (startIdx >= endIdx) return;
+    let b: AggregatedBucket | null = null;
+    for (let i = startIdx; i < endIdx; i++) {
+      const ev = index.events[i];
+      const evStart = Math.floor(ev.t / bucketSec) * bucketSec;
+      const evB0 = evStart === toUnix ? evStart - bucketSec : evStart;
+      if (evB0 !== b0) continue;
+      if (!b) {
+        b = {
+          t0: b0,
+          t1: b0 + bucketSec,
+          knownBp: 0,
+          unlinkedBp: 0,
+          calls: 0,
+          concurrency: 0,
+          callsByFam: Object.create(null) as Record<string, number>,
+          bpByFam: Object.create(null) as Record<string, number>,
+        };
+      }
+      if (ev.unlinked) {
+        b.unlinkedBp += ev.bp;
+      } else {
+        b.knownBp += ev.bp;
+        b.calls += 1;
+        b.concurrency += ev.dur / bucketSec;
+        b.callsByFam[ev.fam] = (b.callsByFam[ev.fam] || 0) + 1;
+        b.bpByFam[ev.fam] = (b.bpByFam[ev.fam] || 0) + ev.bp;
+      }
+    }
+    if (b && b.t1 > fromUnix && b.t0 < toUnix && (b.calls > 0 || b.unlinkedBp > 0)) {
+      out.push(b);
+      totalCalls += b.calls;
+      if (b.concurrency > maxConc) maxConc = b.concurrency;
+      for (const [fam, cnt] of Object.entries(b.callsByFam)) {
+        famTotals.set(fam, (famTotals.get(fam) || 0) + cnt);
+      }
+    }
+  };
+
+  if (partialFirst) {
+    accumulateEventsInto(firstB0, fromUnix, Math.min(toUnix, firstB0 + bucketSec));
+  }
+
+  if (interiorStartB0 <= interiorEndB0) {
+    // Binary search interior buckets by t0
+    let lo = 0;
+    let hi = index.buckets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (index.buckets[mid].t0 < interiorStartB0) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < index.buckets.length; i++) {
+      const b = index.buckets[i];
+      if (b.t0 > interiorEndB0) break;
+      if (b.t1 > fromUnix && b.t0 < toUnix) {
+        out.push(b);
+        totalCalls += b.calls;
+        if (b.concurrency > maxConc) maxConc = b.concurrency;
+        for (const [fam, cnt] of Object.entries(b.callsByFam)) {
+          famTotals.set(fam, (famTotals.get(fam) || 0) + cnt);
+        }
+      }
+    }
+  }
+
+  if (partialLast && (!partialFirst || lastB0 !== firstB0)) {
+    accumulateEventsInto(lastB0, Math.max(fromUnix, lastB0), toUnix);
+  }
+
+  const families = Array.from(famTotals.entries())
+    .sort(compareFamilyEntry)
+    .map(([fam]) => fam);
+  return { buckets: out, families, maxConc, totalCalls };
+}
+
 export function aggregatePoolBuckets(
   events: BucketDebitEvent[],
   pool: "codex" | "gemini" | "claude",
@@ -197,12 +434,17 @@ export function aggregatePoolBuckets(
   bucketSec: number,
   modelAliases?: Record<string, string>
 ): { buckets: AggregatedBucket[]; families: string[]; maxConc: number; totalCalls: number } {
+  if (fromUnix >= toUnix) {
+    return { buckets: [], families: [], maxConc: 1.0, totalCalls: 0 };
+  }
   const map = new Map<number, AggregatedBucket>();
   const famTotals = new Map<string, number>();
+  const resolveAlias = createModelAliasResolver(modelAliases);
   let totalCalls = 0;
 
   for (const ev of events) {
     if (ev.pool !== pool) continue;
+    if (typeof ev.t !== "number" || !Number.isFinite(ev.t)) continue;
     if (ev.t < fromUnix || ev.t > toUnix) continue;
     const start = Math.floor(ev.t / bucketSec) * bucketSec;
     // An event exactly on the right boundary belongs to the last visible bucket.
@@ -217,8 +459,8 @@ export function aggregatePoolBuckets(
         unlinkedBp: 0,
         calls: 0,
         concurrency: 0,
-        callsByFam: {},
-        bpByFam: {},
+        callsByFam: Object.create(null) as Record<string, number>,
+        bpByFam: Object.create(null) as Record<string, number>,
       };
       map.set(b0, b);
     }
@@ -227,7 +469,7 @@ export function aggregatePoolBuckets(
       b.unlinkedBp += bp;
       continue;
     }
-    const fam = resolveModelAlias(ev.model, ev.shortName ?? ev.model, modelAliases, modelToFamily(ev.model));
+    const fam = resolveAlias(ev.model, ev.shortName ?? ev.model, modelToFamily(ev.model));
     b.knownBp += bp;
     b.calls += 1;
     b.concurrency += Math.max(1.0, ev.dur || 6.0) / bucketSec;
@@ -241,7 +483,7 @@ export function aggregatePoolBuckets(
     .filter((b) => b.t1 > fromUnix && b.t0 < toUnix && (b.calls > 0 || b.unlinkedBp > 0))
     .sort((a, b) => a.t0 - b.t0);
   const families = Array.from(famTotals.entries())
-    .sort((a, b) => b[1] - a[1])
+    .sort(compareFamilyEntry)
     .map(([fam]) => fam);
   const maxConc = Math.max(1.0, ...buckets.map((b) => b.concurrency));
   return { buckets, families, maxConc, totalCalls };
@@ -364,38 +606,275 @@ function smoothHighPrecisionSeries(
   return out;
 }
 
-function sliceForWindow(
+export function sliceForWindow(
   clean: Array<{ t: number; v: number }>,
   fromU: number,
   toU: number,
   nowUnix: number,
-  liveRemPct: number | null
+  liveRemPct: number | null,
+  codex = false,
+  liveAnchorTs?: number | null,
+  histAnchorTs?: number | null,
+  liveFreshOverride?: boolean,
+  alreadyOrdered = false
 ): Array<{ t: number; v: number }> {
   const histEnd = Math.min(toU, nowUnix);
-  let prior: { t: number; v: number } | null = null;
+  const src = alreadyOrdered ? clean : sortFinitePoints(clean);
+  const startIdx = lowerBoundT(src, fromU);
+  const endIdx = upperBoundT(src, histEnd);
+  const prior = startIdx > 0 ? { t: src[startIdx - 1].t, v: src[startIdx - 1].v } : null;
   const out: Array<{ t: number; v: number }> = [];
-  for (const p of clean) {
-    if (p.t < fromU) {
-      prior = p;
-    } else if (p.t <= histEnd) {
-      out.push(p);
-    }
+  for (let i = startIdx; i < endIdx; i++) {
+    const p = src[i];
+    out.push({ t: p.t, v: p.v });
   }
-  if (prior && fromU <= histEnd && fromU - prior.t <= 24 * 3600) {
+  const lastObsT =
+    histAnchorTs !== undefined
+      ? histAnchorTs
+      : out.length > 0
+        ? out[out.length - 1].t
+        : prior !== null
+          ? prior.t
+          : null;
+  const hasLive = liveRemPct !== null && Number.isFinite(liveRemPct);
+  const liveIsFresh =
+    !codex
+      ? true
+      : liveFreshOverride !== undefined
+        ? liveFreshOverride
+        : lastObsT === null ||
+          liveAnchorTs === null ||
+          liveAnchorTs === undefined ||
+          !Number.isFinite(liveAnchorTs) ||
+          toDeciseconds(liveAnchorTs) >= toDeciseconds(lastObsT);
+  const canUseLive = hasLive && liveIsFresh;
+  const willAppendLive = nowUnix >= fromU && nowUnix <= toU && hasLive;
+  // Never emit a synthetic carry-in boundary point as a standalone fabricated dot inside an empty gap or across a live reset.
+  const canCarryPrior =
+    prior !== null &&
+    fromU <= histEnd &&
+    fromU - prior.t <= 24 * 3600 &&
+    (out.length === 0 || out[0].t > fromU) &&
+    (out.length > 0
+      ? !isSeriesBreak(out[0].t - prior.t, out[0].v - prior.v, codex, out[0].v)
+      : willAppendLive &&
+        fromU - prior.t <= 4500 &&
+        nowUnix - prior.t <= 6 * 3600 &&
+        (!canUseLive || !isSeriesBreak(nowUnix - prior.t, liveRemPct! - prior.v, codex, liveRemPct!)));
+  if (canCarryPrior && prior) {
     out.unshift({ t: fromU, v: prior.v });
   }
   const last = out[out.length - 1];
+  if (nowUnix >= fromU && nowUnix <= toU) {
+    if (!last) {
+      if (canUseLive) out.push({ t: nowUnix, v: liveRemPct! });
+    } else if (nowUnix >= last.t) {
+      if (nowUnix - last.t > 6 * 3600) {
+        if (canUseLive) out.push({ t: nowUnix, v: liveRemPct! });
+      } else {
+        const vNow = canUseLive ? liveRemPct! : last.v;
+        const authoritativeAdvance =
+          codex &&
+          canUseLive &&
+          liveAnchorTs !== null &&
+          liveAnchorTs !== undefined &&
+          Number.isFinite(liveAnchorTs) &&
+          vNow > last.v;
+        const rollover =
+          canUseLive && (isCodexRollover(last.v, vNow, codex) || authoritativeAdvance);
+        const codexFreshDrop =
+          codex &&
+          canUseLive &&
+          vNow < last.v &&
+          Math.round(vNow * 10_000) < Math.round(last.v * 10_000);
+        if (nowUnix === last.t) {
+          if (rollover || codexFreshDrop) out[out.length - 1] = { t: nowUnix, v: vNow };
+        } else if (rollover) {
+          out.push({ t: nowUnix, v: vNow });
+        } else if (nowUnix > last.t) {
+          out.push({ t: nowUnix, v: Math.min(last.v, vNow) });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function sliceCreditsForWindow(
+  clean: Array<{ t: number; v: number }>,
+  fromU: number,
+  toU: number,
+  nowUnix: number,
+  liveCredits: number | null | undefined,
+  liveAnchorTs?: number | null,
+  histCreditsTs?: number | null,
+  liveFreshOverride?: boolean,
+  alreadyOrdered = false
+): Array<{ t: number; v: number }> {
+  const histEnd = Math.min(toU, nowUnix);
+  const hasLive =
+    typeof liveCredits === "number" && Number.isFinite(liveCredits) && liveCredits >= 0;
+  const includeLive = nowUnix >= fromU && nowUnix <= toU && hasLive;
+
+  // Step 1 (O(log N) virtual timeline, zero full-array copy): resolve any fresh live replacement
+  // or tail extension at `nowUnix` virtually over `src[0..upToNow]` before clipping.
+  const src = alreadyOrdered ? clean : sortFinitePoints(clean);
+  const upToNow = upperBoundT(src, nowUnix);
+  const lastBase = upToNow > 0 ? src[upToNow - 1] : null;
+  const lastObsT =
+    histCreditsTs !== undefined ? histCreditsTs : lastBase !== null ? lastBase.t : null;
+  const liveIsFresh =
+    liveFreshOverride !== undefined
+      ? liveFreshOverride
+      : lastObsT === null ||
+        liveAnchorTs === null ||
+        liveAnchorTs === undefined ||
+        !Number.isFinite(liveAnchorTs) ||
+        toDeciseconds(liveAnchorTs) >= toDeciseconds(lastObsT);
+  const canUseLive = hasLive && liveIsFresh;
+
+  let replaceLastAtNow: { t: number; v: number } | null = null;
+  let appendAtNow: { t: number; v: number } | null = null;
+  if (canUseLive) {
+    if (lastBase && nowUnix === lastBase.t) {
+      replaceLastAtNow = { t: nowUnix, v: liveCredits! };
+    } else if (!lastBase) {
+      if (includeLive) appendAtNow = { t: nowUnix, v: liveCredits! };
+    } else if (
+      (includeLive && nowUnix > lastBase.t) ||
+      nowUnix - lastBase.t > 2 ||
+      Math.round(liveCredits! * 100) !== Math.round(lastBase.v * 100)
+    ) {
+      appendAtNow = { t: nowUnix, v: liveCredits! };
+    }
+  } else if (hasLive && includeLive) {
+    if (lastBase && nowUnix > lastBase.t && nowUnix - lastBase.t <= 4500) {
+      appendAtNow = { t: nowUnix, v: lastBase.v };
+    }
+  }
+
+  const totalLen = upToNow + (appendAtNow ? 1 : 0);
+  const getPt = (idx: number): { t: number; v: number } => {
+    if (idx === upToNow && appendAtNow) return appendAtNow;
+    if (idx === upToNow - 1 && replaceLastAtNow) return replaceLastAtNow;
+    const p = src[idx];
+    return { t: p.t, v: p.v };
+  };
+  const getT = (idx: number): number =>
+    idx === upToNow && appendAtNow ? appendAtNow.t : src[idx].t;
+
+  // Step 2: Binary-search [fromU, histEnd] on the virtual timeline.
+  let startIdx = 0;
+  {
+    let lo = 0;
+    let hi = totalLen;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (getT(mid) < fromU) lo = mid + 1;
+      else hi = mid;
+    }
+    startIdx = lo;
+  }
+  let endIdx = 0;
+  {
+    let lo = startIdx;
+    let hi = totalLen;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (getT(mid) <= histEnd) lo = mid + 1;
+      else hi = mid;
+    }
+    endIdx = lo;
+  }
+
+  const prior = startIdx > 0 ? getPt(startIdx - 1) : null;
+  const nextAfter = endIdx < totalLen ? getPt(endIdx) : null;
+  const out: Array<{ t: number; v: number }> = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    out.push(getPt(i));
+  }
+
+  const origFirst = out[0] ?? null;
+  const origLast = out[out.length - 1] ?? null;
+
+  if (prior !== null && fromU <= histEnd && (origFirst === null || origFirst.t > fromU)) {
+    const rightAnchor = origFirst ?? nextAfter;
+    if (
+      rightAnchor !== null &&
+      !isCreditsSeriesBreak(rightAnchor.t - prior.t, rightAnchor.v - prior.v)
+    ) {
+      const span = rightAnchor.t - prior.t;
+      const vFrom =
+        span > 0
+          ? prior.v + ((rightAnchor.v - prior.v) * (fromU - prior.t)) / span
+          : prior.v;
+      out.unshift({ t: fromU, v: vFrom });
+    }
+  }
+
+  if (nextAfter !== null && fromU <= histEnd && (origLast === null || origLast.t < histEnd)) {
+    const leftAnchor = origLast ?? prior;
+    if (
+      leftAnchor !== null &&
+      !isCreditsSeriesBreak(nextAfter.t - leftAnchor.t, nextAfter.v - leftAnchor.v)
+    ) {
+      const span = nextAfter.t - leftAnchor.t;
+      const vEnd =
+        span > 0
+          ? leftAnchor.v + ((nextAfter.v - leftAnchor.v) * (histEnd - leftAnchor.t)) / span
+          : leftAnchor.v;
+      out.push({ t: histEnd, v: vEnd });
+    }
+  }
+
+  return out;
+}
+
+function buildForecastPath(
+  nowUnix: number,
+  tEnd: number,
+  curVal: number | null,
+  ratePerH: number,
+  rateThreshold: number,
+  toX: (t: number) => number,
+  toY: (v: number) => number
+): string {
   if (
-    last &&
-    nowUnix >= last.t &&
-    nowUnix - last.t <= 6 * 3600 &&
-    nowUnix >= fromU &&
-    nowUnix <= toU
+    curVal === null ||
+    !Number.isFinite(curVal) ||
+    ratePerH <= rateThreshold ||
+    tEnd <= nowUnix
   ) {
-    const vNow =
-      liveRemPct !== null && Number.isFinite(liveRemPct) ? liveRemPct : last.v;
-    if (nowUnix - last.t > 2) {
-      out.push({ t: nowUnix, v: Math.min(last.v, vNow) });
+    return "";
+  }
+  const xNow = toX(nowUnix);
+  const xEnd = toX(tEnd);
+  if (curVal <= 0) {
+    const y0 = toY(0);
+    return `M${xNow.toFixed(1)},${y0.toFixed(1)} L${xEnd.toFixed(1)},${y0.toFixed(1)}`;
+  }
+  const tZero = nowUnix + (curVal / ratePerH) * 3600;
+  if (tZero < tEnd) {
+    const y0 = toY(0);
+    return `M${xNow.toFixed(1)},${toY(curVal).toFixed(1)} L${toX(tZero).toFixed(1)},${y0.toFixed(1)} L${xEnd.toFixed(1)},${y0.toFixed(1)}`;
+  }
+  const endVal = Math.max(0, curVal - ratePerH * ((tEnd - nowUnix) / 3600));
+  return `M${xNow.toFixed(1)},${toY(curVal).toFixed(1)} L${xEnd.toFixed(1)},${toY(endVal).toFixed(1)}`;
+}
+
+function isolatedPoints(
+  pts: Array<{ t: number; v: number }>,
+  isBreak: (dt: number, dv: number, curV?: number) => boolean
+): Array<{ t: number; v: number }> {
+  if (pts.length === 0) return [];
+  const out: Array<{ t: number; v: number }> = [];
+  for (let i = 0; i < pts.length; i++) {
+    const prevConn =
+      i > 0 && !isBreak(pts[i].t - pts[i - 1].t, pts[i].v - pts[i - 1].v, pts[i].v);
+    const nextConn =
+      i + 1 < pts.length && !isBreak(pts[i + 1].t - pts[i].t, pts[i + 1].v - pts[i].v, pts[i + 1].v);
+    if (!prevConn && !nextConn) {
+      out.push(pts[i]);
     }
   }
   return out;
@@ -405,7 +884,8 @@ function buildContinuousPath(
   pts: Array<{ t: number; v: number }>,
   toX: (t: number) => number,
   toY: (v: number) => number,
-  codex = false
+  codex = false,
+  credits = false
 ): string {
   if (pts.length < 2) return "";
   const cmds: string[] = [];
@@ -420,7 +900,8 @@ function buildContinuousPath(
     const prev = pts[i - 1];
     const dt = p.t - prev.t;
     const dv = p.v - prev.v;
-    if (isSeriesBreak(dt, dv, codex)) {
+    const brk = credits ? isCreditsSeriesBreak(dt, dv) : isSeriesBreak(dt, dv, codex, p.v);
+    if (brk) {
       cmds.push(`M${x.toFixed(1)},${y.toFixed(1)}`);
     } else {
       cmds.push(`L${x.toFixed(1)},${y.toFixed(1)}`);
@@ -434,21 +915,29 @@ function buildColoredSegments(
   buckets: AggregatedBucket[],
   maxConc: number,
   baseColor: string,
-  codex: boolean
+  codex: boolean,
+  credits = false
 ): Array<{ color: string; pts: Array<{ t: number; v: number }> }> {
   if (pts.length < 2) return [];
   const runs: Array<{ color: string; pts: Array<{ t: number; v: number }> }> = [];
+  let bIdx = 0;
 
   for (let i = 1; i < pts.length; i++) {
     const prev = pts[i - 1];
     const cur = pts[i];
     const dt = cur.t - prev.t;
     const dv = cur.v - prev.v;
-    if (isSeriesBreak(dt, dv, codex)) {
+    if (credits ? isCreditsSeriesBreak(dt, dv) : isSeriesBreak(dt, dv, codex, cur.v)) {
       continue;
     }
     const midT = 0.5 * (prev.t + cur.t);
-    const bk = buckets.find((b) => midT >= b.t0 && midT < b.t1);
+    // O(N + B) monotonic bucket cursor (with defensive reset if caller passed unsorted pts).
+    if (bIdx > 0 && midT < buckets[bIdx - 1].t1) bIdx = 0;
+    while (bIdx < buckets.length && buckets[bIdx].t1 <= midT) bIdx++;
+    const bk =
+      bIdx < buckets.length && midT >= buckets[bIdx].t0 && midT < buckets[bIdx].t1
+        ? buckets[bIdx]
+        : undefined;
     const norm = bk ? Math.min(1, bk.concurrency / Math.max(1, maxConc)) : 0;
     const color = concurrencyHeatColor(norm, baseColor);
     const last = runs[runs.length - 1];
@@ -465,6 +954,32 @@ function buildColoredSegments(
   return runs;
 }
 
+function hasDisconnectedCreditsEndpoint(
+  pts: Array<{ t: number; v: number }>,
+  nowUnix: number,
+  domain: { from: number; to: number },
+  curCredits: number | null
+): boolean {
+  if (curCredits === null || nowUnix < domain.from || nowUnix > domain.to) return false;
+  if (pts.length === 0) return true;
+  const last = pts[pts.length - 1];
+  return last.t < nowUnix && isCreditsSeriesBreak(nowUnix - last.t, curCredits - last.v);
+}
+
+function formatRunPath(
+  pts: Array<{ t: number; v: number }>,
+  toX: (t: number) => number,
+  toY: (v: number) => number
+): string {
+  if (pts.length === 0) return "";
+  const cmds: string[] = new Array(pts.length);
+  cmds[0] = `M${toX(pts[0].t).toFixed(1)},${toY(pts[0].v).toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    cmds[i] = `L${toX(pts[i].t).toFixed(1)},${toY(pts[i].v).toFixed(1)}`;
+  }
+  return cmds.join(" ");
+}
+
 function buildStaircasePath(
   pts: Array<{ t: number; v: number }>,
   toX: (t: number) => number,
@@ -477,6 +992,32 @@ function buildStaircasePath(
     if (pts[i].v !== pts[i - 1].v) cmds.push(`V${toY(pts[i].v).toFixed(1)}`);
   }
   return cmds.join(" ");
+}
+
+function computeCreditsYDomain(
+  pts: Array<{ t: number; v: number }>,
+  autoZoom: boolean,
+  extraValues: number[] = []
+): { minY: number; maxY: number } {
+  const vals = pts.map((p) => p.v).concat(extraValues.filter((v) => Number.isFinite(v) && v >= 0));
+  if (vals.length === 0) return { minY: 0, maxY: 100 };
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of vals) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (lo >= hi) {
+    const pad = Math.max(25, hi * 0.05);
+    return {
+      minY: Math.max(0, Math.floor(lo - pad)),
+      maxY: Math.ceil(hi + pad),
+    };
+  }
+  const margin = Math.max(10, (hi - lo) * 0.16);
+  const minY = !autoZoom && lo < hi * 0.55 ? 0 : Math.max(0, Math.floor(lo - margin));
+  const maxY = Math.ceil(hi + margin);
+  return { minY, maxY: Math.max(minY + 1, maxY) };
 }
 
 function computeYDomain(
@@ -504,8 +1045,20 @@ function computeYDomain(
   };
 }
 
-function nearestVal(pts: Array<{ t: number; v: number }>, targetT: number): number | null {
+export function valueAtTime(
+  pts: Array<{ t: number; v: number }>,
+  targetT: number,
+  isBreak: (dt: number, dv: number) => boolean,
+  interpolate = false
+): number | null {
   if (!pts.length) return null;
+  if (targetT < pts[0].t) {
+    return pts[0].t - targetT <= 60 ? pts[0].v : null;
+  }
+  const last = pts[pts.length - 1];
+  if (targetT > last.t) {
+    return targetT - last.t <= 60 ? last.v : null;
+  }
   let lo = 0;
   let hi = pts.length - 1;
   while (lo < hi) {
@@ -514,10 +1067,19 @@ function nearestVal(pts: Array<{ t: number; v: number }>, targetT: number): numb
     if (pts[mid].t <= targetT) lo = mid + 1;
     else hi = mid;
   }
-  if (lo > 0 && Math.abs(pts[lo - 1].t - targetT) < Math.abs(pts[lo].t - targetT)) {
-    lo -= 1;
+  const right = pts[lo];
+  if (lo === 0) return right.v;
+  const left = pts[lo - 1];
+  if (isBreak(right.t - left.t, right.v - left.v)) {
+    const dl = Math.abs(targetT - left.t);
+    const dr = Math.abs(right.t - targetT);
+    if (Math.min(dl, dr) > 60) return null;
+    return dl <= dr ? left.v : right.v;
   }
-  return pts[lo].v;
+  if (interpolate && right.t > left.t) {
+    return left.v + ((right.v - left.v) * (targetT - left.t)) / (right.t - left.t);
+  }
+  return Math.abs(left.t - targetT) < Math.abs(right.t - targetT) ? left.v : right.v;
 }
 
 const SEVEN_DAYS = 7 * 86400;
@@ -558,6 +1120,9 @@ function fitLabel(text: string, font: string, width: number): string {
 
 export const QuotaChart: React.FC<QuotaChartProps> = ({
   series,
+  historyCodexStateRev = null,
+  historyCodexCreditsMode = null,
+  historyCodexCredits = null,
   bucketEvents = [],
   axisMode,
   viewMode,
@@ -606,22 +1171,291 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Normalize raw series once per prop change (finite timestamps + sorted) so every downstream
+  // helper operates on a verified chronological array without re-scanning O(N) sortedness (R30-06/M8).
+  const orderedSeries = useMemo(() => chronological(series), [series]);
+
+  // Compare monotonic Codex state revisions when both live and history provide them:
+  // a strictly newer live revision invalidates withdrawn cached Codex samples beyond `lastAnchorTs`,
+  // while a strictly older live revision is unconditionally treated as stale.
+  const codexLiveRevOverride = useMemo<boolean | undefined>(() => {
+    const liveRev = pools.codex.stateRev;
+    if (
+      typeof liveRev === "number" &&
+      Number.isFinite(liveRev) &&
+      typeof historyCodexStateRev === "number" &&
+      Number.isFinite(historyCodexStateRev)
+    ) {
+      if (liveRev > historyCodexStateRev) return true;
+      if (liveRev < historyCodexStateRev) return false;
+    }
+    return undefined;
+  }, [pools.codex.stateRev, historyCodexStateRev]);
+
+  const codexSeries = useMemo(() => {
+    const anchorTs = pools.codex.lastAnchorTs;
+    if (
+      codexLiveRevOverride !== true ||
+      anchorTs === null ||
+      anchorTs === undefined ||
+      !Number.isFinite(anchorTs)
+    ) {
+      return orderedSeries;
+    }
+    const liveTick = toDeciseconds(anchorTs);
+    const liveRem =
+      pools.codex.remPct !== null && Number.isFinite(pools.codex.remPct)
+        ? pools.codex.remPct
+        : null;
+    const liveSrv =
+      pools.codex.serverRemInt !== null &&
+      pools.codex.serverRemInt !== undefined &&
+      Number.isFinite(pools.codex.serverRemInt)
+        ? pools.codex.serverRemInt
+        : liveRem !== null
+          ? Math.round(liveRem)
+          : null;
+    const liveCr =
+      typeof pools.codex.credits === "number" &&
+      Number.isFinite(pools.codex.credits) &&
+      pools.codex.credits >= 0
+        ? pools.codex.credits
+        : null;
+
+    let runningAnchorT: number | null = null;
+    const sorted = orderedSeries;
+    // Fast O(log N) tail check: if no point at or near `anchorTs` needs dropping or replacing,
+    // return `orderedSeries` directly (exact same reference!) so cleanCodex / cleanCodexCredits stay memoized.
+    const tailStart = Math.max(0, lowerBoundT(sorted, anchorTs - 10));
+    let replacedPctAtLiveTick = false;
+    let replacedCrAtLiveTick = false;
+    let needsMutation = false;
+    let scanAnchorT: number | null = null;
+    for (let i = tailStart - 1; i >= 0; i--) {
+      const p = sorted[i];
+      const hasCodexPct =
+        (typeof p.codexSmoothPct === "number" && Number.isFinite(p.codexSmoothPct)) ||
+        (typeof p.codexServerPct === "number" && Number.isFinite(p.codexServerPct));
+      if (!hasCodexPct) continue;
+      if (typeof p.codexAnchorTs === "number" && Number.isFinite(p.codexAnchorTs)) {
+        scanAnchorT = p.codexAnchorTs;
+        break;
+      } else if (!p.kind || p.kind === "server_step") {
+        scanAnchorT = p.t;
+        break;
+      }
+    }
+    const initScanAnchorT = scanAnchorT;
+    for (let i = tailStart; i < sorted.length; i++) {
+      const p = sorted[i];
+      const hasCodexPct =
+        (typeof p.codexSmoothPct === "number" && Number.isFinite(p.codexSmoothPct)) ||
+        (typeof p.codexServerPct === "number" && Number.isFinite(p.codexServerPct));
+      if (hasCodexPct) {
+        if (typeof p.codexAnchorTs === "number" && Number.isFinite(p.codexAnchorTs)) {
+          scanAnchorT = p.codexAnchorTs;
+        } else if (!p.kind || p.kind === "server_step") {
+          scanAnchorT = p.t;
+        }
+      }
+      const anchorObs =
+        typeof p.codexAnchorTs === "number" && Number.isFinite(p.codexAnchorTs)
+          ? p.codexAnchorTs
+          : scanAnchorT ?? p.t;
+      const obsTick = toDeciseconds(anchorObs);
+      if (hasCodexPct && obsTick > liveTick) needsMutation = true;
+      const isOfficialAtLiveTick =
+        hasCodexPct &&
+        obsTick === liveTick &&
+        (toDeciseconds(p.t) <= liveTick || !p.kind || p.kind === "server_step");
+      if (isOfficialAtLiveTick) {
+        if (
+          liveSrv !== null &&
+          typeof p.codexServerPct === "number" &&
+          Number.isFinite(p.codexServerPct) &&
+          Math.round(p.codexServerPct) !== Math.round(liveSrv)
+        ) {
+          replacedPctAtLiveTick = true;
+          needsMutation = true;
+        }
+        if (
+          liveRem !== null &&
+          typeof p.codexSmoothPct === "number" &&
+          Number.isFinite(p.codexSmoothPct) &&
+          p.codexSmoothPct < liveRem - 0.01
+        ) {
+          replacedPctAtLiveTick = true;
+          needsMutation = true;
+        }
+      }
+      const creditsObs =
+        typeof p.codexCreditsTs === "number" && Number.isFinite(p.codexCreditsTs)
+          ? p.codexCreditsTs
+          : typeof p.codexAnchorTs === "number" &&
+              Number.isFinite(p.codexAnchorTs) &&
+              p.codexAnchorTs > p.t
+            ? p.codexAnchorTs
+            : p.t;
+      const crTick = toDeciseconds(creditsObs);
+      if (typeof p.codexCredits === "number" && Number.isFinite(p.codexCredits)) {
+        if (crTick > liveTick) needsMutation = true;
+        if (
+          crTick === liveTick &&
+          liveCr !== null &&
+          Math.round(p.codexCredits * 100) !== Math.round(liveCr * 100)
+        ) {
+          replacedCrAtLiveTick = true;
+          needsMutation = true;
+        }
+      }
+    }
+    if (!needsMutation) {
+      return orderedSeries;
+    }
+
+    runningAnchorT = initScanAnchorT;
+    const out = sorted.slice();
+    for (let i = tailStart; i < sorted.length; i++) {
+      const p = sorted[i];
+      const hasCodexPct =
+        (typeof p.codexSmoothPct === "number" && Number.isFinite(p.codexSmoothPct)) ||
+        (typeof p.codexServerPct === "number" && Number.isFinite(p.codexServerPct));
+      if (hasCodexPct) {
+        if (typeof p.codexAnchorTs === "number" && Number.isFinite(p.codexAnchorTs)) {
+          runningAnchorT = p.codexAnchorTs;
+        } else if (!p.kind || p.kind === "server_step") {
+          runningAnchorT = p.t;
+        }
+      }
+      const anchorObs =
+        typeof p.codexAnchorTs === "number" && Number.isFinite(p.codexAnchorTs)
+          ? p.codexAnchorTs
+          : runningAnchorT ?? p.t;
+      const creditsObs =
+        typeof p.codexCreditsTs === "number" && Number.isFinite(p.codexCreditsTs)
+          ? p.codexCreditsTs
+          : typeof p.codexAnchorTs === "number" &&
+              Number.isFinite(p.codexAnchorTs) &&
+              p.codexAnchorTs > p.t
+            ? p.codexAnchorTs
+            : p.t;
+      const obsTick = toDeciseconds(anchorObs);
+      const ptTick = toDeciseconds(p.t);
+      const crTick = toDeciseconds(creditsObs);
+
+      const dropPct =
+        hasCodexPct &&
+        (obsTick > liveTick || (replacedPctAtLiveTick && obsTick === liveTick && ptTick > liveTick));
+      const replacePct =
+        hasCodexPct &&
+        replacedPctAtLiveTick &&
+        obsTick === liveTick &&
+        ptTick <= liveTick &&
+        liveRem !== null;
+      const dropCredits =
+        typeof p.codexCredits === "number" &&
+        Number.isFinite(p.codexCredits) &&
+        (crTick > liveTick ||
+          (replacedCrAtLiveTick && crTick === liveTick && ptTick > liveTick) ||
+          (replacedPctAtLiveTick && crTick === liveTick && liveCr === null));
+      const replaceCredits =
+        typeof p.codexCredits === "number" &&
+        Number.isFinite(p.codexCredits) &&
+        replacedCrAtLiveTick &&
+        crTick === liveTick &&
+        ptTick <= liveTick &&
+        liveCr !== null;
+
+      if (!dropPct && !replacePct && !dropCredits && !replaceCredits) continue;
+      out[i] = {
+        ...p,
+        ...(dropPct
+          ? { codexSmoothPct: null, codexServerPct: null, codexAnchorTs: null }
+          : replacePct
+            ? {
+                codexSmoothPct: liveRem,
+                codexServerPct: liveSrv,
+                codexAnchorTs: anchorTs,
+              }
+            : {}),
+        ...(dropCredits
+          ? { codexCredits: null, codexCreditsTs: null }
+          : replaceCredits
+            ? { codexCredits: liveCr, codexCreditsTs: anchorTs }
+            : {}),
+      };
+    }
+    return out;
+  }, [
+    orderedSeries,
+    codexLiveRevOverride,
+    pools.codex.lastAnchorTs,
+    pools.codex.remPct,
+    pools.codex.serverRemInt,
+    pools.codex.credits,
+  ]);
+
+  // Establish history freshness against `nowUnix` BEFORE deriving reset-aligned viewports,
+  // so stale live `resetUnix` metadata cannot clip away a newer confirmed Codex cycle/rollover.
+  const codexHistAnchorTs = useMemo(
+    () => latestCodexAnchorTs(codexSeries, nowUnix, true),
+    [codexSeries, nowUnix]
+  );
+  const codexHistCreditsTs = useMemo(
+    () => latestCodexCreditsTs(codexSeries, nowUnix, true),
+    [codexSeries, nowUnix]
+  );
+  // Treat an empty/outage live snapshot (all live Codex fields missing, R30-07) as unavailable
+  // so authoritative history is preserved instead of flipping a credits chart back to percentage.
+  const hasLiveCodexSignal = useMemo(() => {
+    return (
+      (pools.codex.remPct !== null && Number.isFinite(pools.codex.remPct)) ||
+      (pools.codex.lastAnchorTs !== null &&
+        pools.codex.lastAnchorTs !== undefined &&
+        Number.isFinite(pools.codex.lastAnchorTs)) ||
+      (pools.codex.stateRev !== null &&
+        pools.codex.stateRev !== undefined &&
+        Number.isFinite(pools.codex.stateRev)) ||
+      typeof pools.codex.creditsMode === "boolean" ||
+      (typeof pools.codex.credits === "number" && Number.isFinite(pools.codex.credits))
+    );
+  }, [
+    pools.codex.remPct,
+    pools.codex.lastAnchorTs,
+    pools.codex.stateRev,
+    pools.codex.creditsMode,
+    pools.codex.credits,
+  ]);
+  const codexLiveAnchorFresh = useMemo(() => {
+    if (!hasLiveCodexSignal) return false;
+    if (codexLiveRevOverride !== undefined) return codexLiveRevOverride;
+    const anchorTs = pools.codex.lastAnchorTs;
+    return (
+      codexHistAnchorTs === null ||
+      anchorTs === null ||
+      anchorTs === undefined ||
+      !Number.isFinite(anchorTs) ||
+      toDeciseconds(anchorTs) >= toDeciseconds(codexHistAnchorTs)
+    );
+  }, [hasLiveCodexSignal, codexLiveRevOverride, codexHistAnchorTs, pools.codex.lastAnchorTs]);
+
   // Pre-clean full series once per series update
-  const cleanCodex = useMemo(() => buildContinuousCodexSeries(series), [series]);
+  const cleanCodex = useMemo(() => buildContinuousCodexSeries(codexSeries, true), [codexSeries]);
+  const cleanCodexCredits = useMemo(() => buildCodexCreditsSeries(codexSeries, true), [codexSeries]);
   const cleanGemini = useMemo(
-    () => smoothHighPrecisionSeries(series, (p) => p.geminiWeeklyPct),
-    [series]
+    () => smoothHighPrecisionSeries(orderedSeries, (p) => p.geminiWeeklyPct),
+    [orderedSeries]
   );
   const cleanGemini5h = useMemo(
     () =>
-      series
+      orderedSeries
         .filter((p) => typeof p.gemini5hPct === "number" && Number.isFinite(p.gemini5hPct))
         .map((p) => ({ t: p.t, v: p.gemini5hPct! })),
-    [series]
+    [orderedSeries]
   );
   const cleanClaude = useMemo(
-    () => smoothHighPrecisionSeries(series, (p) => p.claudeWeeklyPct),
-    [series]
+    () => smoothHighPrecisionSeries(orderedSeries, (p) => p.claudeWeeklyPct),
+    [orderedSeries]
   );
 
   // Resolve per-lane `[from, to]` domains according to `axisMode`
@@ -629,8 +1463,36 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     const uFrom = Math.min(rangeFrom, rangeTo - 300);
     const uTo = Math.max(rangeTo, uFrom + 300);
     if (axisMode === "reset_split" || axisMode === "reset_align") {
+      // Reject any expired Codex reset deadline that precedes the latest confirmed Codex observation,
+      // even when live and history revisions agree (e.g. rollover awaiting its refreshed reset metadata).
+      let latestConfirmedCodexTs = codexHistAnchorTs;
+      if (
+        codexHistCreditsTs !== null &&
+        (latestConfirmedCodexTs === null || codexHistCreditsTs > latestConfirmedCodexTs)
+      ) {
+        latestConfirmedCodexTs = codexHistCreditsTs;
+      }
+      if (
+        codexLiveAnchorFresh &&
+        pools.codex.lastAnchorTs !== null &&
+        pools.codex.lastAnchorTs !== undefined &&
+        Number.isFinite(pools.codex.lastAnchorTs) &&
+        (latestConfirmedCodexTs === null || pools.codex.lastAnchorTs > latestConfirmedCodexTs)
+      ) {
+        latestConfirmedCodexTs = pools.codex.lastAnchorTs;
+      }
+      const codexResetNotBehindObs =
+        pools.codex.resetUnix !== null &&
+        Number.isFinite(pools.codex.resetUnix) &&
+        (latestConfirmedCodexTs === null ||
+          toDeciseconds(pools.codex.resetUnix) >= toDeciseconds(latestConfirmedCodexTs));
+      const codexResetForDomain =
+        codexResetNotBehindObs &&
+        (codexLiveAnchorFresh || pools.codex.resetUnix! >= nowUnix)
+          ? pools.codex.resetUnix
+          : null;
       return {
-        codex: cycleDomain(pools.codex.resetUnix, nowUnix),
+        codex: cycleDomain(codexResetForDomain, nowUnix),
         gemini: cycleDomain(pools.gemini.resetUnix, nowUnix),
         claude: cycleDomain(pools.claude.resetUnix, nowUnix),
       };
@@ -640,51 +1502,338 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       gemini: { from: uFrom, to: uTo },
       claude: { from: uFrom, to: uTo },
     };
-  }, [axisMode, rangeFrom, rangeTo, nowUnix, pools]);
+  }, [
+    axisMode,
+    rangeFrom,
+    rangeTo,
+    nowUnix,
+    pools,
+    codexLiveAnchorFresh,
+    codexHistAnchorTs,
+    codexHistCreditsTs,
+  ]);
 
   const refSpanSec = Math.max(300, domains.codex.to - domains.codex.from);
   const bucketSec = useMemo(() => chooseBucketSec(refSpanSec, density), [refSpanSec, density]);
 
   const codexPts = useMemo(
-    () => sliceForWindow(cleanCodex, domains.codex.from, domains.codex.to, nowUnix, pools.codex.remPct),
-    [cleanCodex, domains.codex, nowUnix, pools.codex.remPct]
+    () =>
+      sliceForWindow(
+        cleanCodex,
+        domains.codex.from,
+        domains.codex.to,
+        nowUnix,
+        pools.codex.remPct,
+        true,
+        pools.codex.lastAnchorTs,
+        codexHistAnchorTs,
+        codexLiveRevOverride,
+        true
+      ),
+    [
+      cleanCodex,
+      domains.codex,
+      nowUnix,
+      pools.codex.remPct,
+      pools.codex.lastAnchorTs,
+      codexHistAnchorTs,
+      codexLiveRevOverride,
+    ]
   );
+  const codexHistObsTs = useMemo(() => {
+    if (codexHistAnchorTs !== null && codexHistCreditsTs !== null) {
+      return Math.max(codexHistAnchorTs, codexHistCreditsTs);
+    }
+    return codexHistAnchorTs ?? codexHistCreditsTs;
+  }, [codexHistAnchorTs, codexHistCreditsTs]);
+  // Separate confirmed endpoint credits balance from clipped polyline continuity
+  // so an offline gap (>75m) preserves the polyline break without hiding the endpoint balance.
+  // Allow subsecond history samples up to `nowUnix + 0.999` (matching whole-second `nowUnix`
+  // truncation in DashboardWindow) so fresh fractional deductions immediately scale the axis
+  // AND update the polyline endpoint & hover tooltip consistently (R29-P2-02 / R31-10).
+  const latestHistCredits = useMemo(() => {
+    if (
+      codexLiveRevOverride !== true &&
+      typeof historyCodexCredits === "number" &&
+      Number.isFinite(historyCodexCredits) &&
+      historyCodexCredits >= 0
+    ) {
+      return historyCodexCredits;
+    }
+    const subsecIdx = upperBoundT(cleanCodexCredits, nowUnix + 0.999) - 1;
+    return subsecIdx >= 0 ? cleanCodexCredits[subsecIdx].v : null;
+  }, [codexLiveRevOverride, historyCodexCredits, cleanCodexCredits, nowUnix]);
+  const hasSubsecHistCredits = useMemo(() => {
+    if (codexLiveRevOverride === true) return false;
+    return (
+      upperBoundT(cleanCodexCredits, nowUnix + 0.999) >
+      upperBoundT(cleanCodexCredits, nowUnix)
+    );
+  }, [codexLiveRevOverride, cleanCodexCredits, nowUnix]);
+  const codexCreditsPts = useMemo(() => {
+    const pts = sliceCreditsForWindow(
+      cleanCodexCredits,
+      domains.codex.from,
+      domains.codex.to,
+      nowUnix,
+      pools.codex.credits,
+      pools.codex.lastAnchorTs,
+      codexHistObsTs,
+      codexLiveRevOverride,
+      true
+    );
+    // When history leads live with a subsecond deduction in (nowUnix, nowUnix + 0.999],
+    // clamp that authoritative deduction onto `nowUnix` so polyline, Y-axis, and tooltip agree (R31-10)
+    // without bridging any >75m offline gap.
+    if (
+      !codexLiveAnchorFresh &&
+      hasSubsecHistCredits &&
+      latestHistCredits !== null &&
+      nowUnix >= domains.codex.from &&
+      nowUnix <= domains.codex.to &&
+      pts.length > 0
+    ) {
+      const last = pts[pts.length - 1];
+      if (last.t === nowUnix) {
+        if (Math.round(last.v * 100) !== Math.round(latestHistCredits * 100)) {
+          pts[pts.length - 1] = { t: nowUnix, v: latestHistCredits };
+        }
+      } else if (
+        nowUnix > last.t &&
+        !isCreditsSeriesBreak(nowUnix - last.t, latestHistCredits - last.v)
+      ) {
+        pts.push({ t: nowUnix, v: latestHistCredits });
+      }
+    }
+    return pts;
+  }, [
+    cleanCodexCredits,
+    domains.codex,
+    nowUnix,
+    pools.codex.credits,
+    pools.codex.lastAnchorTs,
+    codexHistObsTs,
+    codexLiveRevOverride,
+    codexLiveAnchorFresh,
+    hasSubsecHistCredits,
+    latestHistCredits,
+  ]);
+  const effectiveLiveCodexRemPct = useMemo(() => {
+    if (
+      codexLiveAnchorFresh &&
+      pools.codex.remPct !== null &&
+      Number.isFinite(pools.codex.remPct)
+    ) {
+      return pools.codex.remPct;
+    }
+    return codexPts.at(-1)?.v ?? null;
+  }, [codexLiveAnchorFresh, pools.codex.remPct, codexPts]);
+  const effectiveLiveCredits = useMemo(() => {
+    if (!hasLiveCodexSignal) {
+      return latestHistCredits ?? codexCreditsPts.at(-1)?.v ?? null;
+    }
+    const anchorTs = pools.codex.lastAnchorTs;
+    const fresh =
+      codexLiveRevOverride !== undefined
+        ? codexLiveRevOverride
+        : codexHistObsTs === null ||
+          anchorTs === null ||
+          anchorTs === undefined ||
+          !Number.isFinite(anchorTs) ||
+          toDeciseconds(anchorTs) >= toDeciseconds(codexHistObsTs);
+    if (fresh && typeof pools.codex.credits === "number" && Number.isFinite(pools.codex.credits)) {
+      return pools.codex.credits;
+    }
+    // Prefer authoritative `latestHistCredits` over whole-second clipped `codexCreditsPts.at(-1)`
+    // so subsecond deductions (e.g. t=1200.8 at nowUnix=1200) are reflected immediately (R29-P2-02).
+    return latestHistCredits ?? codexCreditsPts.at(-1)?.v ?? null;
+  }, [
+    hasLiveCodexSignal,
+    codexLiveRevOverride,
+    codexHistObsTs,
+    codexCreditsPts,
+    latestHistCredits,
+    pools.codex.credits,
+    pools.codex.lastAnchorTs,
+  ]);
+  const codexCreditsAxis = useMemo(() => {
+    const includesLiveNow = nowUnix >= domains.codex.from && nowUnix <= domains.codex.to;
+    // When the viewport includes `now`, derive live credits mode from whichever endpoint is freshest:
+    // prefer explicit live `creditsMode` when fresh, otherwise authoritative backend
+    // `historyCodexCreditsMode` (including when live rev == hist rev and optional live mode is
+    // omitted, R29-P2-01, or when live polling failed, R30-07), falling back to exact backend
+    // deduction-rate semantics (`c > 0 || live >= 0.1 || r1 >= 0.1`).
+    let endpointCreditsMode: boolean | undefined;
+    if (codexLiveAnchorFresh && typeof pools.codex.creditsMode === "boolean") {
+      endpointCreditsMode = pools.codex.creditsMode;
+    } else if (includesLiveNow) {
+      if (codexLiveRevOverride !== true && typeof historyCodexCreditsMode === "boolean") {
+        endpointCreditsMode = historyCodexCreditsMode;
+      } else {
+        const ordered = codexSeries;
+        const endIdx = upperBoundT(ordered, nowUnix + 0.999);
+        let latestHistPct: number | null = null;
+        let latestHistCr: number | null = null;
+        let firstCrT: number | null = null;
+        let prevCrX100: number | null = null;
+        let sum1hX100 = 0;
+        let liveWeighted = 0;
+        for (let i = 0; i < endIdx; i++) {
+          const p = ordered[i];
+          const pct =
+            typeof p.codexSmoothPct === "number" && Number.isFinite(p.codexSmoothPct)
+              ? p.codexSmoothPct
+              : typeof p.codexServerPct === "number" && Number.isFinite(p.codexServerPct)
+                ? p.codexServerPct
+                : null;
+          if (pct !== null) latestHistPct = pct;
+          if (
+            typeof p.codexCredits === "number" &&
+            Number.isFinite(p.codexCredits) &&
+            p.codexCredits >= 0
+          ) {
+            const crObsT =
+              typeof p.codexCreditsTs === "number" && Number.isFinite(p.codexCreditsTs)
+                ? p.codexCreditsTs
+                : p.t;
+            const curX100 = Math.round(p.codexCredits * 100);
+            if (firstCrT === null) firstCrT = crObsT;
+            if (prevCrX100 !== null && curX100 < prevCrX100) {
+              const dropX100 = prevCrX100 - curX100;
+              if (crObsT > nowUnix - 3600.0 && crObsT <= nowUnix + 2.0) {
+                sum1hX100 += dropX100;
+              }
+              if (crObsT >= nowUnix - 120.0 && crObsT <= nowUnix + 2.0) {
+                const age = Math.max(0, nowUnix - crObsT);
+                liveWeighted += (dropX100 / 100) * 120.0 * Math.exp(-age / 30.0);
+              }
+            }
+            prevCrX100 = curX100;
+            latestHistCr = p.codexCredits;
+          }
+        }
+        if (latestHistPct !== null) {
+          const coveredH = Math.min(
+            1.0,
+            Math.max(0.5, (nowUnix - (firstCrT ?? nowUnix)) / 3600.0)
+          );
+          const r1 = Math.round(((sum1hX100 / 100) / coveredH) * 10) / 10;
+          const liveRate = Math.round((liveWeighted / (1.0 - Math.exp(-4.0))) * 10) / 10;
+          const hasActiveCredits =
+            latestHistCr !== null && (latestHistCr > 0 || liveRate >= 0.1 || r1 >= 0.1);
+          endpointCreditsMode = isCodexRemExhausted(latestHistPct) && hasActiveCredits;
+        }
+      }
+    }
+    // O(1) fast path: when viewport includes `now` and endpoint mode is known, no historical scan is needed.
+    if (includesLiveNow && typeof endpointCreditsMode === "boolean") {
+      return shouldAutoUseCreditsAxis([], codexCreditsPts, endpointCreditsMode, effectiveLiveCredits, true);
+    }
+    const histEnd = Math.min(domains.codex.to, nowUnix);
+    const ordered = codexSeries;
+    const startIdx = lowerBoundT(ordered, domains.codex.from);
+    const endIdx = upperBoundT(ordered, histEnd);
+    let priorPct: { t: number; v: number } | null = null;
+    for (let i = startIdx - 1; i >= 0; i--) {
+      const v = ordered[i].codexSmoothPct;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        priorPct = { t: ordered[i].t, v };
+        break;
+      }
+    }
+    const rawInWinPct: Array<{ t: number; v: number }> = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const v = ordered[i].codexSmoothPct;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        rawInWinPct.push({ t: ordered[i].t, v });
+      }
+    }
+    if (
+      priorPct &&
+      domains.codex.from <= histEnd &&
+      domains.codex.from - priorPct.t <= 24 * 3600 &&
+      (rawInWinPct.length === 0 || rawInWinPct[0].t > domains.codex.from)
+    ) {
+      rawInWinPct.unshift({ t: domains.codex.from, v: priorPct.v });
+    }
+    return shouldAutoUseCreditsAxis(
+      rawInWinPct,
+      codexCreditsPts,
+      endpointCreditsMode,
+      effectiveLiveCredits,
+      includesLiveNow
+    );
+  }, [
+    codexSeries,
+    codexCreditsPts,
+    domains.codex,
+    nowUnix,
+    codexLiveAnchorFresh,
+    codexLiveRevOverride,
+    historyCodexCreditsMode,
+    pools.codex.creditsMode,
+    effectiveLiveCredits,
+  ]);
   const codexStepPts = useMemo(
     () =>
       buildCodexStepPoints(
-        series,
+        codexSeries,
         domains.codex.from,
         domains.codex.to,
         nowUnix,
         pools.codex.serverRemInt,
-        pools.codex.lastAnchorTs
+        pools.codex.lastAnchorTs,
+        codexLiveRevOverride,
+        true
       ),
-    [series, domains.codex, nowUnix, pools.codex.serverRemInt, pools.codex.lastAnchorTs]
+    [
+      codexSeries,
+      domains.codex,
+      nowUnix,
+      pools.codex.serverRemInt,
+      pools.codex.lastAnchorTs,
+      codexLiveRevOverride,
+    ]
   );
   const geminiPts = useMemo(
-    () => sliceForWindow(cleanGemini, domains.gemini.from, domains.gemini.to, nowUnix, pools.gemini.remPct),
+    () => sliceForWindow(cleanGemini, domains.gemini.from, domains.gemini.to, nowUnix, pools.gemini.remPct, false, undefined, undefined, undefined, true),
     [cleanGemini, domains.gemini, nowUnix, pools.gemini.remPct]
   );
   const gemini5hPts = useMemo(
-    () => sliceForWindow(cleanGemini5h, domains.gemini.from, domains.gemini.to, nowUnix, null),
+    () => sliceForWindow(cleanGemini5h, domains.gemini.from, domains.gemini.to, nowUnix, null, false, undefined, undefined, undefined, true),
     [cleanGemini5h, domains.gemini, nowUnix]
   );
   const claudePts = useMemo(
-    () => sliceForWindow(cleanClaude, domains.claude.from, domains.claude.to, nowUnix, pools.claude.remPct),
+    () => sliceForWindow(cleanClaude, domains.claude.from, domains.claude.to, nowUnix, pools.claude.remPct, false, undefined, undefined, undefined, true),
     [cleanClaude, domains.claude, nowUnix, pools.claude.remPct]
   );
 
+  // Pre-classify and pre-aggregate bucketEvents ONCE per (bucketEvents, modelAliases, bucketSec),
+  // so 1s clock ticks and 120Hz fader scrubs slice ~210 buckets in <0.2ms instead of scanning 100k events!
+  const preClassifiedPools = useMemo(
+    () => buildPreClassifiedPools(bucketEvents, modelAliases),
+    [bucketEvents, modelAliases]
+  );
+  const preBucketIndices = useMemo(
+    () => ({
+      codex: buildPoolBucketIndex(preClassifiedPools.codex, bucketSec),
+      gemini: buildPoolBucketIndex(preClassifiedPools.gemini, bucketSec),
+      claude: buildPoolBucketIndex(preClassifiedPools.claude, bucketSec),
+    }),
+    [preClassifiedPools, bucketSec]
+  );
+
   const codexBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "codex", domains.codex.from, Math.min(nowUnix, domains.codex.to), bucketSec, modelAliases),
-    [bucketEvents, domains.codex, nowUnix, bucketSec, modelAliases]
+    () => slicePreAggregatedBuckets(preBucketIndices.codex, domains.codex.from, Math.min(nowUnix, domains.codex.to), bucketSec),
+    [preBucketIndices.codex, domains.codex, nowUnix, bucketSec]
   );
   const geminiBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "gemini", domains.gemini.from, Math.min(nowUnix, domains.gemini.to), bucketSec, modelAliases),
-    [bucketEvents, domains.gemini, nowUnix, bucketSec, modelAliases]
+    () => slicePreAggregatedBuckets(preBucketIndices.gemini, domains.gemini.from, Math.min(nowUnix, domains.gemini.to), bucketSec),
+    [preBucketIndices.gemini, domains.gemini, nowUnix, bucketSec]
   );
   const claudeBk = useMemo(
-    () => aggregatePoolBuckets(bucketEvents, "claude", domains.claude.from, Math.min(nowUnix, domains.claude.to), bucketSec, modelAliases),
-    [bucketEvents, domains.claude, nowUnix, bucketSec, modelAliases]
+    () => slicePreAggregatedBuckets(preBucketIndices.claude, domains.claude.from, Math.min(nowUnix, domains.claude.to), bucketSec),
+    [preBucketIndices.claude, domains.claude, nowUnix, bucketSec]
   );
 
   const sharedMaxConc = Math.max(1.0, codexBk.maxConc, geminiBk.maxConc, claudeBk.maxConc);
@@ -692,8 +1841,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
 
   const W = box.w;
   const H = box.h;
-  const padL = 46;
-  const padR = 16;
+  const padL = codexCreditsAxis && viewMode === "buckets" ? 54 : 46;
+  const padR = codexCreditsAxis && viewMode === "overlay" ? 54 : 16;
   const padT = 4;
   const padB = axisMode === "reset_split" && viewMode === "buckets" ? 6 : 24;
   const plotW = Math.max(180, W - padL - padR);
@@ -708,11 +1857,12 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       {
         id: "codex" as const,
         meta: pools.codex,
-        tag: "GPT",
-        color: "#4EA8DE",
+        tag: codexCreditsAxis ? "CR" : "GPT",
+        color: codexCreditsAxis ? "#F59E0B" : "#4EA8DE",
+        isCredits: codexCreditsAxis,
         domain: domains.codex,
-        pts: codexPts,
-        stepPts: codexStepPts,
+        pts: codexCreditsAxis ? codexCreditsPts : codexPts,
+        stepPts: codexCreditsAxis ? [] : codexStepPts,
         sub5hPts: [] as Array<{ t: number; v: number }>,
         bk: codexBk,
         weight: hasClaude ? (claudeBk.buckets.length > 0 ? 0.35 : 0.39) : 0.5,
@@ -722,6 +1872,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
         meta: pools.gemini,
         tag: "GEM",
         color: "#3DD598",
+        isCredits: false,
         domain: domains.gemini,
         pts: geminiPts,
         stepPts: [] as Array<{ t: number; v: number }>,
@@ -736,6 +1887,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
               meta: pools.claude,
               tag: "CLD",
               color: "#E58E52",
+              isCredits: false,
               domain: domains.claude,
               pts: claudePts,
               stepPts: [] as Array<{ t: number; v: number }>,
@@ -773,6 +1925,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     hasClaude,
     pools,
     domains,
+    codexCreditsAxis,
+    codexCreditsPts,
     codexPts,
     codexStepPts,
     geminiPts,
@@ -866,9 +2020,29 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
 
   // Overlay mode domain
   const overlayDomain = useMemo(() => {
-    const all = [...codexPts, ...codexStepPts, ...geminiPts, ...claudePts];
+    const all = codexCreditsAxis
+      ? [...geminiPts, ...claudePts]
+      : [...codexPts, ...codexStepPts, ...geminiPts, ...claudePts];
     return computeYDomain(all, autoZoom);
-  }, [codexPts, codexStepPts, geminiPts, claudePts, autoZoom]);
+  }, [codexCreditsAxis, codexPts, codexStepPts, geminiPts, claudePts, autoZoom]);
+  const overlayCreditsDomain = useMemo(() => {
+    if (!codexCreditsAxis) return null;
+    const curCr = effectiveLiveCredits;
+    const crRate = pools.codex.creditsRatePerH ?? 0;
+    const extras: number[] = [];
+    if (curCr !== null && nowUnix >= domains.codex.from && nowUnix <= domains.codex.to) {
+      extras.push(curCr);
+    }
+    if (
+      curCr !== null &&
+      crRate > 0.05 &&
+      nowUnix >= domains.codex.from &&
+      nowUnix < domains.codex.to - 60
+    ) {
+      extras.push(Math.max(0, curCr - crRate * ((domains.codex.to - nowUnix) / 3600)));
+    }
+    return computeCreditsYDomain(codexCreditsPts, autoZoom, extras);
+  }, [codexCreditsAxis, codexCreditsPts, autoZoom, effectiveLiveCredits, pools.codex.creditsRatePerH, domains.codex, nowUnix]);
 
   const tooltipData = useMemo(() => {
     if (!hoverInfo) return null;
@@ -877,12 +2051,35 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
         axisMode === "reset_align" && hoverInfo.relSecLeft !== undefined
           ? lane.domain.to - hoverInfo.relSecLeft
           : hoverInfo.t;
-      const isFuture = tAt > nowUnix + 30;
+      const nearDisconnectedCr =
+        lane.isCredits &&
+        hasDisconnectedCreditsEndpoint(lane.pts, nowUnix, lane.domain, effectiveLiveCredits) &&
+        Math.abs(lane.toX(tAt) - lane.toX(nowUnix)) <= 8;
+      let isFuture = tAt > nowUnix + 30;
       let val: number | null = null;
-      if (isFuture && lane.meta.remPct !== null && lane.meta.ratePctPerH > 0) {
-        val = Math.max(0, lane.meta.remPct - lane.meta.ratePctPerH * ((tAt - nowUnix) / 3600));
+      if (isFuture && lane.isCredits) {
+        const curCr = effectiveLiveCredits;
+        const crRate = lane.meta.creditsRatePerH ?? 0;
+        if (curCr !== null && crRate > 0.05) {
+          val = Math.max(0, curCr - crRate * ((tAt - nowUnix) / 3600));
+        } else if (nearDisconnectedCr) {
+          // Honor 8px pixel-radius hit testing even slightly right of `nowUnix` on wide domains (R31-11).
+          val = effectiveLiveCredits;
+          isFuture = false;
+        }
+      } else if (isFuture && lane.meta.ratePctPerH > 0) {
+        const curPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
+        if (curPct !== null) {
+          val = Math.max(0, curPct - lane.meta.ratePctPerH * ((tAt - nowUnix) / 3600));
+        }
       } else if (!isFuture) {
-        val = nearestVal(lane.pts, tAt);
+        const isBreak = lane.isCredits
+          ? isCreditsSeriesBreak
+          : (dt: number, dv: number) => isSeriesBreak(dt, dv, lane.id === "codex");
+        val = valueAtTime(lane.pts, tAt, isBreak, lane.isCredits);
+        if (val === null && nearDisconnectedCr) {
+          val = effectiveLiveCredits;
+        }
       }
       const bk = tAt > nowUnix ? null : lane.bk.buckets.find(
         (b) => tAt >= b.t0 && (tAt < b.t1 || (tAt === Math.min(nowUnix, lane.domain.to) && tAt === b.t1))
@@ -896,11 +2093,276 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
         ? padL + (1 - hoverInfo.relSecLeft / SEVEN_DAYS) * plotW
         : activeLane.toX(hoverInfo.t);
     return { items, anchorX, primaryT: hoverInfo.t, relSecLeft: hoverInfo.relSecLeft };
-  }, [hoverInfo, lanes, axisMode, nowUnix, padL, plotW]);
+  }, [hoverInfo, lanes, axisMode, nowUnix, padL, plotW, effectiveLiveCredits, effectiveLiveCodexRemPct]);
 
-  const hasCurve = lanes.some(({ pts, stepPts, sub5hPts }) =>
-    pts.length >= 2 || stepPts.length >= 2 || (show5h && sub5hPts.length >= 2)
+  // Precompute expensive per-lane SVG curve geometry decoupled from `hoverInfo` & `dragState` (H6)
+  // so 120Hz mouse hover / drag-to-zoom never re-runs curve coloring or SVG path formatting.
+  const laneGeometries = useMemo(
+    () =>
+      lanes.map((lane) => {
+        const nowInLane = nowUnix >= lane.domain.from && nowUnix <= lane.domain.to;
+        const xNow = lane.toX(nowUnix);
+        const futureShadeX = Math.max(padL, Math.min(padL + plotW, xNow));
+        const hasFuture = nowUnix < lane.domain.to - 60;
+
+        const curCredits = lane.isCredits ? effectiveLiveCredits : null;
+        const creditsRate = lane.isCredits ? (lane.meta.creditsRatePerH ?? 0) : 0;
+        const forecastCreditsEnd =
+          lane.isCredits && hasFuture && nowInLane && curCredits !== null && creditsRate > 0.05
+            ? Math.max(0, curCredits - creditsRate * ((lane.domain.to - nowUnix) / 3600))
+            : null;
+
+        const dom = lane.isCredits
+          ? computeCreditsYDomain(
+              lane.pts,
+              autoZoom,
+              [
+                ...(curCredits !== null && nowInLane ? [curCredits] : []),
+                ...(forecastCreditsEnd !== null ? [forecastCreditsEnd] : []),
+              ]
+            )
+          : computeYDomain(
+              lane.stepPts.length ? lane.pts.concat(lane.stepPts) : lane.pts,
+              autoZoom
+            );
+        const toY = (v: number) =>
+          lane.plotY0 +
+          (1 -
+            (Math.max(dom.minY, Math.min(dom.maxY, v)) - dom.minY) /
+              Math.max(0.5, dom.maxY - dom.minY)) *
+            lane.plotH;
+        const yTicks = [dom.minY, (dom.minY + dom.maxY) / 2, dom.maxY];
+        const laneBreak = lane.isCredits
+          ? isCreditsSeriesBreak
+          : (dt: number, dv: number, curV?: number) => isSeriesBreak(dt, dv, lane.id === "codex", curV);
+        const coloredRuns = buildColoredSegments(
+          lane.pts,
+          lane.bk.buckets,
+          sharedMaxConc,
+          lane.color,
+          lane.id === "codex" && !lane.isCredits,
+          lane.isCredits
+        );
+        const coloredPaths = coloredRuns.map((run) => ({
+          color: run.color,
+          d: formatRunPath(run.pts, lane.toX, toY),
+        }));
+        const isolatedDots = isolatedPoints(lane.pts, laneBreak);
+        if (
+          lane.isCredits &&
+          curCredits !== null &&
+          hasDisconnectedCreditsEndpoint(lane.pts, nowUnix, lane.domain, curCredits)
+        ) {
+          isolatedDots.push({ t: nowUnix, v: curCredits });
+        }
+        const stepPath =
+          !lane.isCredits && lane.stepPts.length >= 2
+            ? buildStaircasePath(lane.stepPts, lane.toX, toY)
+            : "";
+        const sub5hPath =
+          show5h && lane.sub5hPts.length >= 2
+            ? buildContinuousPath(lane.sub5hPts, lane.toX, toY)
+            : "";
+
+        const curRemPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
+        const forecastD =
+          hasFuture && nowInLane
+            ? lane.isCredits
+              ? buildForecastPath(nowUnix, lane.domain.to, curCredits, creditsRate, 0.05, lane.toX, toY)
+              : buildForecastPath(
+                  nowUnix,
+                  lane.domain.to,
+                  curRemPct,
+                  lane.meta.ratePctPerH,
+                  0.005,
+                  lane.toX,
+                  toY
+                )
+            : "";
+        return {
+          nowInLane,
+          xNow,
+          futureShadeX,
+          hasFuture,
+          dom,
+          toY,
+          yTicks,
+          laneBreak,
+          coloredPaths,
+          isolatedDots,
+          stepPath,
+          sub5hPath,
+          forecastD,
+        };
+      }),
+    [
+      lanes,
+      nowUnix,
+      padL,
+      plotW,
+      effectiveLiveCredits,
+      effectiveLiveCodexRemPct,
+      autoZoom,
+      sharedMaxConc,
+      show5h,
+    ]
   );
+
+  // Precompute Overlay mode SVG paths & percentage/credits forecasts decoupled from hover/drag (R31-08 / R31-13).
+  const overlayGeometry = useMemo(() => {
+    if (viewMode !== "overlay") return null;
+    const plotY0 = padT + 6;
+    const plotY1 = H - 24;
+    const plotH = Math.max(40, plotY1 - plotY0);
+    const toY = (v: number) =>
+      plotY0 +
+      (1 -
+        (Math.max(overlayDomain.minY, Math.min(overlayDomain.maxY, v)) -
+          overlayDomain.minY) /
+          Math.max(0.5, overlayDomain.maxY - overlayDomain.minY)) *
+        plotH;
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(
+      (f) => overlayDomain.minY + (overlayDomain.maxY - overlayDomain.minY) * f
+    );
+    const codexStepD = !codexCreditsAxis
+      ? buildStaircasePath(codexStepPts, lanes[0].toX, toY)
+      : "";
+    const gemini5hD = show5h ? buildContinuousPath(gemini5hPts, lanes[1].toX, toY) : "";
+    const claudeD = lanes[2] ? buildContinuousPath(claudePts, lanes[2].toX, toY) : "";
+    const geminiD = buildContinuousPath(geminiPts, lanes[1].toX, toY);
+    const codexPctD = !codexCreditsAxis
+      ? buildContinuousPath(codexPts, lanes[0].toX, toY, true)
+      : "";
+    const codexPctDots = !codexCreditsAxis
+      ? isolatedPoints(codexPts, (dt, dv, curV) => isSeriesBreak(dt, dv, true, curV))
+      : [];
+    // Sustained-rate percentage forecasts for all applicable percentage pools in Overlay mode (R31-08).
+    const pctForecasts: Array<{ id: string; color: string; d: string }> = [];
+    for (const lane of lanes) {
+      if (lane.isCredits) continue;
+      const nowInLane = nowUnix >= lane.domain.from && nowUnix <= lane.domain.to;
+      const hasFuture = nowUnix < lane.domain.to - 60;
+      if (!nowInLane || !hasFuture) continue;
+      const curRemPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
+      const d = buildForecastPath(
+        nowUnix,
+        lane.domain.to,
+        curRemPct,
+        lane.meta.ratePctPerH,
+        0.005,
+        lane.toX,
+        toY
+      );
+      if (d) pctForecasts.push({ id: lane.id, color: lane.color, d });
+    }
+    let creditsOverlay: {
+      toCrY: (v: number) => number;
+      crTicks: number[];
+      crPath: string;
+      crDots: Array<{ t: number; v: number }>;
+      crForecast: string;
+      hasDisconnectedEndpoint: boolean;
+    } | null = null;
+    if (codexCreditsAxis && overlayCreditsDomain) {
+      const toCrY = (v: number) =>
+        plotY0 +
+        (1 -
+          (Math.max(overlayCreditsDomain.minY, Math.min(overlayCreditsDomain.maxY, v)) -
+            overlayCreditsDomain.minY) /
+            Math.max(0.5, overlayCreditsDomain.maxY - overlayCreditsDomain.minY)) *
+          plotH;
+      const crTicks = [0, 0.5, 1].map(
+        (f) => overlayCreditsDomain.minY + (overlayCreditsDomain.maxY - overlayCreditsDomain.minY) * f
+      );
+      const crPath = buildContinuousPath(codexCreditsPts, lanes[0].toX, toCrY, false, true);
+      const curCr = effectiveLiveCredits;
+      const crDots = isolatedPoints(codexCreditsPts, isCreditsSeriesBreak);
+      const hasDisconnectedEndpoint = hasDisconnectedCreditsEndpoint(
+        codexCreditsPts,
+        nowUnix,
+        lanes[0].domain,
+        curCr
+      );
+      if (curCr !== null && hasDisconnectedEndpoint) {
+        crDots.push({ t: nowUnix, v: curCr });
+      }
+      const crRate = pools.codex.creditsRatePerH ?? 0;
+      const crForecast =
+        nowUnix >= lanes[0].domain.from && nowUnix < lanes[0].domain.to - 60
+          ? buildForecastPath(nowUnix, lanes[0].domain.to, curCr, crRate, 0.05, lanes[0].toX, toCrY)
+          : "";
+      creditsOverlay = {
+        toCrY,
+        crTicks,
+        crPath,
+        crDots,
+        crForecast,
+        hasDisconnectedEndpoint,
+      };
+    }
+    return {
+      plotY0,
+      plotY1,
+      toY,
+      yTicks,
+      codexStepD,
+      gemini5hD,
+      claudeD,
+      geminiD,
+      codexPctD,
+      codexPctDots,
+      pctForecasts,
+      creditsOverlay,
+    };
+  }, [
+    viewMode,
+    padT,
+    H,
+    overlayDomain,
+    overlayCreditsDomain,
+    codexCreditsAxis,
+    codexStepPts,
+    gemini5hPts,
+    claudePts,
+    geminiPts,
+    codexPts,
+    codexCreditsPts,
+    lanes,
+    show5h,
+    nowUnix,
+    effectiveLiveCredits,
+    effectiveLiveCodexRemPct,
+    pools.codex.creditsRatePerH,
+  ]);
+
+  const hasCurve = lanes.some((lane) => {
+    const isBreak = lane.isCredits
+      ? isCreditsSeriesBreak
+      : (dt: number, dv: number) => isSeriesBreak(dt, dv, lane.id === "codex");
+    const hasSeg = lane.pts.some(
+      (p, i) => i > 0 && !isBreak(p.t - lane.pts[i - 1].t, p.v - lane.pts[i - 1].v)
+    );
+    const hasIsolatedCredits =
+      lane.isCredits &&
+      (lane.pts.length >= 1 ||
+        (effectiveLiveCredits !== null &&
+          nowUnix >= lane.domain.from &&
+          nowUnix <= lane.domain.to));
+    const curRemPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
+    const hasForecast =
+      nowUnix >= lane.domain.from &&
+      nowUnix < lane.domain.to - 60 &&
+      (lane.isCredits
+        ? effectiveLiveCredits !== null && (lane.meta.creditsRatePerH ?? 0) > 0.05
+        : curRemPct !== null && lane.meta.ratePctPerH > 0.005);
+    return (
+      hasSeg ||
+      hasIsolatedCredits ||
+      hasForecast ||
+      lane.stepPts.length >= 2 ||
+      (show5h && lane.sub5hPts.length >= 2)
+    );
+  });
   const hasActivity = viewMode === "buckets" && lanes.some(({ bk }) =>
     bk.buckets.some((b) => b.calls > 0 || b.unlinkedBp > 0)
   );
@@ -937,55 +2399,21 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
             {viewMode === "buckets" ? (
               <>
                 {lanes.map((lane, laneIdx) => {
-                  const dom = computeYDomain(
-                    lane.stepPts.length ? lane.pts.concat(lane.stepPts) : lane.pts,
-                    autoZoom
-                  );
-                  const toY = (v: number) =>
-                    lane.plotY0 +
-                    (1 -
-                      (Math.max(dom.minY, Math.min(dom.maxY, v)) - dom.minY) /
-                        Math.max(0.5, dom.maxY - dom.minY)) *
-                      lane.plotH;
-                  const yTicks = [dom.minY, (dom.minY + dom.maxY) / 2, dom.maxY];
-                  const coloredRuns = buildColoredSegments(
-                    lane.pts,
-                    lane.bk.buckets,
-                    sharedMaxConc,
-                    lane.color,
-                    lane.id === "codex"
-                  );
-                  const stepPath =
-                    lane.stepPts.length >= 2
-                      ? buildStaircasePath(lane.stepPts, lane.toX, toY)
-                      : "";
-                  const sub5hPath =
-                    show5h && lane.sub5hPts.length >= 2
-                      ? buildContinuousPath(lane.sub5hPts, lane.toX, toY)
-                      : "";
-
-                  const nowInLane = nowUnix >= lane.domain.from && nowUnix <= lane.domain.to;
-                  const xNow = lane.toX(nowUnix);
-                  const futureShadeX = Math.max(padL, Math.min(padL + plotW, xNow));
-                  const hasFuture = nowUnix < lane.domain.to - 60;
-
-                  // Future forecast dashed line from `nowUnix` to `lane.domain.to`
-                  let forecastD = "";
-                  if (
-                    hasFuture &&
-                    nowInLane &&
-                    lane.meta.remPct !== null &&
-                    lane.meta.ratePctPerH > 0.005
-                  ) {
-                    const tEnd = lane.domain.to;
-                    const remEnd = Math.max(
-                      0,
-                      lane.meta.remPct - lane.meta.ratePctPerH * ((tEnd - nowUnix) / 3600)
-                    );
-                    forecastD = `M${xNow.toFixed(1)},${toY(lane.meta.remPct).toFixed(1)} L${lane
-                      .toX(tEnd)
-                      .toFixed(1)},${toY(remEnd).toFixed(1)}`;
-                  }
+                  const {
+                    nowInLane,
+                    xNow,
+                    futureShadeX,
+                    hasFuture,
+                    dom,
+                    toY,
+                    yTicks,
+                    laneBreak,
+                    coloredPaths,
+                    isolatedDots,
+                    stepPath,
+                    sub5hPath,
+                    forecastD,
+                  } = laneGeometries[laneIdx];
 
                   // Hover X for THIS lane (strictly clipped to [plotY0..plotY1] — NEVER crosses header!)
                   let laneHoverX: number | null = null;
@@ -1014,9 +2442,10 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
 
                   const title = fitLabel(lane.meta.name, TITLE_FONT, Math.min(130, plotW / 2));
                   const detailX = 19 + textWidth(title, TITLE_FONT) + 12;
+                  const axisTag = lane.isCredits ? t.creditsAxis : lane.tag;
                   const span = axisMode === "unified" ? "" : ` · ${fmtSpanCompact(lane.domain.from, lane.domain.to)}`;
                   const calls = lane.bk.totalCalls ? ` · ${lane.bk.totalCalls}${t.callsUnit}` : "";
-                  const detail = fitLabel(lane.tag + span + calls, DETAIL_FONT, plotW - detailX - 4);
+                  const detail = fitLabel(axisTag + span + calls, DETAIL_FONT, plotW - detailX - 4);
                   const available = plotW - detailX - textWidth(detail, DETAIL_FONT) - 16;
                   const maxSwatches = Math.max(0, Math.min(5, Math.floor(available / SWATCH_WIDTH)));
                   const hasUnlinked = maxSwatches > 0 && lane.bk.buckets.some((bk) => bk.unlinkedBp > 0);
@@ -1181,11 +2610,11 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                               x={padL - 7}
                               y={y + 3.5}
                               textAnchor="end"
-                              fill="#788296"
+                              fill={lane.isCredits ? "#E6B84C" : "#788296"}
                               fontSize={10}
                               className="tabular-nums font-mono"
                             >
-                              {val.toFixed(0)}%
+                              {lane.isCredits ? fmtCreditsAxis(val, dom.maxY - dom.minY) : `${val.toFixed(0)}%`}
                             </text>
                           </g>
                         );
@@ -1257,22 +2686,26 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       )}
 
                       {/* Smooth Concurrency-Colored Curve */}
-                      {coloredRuns.map((run, rIdx) => (
+                      {coloredPaths.map((run, rIdx) => (
                         <path
                           key={`${lane.id}-run-${rIdx}`}
-                          d={run.pts
-                            .map(
-                              (p, pIdx) =>
-                                `${pIdx === 0 ? "M" : "L"}${lane.toX(p.t).toFixed(1)},${toY(
-                                  p.v
-                                ).toFixed(1)}`
-                            )
-                            .join(" ")}
+                          d={run.d}
                           fill="none"
                           stroke={run.color}
                           strokeWidth={2.2}
                           strokeLinecap="round"
                           strokeLinejoin="round"
+                        />
+                      ))}
+                      {isolatedDots.map((p, dIdx) => (
+                        <circle
+                          key={`${lane.id}-dot-${dIdx}`}
+                          cx={lane.toX(p.t)}
+                          cy={toY(p.v)}
+                          r={3.0}
+                          fill={lane.color}
+                          stroke="#0E1014"
+                          strokeWidth={1.2}
                         />
                       ))}
 
@@ -1338,22 +2771,38 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                             strokeWidth={1.1}
                             strokeDasharray="3 3"
                           />
-                          {laneHoverT <= nowUnix + 30 &&
-                            lane.pts.length > 0 &&
-                            (() => {
-                              const hv = nearestVal(lane.pts, laneHoverT);
-                              if (hv === null) return null;
-                              return (
-                                <circle
-                                  cx={laneHoverX}
-                                  cy={toY(hv)}
-                                  r={3.8}
-                                  fill={lane.color}
-                                  stroke="#0E1014"
-                                  strokeWidth={1.5}
-                                />
-                              );
-                            })()}
+                          {(() => {
+                            let hv =
+                              laneHoverT <= nowUnix + 30 && lane.pts.length > 0
+                                ? valueAtTime(lane.pts, laneHoverT, laneBreak, lane.isCredits)
+                                : null;
+                            let dotX = laneHoverX;
+                            if (
+                              hv === null &&
+                              lane.isCredits &&
+                              hasDisconnectedCreditsEndpoint(
+                                lane.pts,
+                                nowUnix,
+                                lane.domain,
+                                effectiveLiveCredits
+                              ) &&
+                              Math.abs(laneHoverX - xNow) <= 8
+                            ) {
+                              hv = effectiveLiveCredits;
+                              dotX = xNow;
+                            }
+                            if (hv === null) return null;
+                            return (
+                              <circle
+                                cx={dotX}
+                                cy={toY(hv)}
+                                r={3.8}
+                                fill={lane.color}
+                                stroke="#0E1014"
+                                strokeWidth={1.5}
+                              />
+                            );
+                          })()}
                         </g>
                       )}
                     </g>
@@ -1361,26 +2810,35 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                 })}
               </>
             ) : (
-              /* Overlay Mode */
+              /* Overlay Mode (memoized geometry decoupled from hover renders, R31-08/R31-13) */
+              overlayGeometry &&
               (() => {
-                const plotY0 = padT + 6;
-                const plotY1 = H - 24;
-                const plotH = Math.max(40, plotY1 - plotY0);
+                const {
+                  plotY0,
+                  plotY1,
+                  toY,
+                  yTicks,
+                  codexStepD,
+                  gemini5hD,
+                  claudeD,
+                  geminiD,
+                  codexPctD,
+                  codexPctDots,
+                  pctForecasts,
+                  creditsOverlay,
+                } = overlayGeometry;
                 const baseLane = lanes[0];
-                const toY = (v: number) =>
-                  plotY0 +
-                  (1 -
-                    (Math.max(overlayDomain.minY, Math.min(overlayDomain.maxY, v)) -
-                      overlayDomain.minY) /
-                      Math.max(0.5, overlayDomain.maxY - overlayDomain.minY)) *
-                    plotH;
-                const yTicks = [0, 0.25, 0.5, 0.75, 1].map(
-                  (f) => overlayDomain.minY + (overlayDomain.maxY - overlayDomain.minY) * f
-                );
                 const ovHoverX =
                   hoverInfo && hoverInfo.t >= baseLane.domain.from && hoverInfo.t <= baseLane.domain.to
                     ? baseLane.toX(hoverInfo.t)
                     : null;
+                const ovCrXNow = baseLane.toX(nowUnix);
+                const ovDisconnectedHover =
+                  ovHoverX !== null &&
+                  creditsOverlay !== null &&
+                  creditsOverlay.hasDisconnectedEndpoint &&
+                  effectiveLiveCredits !== null &&
+                  Math.abs(ovHoverX - ovCrXNow) <= 8;
                 return (
                   <g>
                     {yTicks.map((val, i) => {
@@ -1419,17 +2877,19 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                         strokeWidth={1}
                       />
                     ))}
-                    <path
-                      d={buildStaircasePath(codexStepPts, lanes[0].toX, toY)}
-                      fill="none"
-                      stroke="#7FC3EC"
-                      strokeOpacity={0.32}
-                      strokeWidth={1.15}
-                      strokeDasharray="4 3"
-                    />
-                    {show5h && (
+                    {codexStepD && (
                       <path
-                        d={buildContinuousPath(gemini5hPts, lanes[1].toX, toY)}
+                        d={codexStepD}
+                        fill="none"
+                        stroke="#7FC3EC"
+                        strokeOpacity={0.32}
+                        strokeWidth={1.15}
+                        strokeDasharray="4 3"
+                      />
+                    )}
+                    {gemini5hD && (
+                      <path
+                        d={gemini5hD}
                         fill="none"
                         stroke="#7CE5BA"
                         strokeOpacity={0.55}
@@ -1437,9 +2897,20 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                         strokeDasharray="4 3"
                       />
                     )}
-                    {lanes[2] && (
+                    {pctForecasts.map((fc) => (
                       <path
-                        d={buildContinuousPath(claudePts, lanes[2].toX, toY)}
+                        key={`ov-fc-${fc.id}`}
+                        d={fc.d}
+                        fill="none"
+                        stroke={fc.color}
+                        strokeOpacity={0.55}
+                        strokeWidth={1.5}
+                        strokeDasharray="5 3.5"
+                      />
+                    ))}
+                    {claudeD && (
+                      <path
+                        d={claudeD}
                         fill="none"
                         stroke="#E58E52"
                         strokeWidth={2.1}
@@ -1448,32 +2919,116 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       />
                     )}
                     <path
-                      d={buildContinuousPath(geminiPts, lanes[1].toX, toY)}
+                      d={geminiD}
                       fill="none"
                       stroke="#3DD598"
                       strokeWidth={2.1}
                       strokeLinejoin="round"
                       strokeLinecap="round"
                     />
-                    <path
-                      d={buildContinuousPath(codexPts, lanes[0].toX, toY, true)}
-                      fill="none"
-                      stroke="#4EA8DE"
-                      strokeWidth={2.2}
-                      strokeLinejoin="round"
-                      strokeLinecap="round"
-                    />
+                    {creditsOverlay && overlayCreditsDomain ? (
+                      <>
+                        <text
+                          x={padL + plotW + 6}
+                          y={plotY0 - 6}
+                          textAnchor="start"
+                          fill="#E6B84C"
+                          fontSize={9}
+                          fontWeight={700}
+                          className="font-mono"
+                        >
+                          cr
+                        </text>
+                        {creditsOverlay.crTicks.map((val, i) => (
+                          <text
+                            key={`cr-y-${i}`}
+                            x={padL + plotW + 6}
+                            y={creditsOverlay.toCrY(val) + 3.5}
+                            textAnchor="start"
+                            fill="#E6B84C"
+                            fontSize={10}
+                            className="tabular-nums font-mono"
+                          >
+                            {fmtCreditsAxis(val, overlayCreditsDomain.maxY - overlayCreditsDomain.minY)}
+                          </text>
+                        ))}
+                        {creditsOverlay.crForecast && (
+                          <path
+                            d={creditsOverlay.crForecast}
+                            fill="none"
+                            stroke="#F59E0B"
+                            strokeOpacity={0.55}
+                            strokeWidth={1.5}
+                            strokeDasharray="5 3.5"
+                          />
+                        )}
+                        {creditsOverlay.crPath.includes("L") && (
+                          <path
+                            d={creditsOverlay.crPath}
+                            fill="none"
+                            stroke="#F59E0B"
+                            strokeWidth={2.2}
+                            strokeLinejoin="round"
+                            strokeLinecap="round"
+                          />
+                        )}
+                        {creditsOverlay.crDots.map((p, dIdx) => (
+                          <circle
+                            key={`ov-cr-dot-${dIdx}`}
+                            cx={lanes[0].toX(p.t)}
+                            cy={creditsOverlay.toCrY(p.v)}
+                            r={3.0}
+                            fill="#F59E0B"
+                            stroke="#0E1014"
+                            strokeWidth={1.2}
+                          />
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        <path
+                          d={codexPctD}
+                          fill="none"
+                          stroke="#4EA8DE"
+                          strokeWidth={2.2}
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
+                        />
+                        {codexPctDots.map((p, dIdx) => (
+                          <circle
+                            key={`ov-codex-dot-${dIdx}`}
+                            cx={lanes[0].toX(p.t)}
+                            cy={toY(p.v)}
+                            r={3.0}
+                            fill="#4EA8DE"
+                            stroke="#0E1014"
+                            strokeWidth={1.2}
+                          />
+                        ))}
+                      </>
+                    )}
                     {ovHoverX !== null && (
-                      <line
-                        x1={ovHoverX}
-                        x2={ovHoverX}
-                        y1={plotY0}
-                        y2={plotY1}
-                        stroke="rgba(230,184,76,0.55)"
-                        strokeWidth={1.1}
-                        strokeDasharray="3 3"
-                        pointerEvents="none"
-                      />
+                      <g pointerEvents="none">
+                        <line
+                          x1={ovHoverX}
+                          x2={ovHoverX}
+                          y1={plotY0}
+                          y2={plotY1}
+                          stroke="rgba(230,184,76,0.55)"
+                          strokeWidth={1.1}
+                          strokeDasharray="3 3"
+                        />
+                        {ovDisconnectedHover && creditsOverlay && effectiveLiveCredits !== null && (
+                          <circle
+                            cx={ovCrXNow}
+                            cy={creditsOverlay.toCrY(effectiveLiveCredits)}
+                            r={3.8}
+                            fill="#F59E0B"
+                            stroke="#0E1014"
+                            strokeWidth={1.5}
+                          />
+                        )}
+                      </g>
                     )}
                   </g>
                 );
@@ -1527,7 +3082,13 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                     {lane.meta.name}
                   </span>
                   <span className="font-bold font-mono text-white">
-                    {isFuture ? `≈${val.toFixed(1)}%` : `${val.toFixed(2)}%`}
+                    {lane.isCredits
+                      ? isFuture
+                        ? `≈${fmtCreditsHero(val)}`
+                        : `${fmtCreditsNumber(val)}cr`
+                      : isFuture
+                        ? `≈${val.toFixed(1)}%`
+                        : `${val.toFixed(2)}%`}
                   </span>
                 </div>
               ) : null

@@ -4,7 +4,7 @@
 //! Optional HTTP server is disabled by default (`api_bind = ""`) and only binds loopback when explicitly requested.
 
 use crate::codec::{E2eeCipher, WireDeltaState, WirePayload};
-use crate::config::{save_config, LinkConfig, NodeRole};
+use crate::config::{save_config, LinkConfig, NodeRole, MAX_PACE_WINDOW_SEC, MIN_PACE_WINDOW_SEC};
 use crate::mesh::{
     handle_inbound_envelope, ingest_legacy_json_frame, write_inbound_ws_batch, L3_L4_OVERHEAD_TCP,
 };
@@ -14,7 +14,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::StatusCode,
+    http::{StatusCode, Uri},
     response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
@@ -80,13 +80,34 @@ async fn get_live(State(ctx): State<ApiCtx>) -> Json<Value> {
 #[derive(Deserialize)]
 struct HistoryQuery {
     hours: Option<f64>,
+    sparkline_only: Option<String>,
 }
 
-async fn get_history(
-    State(ctx): State<ApiCtx>,
-    Query(q): Query<HistoryQuery>,
-) -> (StatusCode, Json<Value>) {
-    match history(&ctx, q.hours.unwrap_or(24.0)).await {
+// Use Axum's form decoder for both transports (exact keys, %XX and +).
+fn history_query(uri: &Uri) -> Result<(f64, bool), &'static str> {
+    let Query(q) =
+        Query::<HistoryQuery>::try_from_uri(uri).map_err(|_| "invalid history query or hours")?;
+    let hours = q.hours.unwrap_or(24.);
+    if !hours.is_finite() || hours < 0. {
+        return Err("hours must be finite and non-negative");
+    }
+    Ok((
+        hours,
+        matches!(q.sparkline_only.as_deref(), Some("1" | "true")),
+    ))
+}
+
+async fn get_history(State(ctx): State<ApiCtx>, uri: Uri) -> (StatusCode, Json<Value>) {
+    let (hours, sparkline) = match history_query(&uri) {
+        Ok(q) => q,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":error})),
+            )
+        }
+    };
+    match history(&ctx, hours, sparkline).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -95,7 +116,7 @@ async fn get_history(
     }
 }
 
-async fn history(ctx: &ApiCtx, hours: f64) -> Result<Value, String> {
+async fn history(ctx: &ApiCtx, hours: f64, sparkline_only: bool) -> Result<Value, String> {
     // Bound snapshot work under the read lock as well as archive reads. The
     // worker owns the permit even if its caller is cancelled.
     let permit = ctx
@@ -107,7 +128,11 @@ async fn history(ctx: &ApiCtx, hours: f64) -> Result<Value, String> {
     let snapshot = ctx.state.read().await.history_snapshot(hours, now_unix());
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        snapshot.build_history_json()
+        if sparkline_only {
+            snapshot.build_history_json_opts(true)
+        } else {
+            snapshot.build_history_json()
+        }
     })
     .await
     .map_err(|e| format!("history worker failed: {e}"))?
@@ -177,6 +202,7 @@ struct NodeConfigPatch {
     roles: Option<Vec<NodeRole>>,
     default_proxy: Option<String>,
     anchor_lease_sec: Option<f64>,
+    pace_window_sec: Option<u64>,
     claude_auto_start_cycle: Option<bool>,
     cluster_psk: Option<String>,
 }
@@ -206,6 +232,9 @@ async fn put_node_config(
     }
     if let Some(al) = patch.anchor_lease_sec {
         candidate.anchor_lease_sec = al.clamp(15.0, 900.0);
+    }
+    if let Some(pw) = patch.pace_window_sec {
+        candidate.pace_window_sec = pw.clamp(MIN_PACE_WINDOW_SEC, MAX_PACE_WINDOW_SEC);
     }
     if let Some(psk) = patch.cluster_psk {
         if psk.len() >= 8 {
@@ -335,16 +364,16 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
             return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
         }
         if g.uncompacted_debits.is_empty() {
-            let anchors = g.compacted_anchors();
-            if anchors.len() < g.persisted_anchors.len() {
+            let anchors = g.compacted_anchors(now_unix());
+            // Compaction retains admitted readings verbatim in arrival order.
+            if anchors.len() != g.persisted_anchors.len() {
                 let interner = g.interner.clone();
                 if let Err(e) = g.store.compact_anchors_only(&interner, &anchors) {
                     return Json(
                         json!({"ok": false, "error": format!("anchor compaction failed: {e}")}),
                     );
                 }
-                g.store.metrics.total_anchors_in_ram = anchors.len();
-                g.persisted_anchors = anchors;
+                g.replace_persisted_anchors(anchors);
             }
             return Json(json!({
                 "ok": true,
@@ -400,7 +429,7 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
         .cloned()
         .collect();
     let interner_snap = g.interner.clone();
-    let anchors_snap = g.compacted_anchors();
+    let anchors_snap = g.compacted_anchors(now_unix());
     match g.store.commit_prepared_block(
         prepared.0,
         &interner_snap,
@@ -409,8 +438,7 @@ pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Valu
     ) {
         Ok(info) => {
             g.uncompacted_debits = remaining_debits;
-            g.store.metrics.total_anchors_in_ram = anchors_snap.len();
-            g.persisted_anchors = anchors_snap;
+            g.replace_persisted_anchors(anchors_snap);
             Json(json!({
                 "ok": true,
                 "block": info.last(), "blocks":info,
@@ -458,108 +486,93 @@ async fn handle_ws_peer(socket: WebSocket, ctx: ApiCtx) {
     };
     let mut ws_rx = futures_util::stream::iter(pending.into_iter().map(Ok)).chain(ws_rx);
     // Replay original versions so the receiver's normal deduplication applies.
-    let mut init_anchors: Vec<_> = ctx
-        .state
-        .read()
-        .await
-        .ws_anchors
-        .iter()
-        .flatten()
-        .cloned()
-        .collect();
-    // Sending a high sequence first can age another pool out of the dedup window.
-    init_anchors.sort_unstable_by(|a, b| {
-        (&a.origin_name, a.incarnation, a.seq).cmp(&(&b.origin_name, b.incarnation, b.seq))
-    });
-    if !init_anchors.is_empty()
-        && write_inbound_ws_batch(
-            &ctx.state,
-            &mut ws_tx,
-            &link_id,
-            &mut tx_delta,
-            &init_anchors,
-        )
-        .await
-        .is_err()
-    {
-        ctx.state.write().await.link_stats.remove(&link_id);
-        return;
-    }
-    loop {
-        tokio::select! {
-            msg = ws_rx.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(pkt))) => {
-                        let psk = ctx.state.read().await.config.cluster_psk.clone();
-                        let cipher = E2eeCipher::from_psk(&psk);
-                        let Some(frames) = crate::mesh::stream_frames(&cipher, &mut rx_delta, &pkt) else {
-                            break;
-                        };
-                        let now_u = now_unix();
-                        let mut need_hb_ack = false;
-                        let mut last_ts_ds = 0i64;
-                        let mut last_hb_seq = 0u64;
-                        for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
-                            if matches!(env.payload, WirePayload::Heartbeat { .. }) {
-                                need_hb_ack = true;
-                                last_ts_ds = env.ts_ds;
-                                last_hb_seq = env.seq;
-                            }
-                            let wire_share = if idx == 0 { pkt.len() as u64 } else { 0 };
-                            let hdr_share = if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 };
-                            handle_inbound_envelope(
-                                &ctx.state,
-                                &ctx.relay_tx,
-                                &link_id,
-                                &env,
-                                plain_len,
-                                wire_share,
-                                hdr_share,
-                                idx == 0,
-                                now_u,
-                            )
-                            .await;
-                        }
-                        if need_hb_ack {
-                            let ack_env = {
-                                let mut g = ctx.state.write().await;
-                                let oid = g.local_id;
-                                let seq = g.next_seq();
-                                let inc = g.incarnation;
-                                crate::codec::MeshEnvelope {
-                                    origin_id: oid,
-                                    origin_name: g.config.node_id.clone(),
-                                    incarnation: inc,
-                                    seq,
-                                    ttl: 1,
-                                    ts_ds: last_ts_ds,
-                                    payload: WirePayload::Heartbeat {
-                                        active_flights: g.local_flights.len() as u16,
-                                        mode_code: 0,
-                                        echo_seq: last_hb_seq,
-                                    },
-                                }
-                            };
-                            if write_inbound_ws_batch(&ctx.state, &mut ws_tx, &link_id, &mut tx_delta, &[ack_env]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
+    let (replay, mut deferred) = {
+        let g = ctx.state.read().await;
+        let now = now_unix();
+        let mut envs = g.reconnect_anchors(now);
+        envs.extend(g.reconnect_debits(now));
+        (envs, crate::mesh::DeferredReplay::new(&g, now))
+    };
+    // Keep draining the peer even if our replay or a live write fills the
+    // socket. The writer alone advances the transmit delta baseline.
+    let (ack_tx, mut ack_rx) = tokio::sync::watch::channel((0i64, 0u64));
+    let write = async {
+        if !replay.is_empty()
+            && write_inbound_ws_batch(&ctx.state, &mut ws_tx, &link_id, &mut tx_delta, &replay)
+                .await
+                .is_err()
+        {
+            return;
+        }
+        loop {
+            let batch = tokio::select! {
+                Ok(()) = ack_rx.changed() => {
+                    let (ts_ds, echo_seq) = *ack_rx.borrow_and_update();
+                    let mut g = ctx.state.write().await;
+                    vec![crate::codec::MeshEnvelope {
+                        origin_id: g.local_id,
+                        origin_name: g.config.node_id.clone(),
+                        incarnation: g.incarnation,
+                        seq: g.next_seq(),
+                        ttl: 1,
+                        ts_ds,
+                        payload: WirePayload::Heartbeat {
+                            active_flights: g.local_flights.len() as u16,
+                            mode_code: 0,
+                            echo_seq,
+                        },
+                    }]
                 }
+                res = deferred.next(&ctx.state, &link_id, &mut relay_rx) => {
+                    // On lag, close the session so the peer reconnects and replays.
+                    let Ok((batch, _)) = res else { break };
+                    if batch.is_empty() { continue; }
+                    batch
+                }
+            };
+            if write_inbound_ws_batch(&ctx.state, &mut ws_tx, &link_id, &mut tx_delta, &batch)
+                .await
+                .is_err()
+            {
+                break;
             }
-            res = relay_rx.recv() => {
-                if let Ok((src_id, env)) = res {
-                    if src_id == link_id {
-                        continue;
-                    }
-                    if write_inbound_ws_batch(&ctx.state, &mut ws_tx, &link_id, &mut tx_delta, &[env]).await.is_err() {
-                        break;
-                    }
+        }
+    };
+    let read = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            let pkt = match msg {
+                Message::Binary(pkt) => pkt,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let psk = ctx.state.read().await.config.cluster_psk.clone();
+            let cipher = E2eeCipher::from_psk(&psk);
+            let Some(frames) = crate::mesh::stream_frames(&cipher, &mut rx_delta, &pkt) else {
+                break;
+            };
+            let now_u = now_unix();
+            for (idx, (env, plain_len)) in frames.into_iter().enumerate() {
+                handle_inbound_envelope(
+                    &ctx.state,
+                    &ctx.relay_tx,
+                    &link_id,
+                    &env,
+                    plain_len,
+                    if idx == 0 { pkt.len() as u64 } else { 0 },
+                    if idx == 0 { L3_L4_OVERHEAD_TCP } else { 0 },
+                    idx == 0,
+                    now_u,
+                )
+                .await;
+                if matches!(env.payload, WirePayload::Heartbeat { .. }) {
+                    ack_tx.send_replace((env.ts_ds, env.seq));
                 }
             }
         }
+    };
+    tokio::select! {
+        _ = read => {}
+        _ = write => {}
     }
     ctx.state.write().await.link_stats.remove(&link_id);
 }
@@ -584,17 +597,13 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
     }
     match (m.as_str(), p) {
         ("GET", "/live") => ctx.state.read().await.build_live_json(now_unix()),
-        ("GET", s) if s.starts_with("/history") => {
-            let hours = s
-                .split("hours=")
-                .nth(1)
-                .and_then(|v| v.split('&').next())
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(24.0);
-            history(ctx, hours)
-                .await
-                .unwrap_or_else(|error| json!({"ok":false, "error":error}))
-        }
+        ("GET", s) if s == "/history" || s.starts_with("/history?") => match s.parse::<Uri>() {
+            Ok(uri) => {
+                let (_, Json(body)) = get_history(State(ctx.clone()), uri).await;
+                body
+            }
+            Err(_) => json!({"ok":false, "error":"invalid history query"}),
+        },
         ("GET", "/peers") => {
             let g = ctx.state.read().await;
             let live = g.build_live_json(now_unix());
@@ -811,6 +820,42 @@ async fn unix_ipc_requires_private_mode_before_accept() {
 
 #[cfg(test)]
 #[tokio::test]
+async fn pace_window_config_persists_and_updates_telemetry_and_live() {
+    let dir = crate::regression::TestDir::new();
+    let mut ctx = crate::regression::test_api(dir.boot());
+    ctx.config_path = dir.0.join("node.toml");
+    let legacy: crate::config::NodeConfig = toml::from_str("anchor_lease_sec = 100.0").unwrap();
+    assert_eq!(legacy.pace_window_sec, 300);
+
+    let request = |method: &str, path: &str, body| {
+        dispatch_ipc(
+            &ctx,
+            IpcRequest {
+                method: method.into(),
+                path: path.into(),
+                body,
+            },
+        )
+    };
+    for (body, expected) in [
+        (json!({"pace_window_sec": 60}), 60),
+        (json!({"anchor_lease_sec": 90}), 60),
+        (json!({"pace_window_sec": 0}), 30),
+        (json!({"pace_window_sec": 86401}), 86400),
+    ] {
+        let updated = request("PUT", "/api/node/config", Some(body)).await;
+        assert_eq!(updated["node"]["pace_window_sec"], expected);
+        let saved = crate::config::load_or_create_config(&ctx.config_path).unwrap();
+        assert_eq!(saved.pace_window_sec, expected);
+        let telemetry = request("GET", "/api/node/telemetry", None).await;
+        assert_eq!(telemetry["node"]["pace_window_sec"], expected);
+        let live = request("GET", "/live", None).await;
+        assert_eq!(live["pace_window_sec"], expected);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn claude_ping_only_rearms_on_explicit_enable_and_survives_config_round_trip() {
     let dir = crate::regression::TestDir::new();
     let mut ctx = crate::regression::test_api(dir.boot());
@@ -864,11 +909,113 @@ async fn claude_ping_only_rearms_on_explicit_enable_and_survives_config_round_tr
 
 #[cfg(test)]
 #[tokio::test]
+async fn history_query_parity() {
+    use crate::regression::{test_api, TestDir};
+    let dir = TestDir::new();
+    let ctx = test_api(dir.boot());
+    let ipc = |path: &str| {
+        dispatch_ipc(
+            &ctx,
+            IpcRequest {
+                method: "GET".into(),
+                path: path.into(),
+                body: None,
+            },
+        )
+    };
+    for (path, hours) in [
+        ("/history", 24.),
+        ("/history?otherhours=1&hours=168", 168.),
+        ("/history?hours=%30", 0.),
+    ] {
+        let (status, Json(http)) = get_history(State(ctx.clone()), path.parse().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(http["hours"], hours);
+        assert_eq!(ipc(path).await["hours"], hours);
+    }
+    for value in ["invalid", "NaN", "inf", "-1", "", "%2D1", "1&hours=2"] {
+        let path = format!("/history?hours={value}");
+        let (status, Json(body)) = get_history(State(ctx.clone()), path.parse().unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["ok"], false);
+        assert_eq!(ipc(&path).await, body);
+    }
+    assert_eq!(ipc("/historyfoo?hours=6").await["ok"], false);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparkline_history_preserves_series_and_credits_over_http_and_ipc() {
+    use crate::codec::PoolCode;
+    use crate::regression::{reading, test_api, TestDir};
+
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    let now = now_unix().floor();
+    for (age, rem) in [(300., 10.), (200., 0.)] {
+        let mut a = reading(PoolCode::Codex, now - age, rem);
+        a.reset_ts_sec = now as i64 + 3600;
+        a.credits = Some(42.);
+        assert!(st.record_anchor(a, false, true));
+    }
+    st.record_local_debit(now - 120., PoolCode::Codex, "gpt-5", 1000, 10., 700);
+    assert!(st.record_anchor(reading(PoolCode::Gemini, now - 60., 80.), false, true));
+    let rev = st.codex_state_rev;
+    let ctx = test_api(st);
+    for (path, sparkline) in [
+        ("/history?hours=6", false),
+        ("/history?hours=6&sparkline_only=1", true),
+        ("/history?otherhours=1&hours=6&sparkline_only=%31", true),
+        ("/history?sparkline_only=true&hours=6", true),
+        ("/history?hours=6&sparkline_only=false", false),
+    ] {
+        let query = path.parse().unwrap();
+        let (status, Json(http)) = get_history(State(ctx.clone()), query).await;
+        assert_eq!(status, StatusCode::OK);
+        let ipc = dispatch_ipc(
+            &ctx,
+            IpcRequest {
+                method: "GET".into(),
+                path: path.into(),
+                body: None,
+            },
+        )
+        .await;
+        for actual in [http, ipc] {
+            let mut expected = ctx
+                .state
+                .read()
+                .await
+                .history_snapshot(6., actual["t"].as_f64().unwrap())
+                .build_history_json()
+                .unwrap();
+            assert!(expected["series"].as_array().unwrap().len() >= 2);
+            assert_eq!(expected["codex_state_rev"], rev);
+            let Json(live) = get_live(State(ctx.clone())).await;
+            assert_ne!(live["daemon_gen"], 0);
+            assert_eq!(actual["daemon_gen"], live["daemon_gen"]);
+            assert_eq!(expected["codex_credits_mode"], true);
+            assert_eq!(expected["codex_credits"], 42.);
+            assert_eq!(expected["has_unlinked"], true);
+            assert!(!expected["bucket_events"].as_array().unwrap().is_empty());
+            assert!(!expected["recent_debits"].as_array().unwrap().is_empty());
+            if sparkline {
+                expected["bucket_events"] = json!([]);
+                expected["recent_debits"] = json!([]);
+                expected["has_unlinked"] = json!(false);
+            }
+            assert_eq!(actual, expected, "{path}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn history_reserves_capacity_before_waiting_for_state() {
     let dir = crate::regression::TestDir::new();
     let ctx = crate::regression::test_api(dir.boot());
     let writer = ctx.state.write().await;
-    let request = history(&ctx, 1.0);
+    let request = history(&ctx, 1.0, false);
     tokio::pin!(request);
     tokio::select! {
         biased;
@@ -889,7 +1036,7 @@ async fn history_archive_and_worker_failures_reach_http_and_ipc() {
 
     async fn check_error(ctx: &ApiCtx, expected: &str) {
         let (status, Json(body)) =
-            get_history(State(ctx.clone()), Query(HistoryQuery { hours: Some(0.0) })).await;
+            get_history(State(ctx.clone()), "/history?hours=0".parse().unwrap()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["ok"], false);
         assert!(body["error"].as_str().unwrap().contains(expected), "{body}");
@@ -926,7 +1073,7 @@ async fn history_archive_and_worker_failures_reach_http_and_ipc() {
     unavailable.history_workers.close();
     check_error(&unavailable, "history worker").await;
     assert_eq!(
-        history(&ctx, 0.0).await.unwrap()["bucket_events"]
+        history(&ctx, 0.0, false).await.unwrap()["bucket_events"]
             .as_array()
             .unwrap()
             .len(),
@@ -949,7 +1096,7 @@ async fn history_archive_and_worker_failures_reach_http_and_ipc() {
     std::fs::write(&path, vec![0; size]).unwrap();
     check_error(&ctx, &name).await;
     // An unrelated time range must not read the broken block.
-    assert!(history(&ctx, 1.0).await.is_ok());
+    assert!(history(&ctx, 1.0, false).await.is_ok());
     std::fs::remove_file(&path).unwrap();
     check_error(&ctx, &name).await;
 }

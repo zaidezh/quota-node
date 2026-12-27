@@ -10,6 +10,14 @@ import type {
 import { useI18n, type I18nDict } from "../i18n";
 import { mergeModelCounts, resolveModelAlias } from "../modelAliases";
 import { resolveEffectiveTier } from "../taskbarLayout";
+import {
+  CREDITS_PALETTE,
+  creditsBarFillPct,
+  fmtCreditsHero,
+  fmtCreditsRate,
+  fmtCreditsRateCompact,
+  isPoolCreditsMode,
+} from "../creditsFormat";
 
 interface TaskbarStripProps {
   snapshot: TelemetrySnapshot;
@@ -70,8 +78,15 @@ function rateColorClass(rateLive: number | null | undefined, pace: number | null
  * Smoothly feathers the right boundary with a soft gradient + subtle ambient glow.
  */
 const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
-  const pct =
-    pool.remPct !== null && pool.remPct !== undefined
+  const creditsMode = isPoolCreditsMode(pool);
+  const bgBase = creditsMode ? CREDITS_PALETTE.bgBase : pool.bgBase;
+  const bgFill = creditsMode ? CREDITS_PALETTE.bgFill : pool.bgFill;
+  const edgeColor = creditsMode ? CREDITS_PALETTE.edgeColor : pool.edgeColor;
+  const pct = creditsMode
+    ? (pool.credits ?? 0) > 0
+      ? 100
+      : 0
+    : pool.remPct !== null && pool.remPct !== undefined
       ? Math.max(0, Math.min(100, pool.remPct))
       : 0;
 
@@ -79,7 +94,7 @@ const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
     <div
       className="relative w-full h-full rounded-[4px] overflow-hidden"
       style={{
-        backgroundColor: `${pool.bgBase}CC`,
+        backgroundColor: `${bgBase}CC`,
         boxShadow: "inset 0 1px 2px rgba(0,0,0,0.22)",
       }}
     >
@@ -89,8 +104,10 @@ const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
           width: `${Math.min(100, pct + 4)}%`,
           background:
             pct >= 98
-              ? `linear-gradient(90deg, ${pool.bgFill} 0%, ${pool.bgFill} 100%)`
-              : `linear-gradient(90deg, ${pool.bgFill} 0%, ${pool.bgFill} calc(100% - 22px), ${pool.edgeColor}44 calc(100% - 8px), transparent 100%)`,
+              ? creditsMode
+                ? `linear-gradient(90deg, ${bgFill}D8 0%, ${bgFill}A8 75%, ${edgeColor}55 100%)`
+                : `linear-gradient(90deg, ${bgFill} 0%, ${bgFill} 100%)`
+              : `linear-gradient(90deg, ${bgFill} 0%, ${bgFill} calc(100% - 22px), ${edgeColor}44 calc(100% - 8px), transparent 100%)`,
         }}
       />
       {pct > 2 && pct < 98 && (
@@ -98,7 +115,7 @@ const FeatheredLiquidLayer: React.FC<{ pool: QuotaPoolData }> = ({ pool }) => {
           className="absolute inset-y-0 w-[26px] pointer-events-none transition-[left] duration-150 ease-out"
           style={{
             left: `calc(${pct}% - 13px)`,
-            background: `radial-gradient(ellipse at center, ${pool.edgeColor}4A 0%, transparent 72%)`,
+            background: `radial-gradient(ellipse at center, ${edgeColor}4A 0%, transparent 72%)`,
           }}
         />
       )}
@@ -180,12 +197,17 @@ const StackedBarsCard: React.FC<{
       }}
     >
       {pools.map(({ key, displayTitle, pool }) => {
-        const rateVal = pool.rateLive ?? 0;
-        const remoteVal = pool.rateRemote ?? 0;
+        const creditsMode = isPoolCreditsMode(pool);
+        const rateVal = creditsMode ? (pool.creditsRateLive ?? 0) : (pool.rateLive ?? 0);
+        const rateThreshold = creditsMode ? 0.05 : 0.005;
+        const paceVal = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+        const remoteVal = creditsMode ? 0 : (pool.rateRemote ?? 0);
         const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
-        const isPending = rateVal < 0.005 && Boolean(pool.inFlight);
-        const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
+        const isPending =
+          rateVal < rateThreshold && Boolean(pool.inFlight || (creditsMode && pool.peerInFlight));
+        const showRemote = !creditsMode && (remoteVal >= 0.005 || Boolean(pool.peerInFlight));
         const title = shortPoolTitle(displayTitle);
+        const accent = creditsMode ? CREDITS_PALETTE.accent : pool.accent;
 
         return (
           <div
@@ -197,7 +219,7 @@ const StackedBarsCard: React.FC<{
             </div>
             <div
               className="absolute inset-y-0 left-0 w-[2.5px] pointer-events-none"
-              style={{ backgroundColor: pool.accent }}
+              style={{ backgroundColor: accent }}
             />
             <div className="relative z-10 h-full px-[6px] flex items-center justify-between gap-1 leading-none">
               <span className="inline-flex items-center gap-[3px] min-w-0 truncate text-[9.5px] font-semibold text-[#E8F0FE] text-crisp">
@@ -207,22 +229,23 @@ const StackedBarsCard: React.FC<{
                 <span className="truncate">{title}</span>
               </span>
               <span className="inline-flex items-baseline gap-1 shrink-0 tabular-nums leading-none">
-                <span className="text-[10px] font-bold text-white text-crisp">
-                  {fmtPct1(pool.remPct)}
+                <span className={`text-[10px] font-bold text-crisp ${creditsMode ? "text-amber-200" : "text-white"}`}>
+                  {creditsMode ? fmtCreditsHero(pool.credits) : fmtPct1(pool.remPct)}
                 </span>
                 {showRate &&
                   (isPending ? (
                     <span className="text-[9px] font-bold text-cyan-300 animate-live-dot">
                       ···
                     </span>
-                  ) : rateVal >= 0.005 ? (
+                  ) : rateVal >= rateThreshold ? (
                     <span
-                      className={`text-[9px] font-semibold text-crisp ${rateColorClass(
-                        rateVal,
-                        pool.paceRatio
-                      )}`}
+                      className={`text-[9px] font-semibold text-crisp ${
+                        creditsMode
+                          ? rateColorClass(1, paceVal)
+                          : rateColorClass(rateVal, paceVal)
+                      }`}
                     >
-                      -{rateVal.toFixed(1)}
+                      {creditsMode ? fmtCreditsRateCompact(rateVal) : `-${rateVal.toFixed(1)}`}
                     </span>
                   ) : showRemote ? (
                     <span className="text-[9px] font-semibold text-violet-300 text-crisp">
@@ -257,7 +280,9 @@ const MiniSlimBarsCard: React.FC<{
       }}
     >
       {pools.map(({ key, displayTitle, pool }) => {
+        const creditsMode = isPoolCreditsMode(pool);
         const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
+        const accent = creditsMode ? CREDITS_PALETTE.accent : pool.accent;
         return (
           <div
             key={key}
@@ -268,7 +293,7 @@ const MiniSlimBarsCard: React.FC<{
             </div>
             <div
               className="absolute inset-y-0 left-0 w-[2.5px] pointer-events-none"
-              style={{ backgroundColor: pool.accent }}
+              style={{ backgroundColor: accent }}
             />
             <div className="relative z-10 h-full px-[4px] flex items-center justify-between gap-[2px] leading-none">
               <span className="inline-flex items-center gap-[2px] min-w-0 truncate">
@@ -281,8 +306,8 @@ const MiniSlimBarsCard: React.FC<{
                   </span>
                 )}
               </span>
-              <span className="text-[9.5px] font-bold tabular-nums text-white leading-none text-crisp shrink-0">
-                {fmtPct0(pool.remPct)}
+              <span className={`text-[9.5px] font-bold tabular-nums leading-none text-crisp shrink-0 ${creditsMode ? "text-amber-200" : "text-white"}`}>
+                {creditsMode ? fmtCreditsHero(pool.credits) : fmtPct0(pool.remPct)}
               </span>
             </div>
           </div>
@@ -321,10 +346,14 @@ const MiniIconButton: React.FC<{
       ) : (
         <div className="flex-1 min-h-0 flex flex-col justify-center gap-[3px]">
           {pools.slice(0, 3).map(({ key, pool }) => {
-            const pct =
-              pool.remPct !== null && pool.remPct !== undefined
+            const creditsMode = isPoolCreditsMode(pool);
+            const pct = creditsMode
+              ? creditsBarFillPct(pool.credits)
+              : pool.remPct !== null && pool.remPct !== undefined
                 ? Math.max(0, Math.min(100, pool.remPct))
                 : 0;
+            const barStart = creditsMode ? CREDITS_PALETTE.accent : pool.accent;
+            const barEnd = creditsMode ? "#FDE68A" : pool.edgeColor;
             return (
               <div
                 key={key}
@@ -334,7 +363,7 @@ const MiniIconButton: React.FC<{
                   className="h-full rounded-full transition-[width] duration-150"
                   style={{
                     width: `${Math.max(pct > 0 ? 8 : 0, pct)}%`,
-                    background: `linear-gradient(90deg, ${pool.accent} 0%, ${pool.edgeColor} 100%)`,
+                    background: `linear-gradient(90deg, ${barStart} 0%, ${barEnd} 100%)`,
                   }}
                 />
               </div>
@@ -375,12 +404,16 @@ const PoolCompactTwoRowCell: React.FC<{
   displayTitle: string;
   pool: QuotaPoolData;
 }> = ({ displayTitle, pool }) => {
-  const rateVal = pool.rateLive ?? 0;
-  const remoteVal = pool.rateRemote ?? 0;
-  const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
+  const creditsMode = isPoolCreditsMode(pool);
+  const rateVal = creditsMode ? (pool.creditsRateLive ?? 0) : (pool.rateLive ?? 0);
+  const rateThreshold = creditsMode ? 0.05 : 0.005;
+  const paceVal = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+  const remoteVal = creditsMode ? 0 : (pool.rateRemote ?? 0);
+  const isPendingCheckout =
+    rateVal < rateThreshold && Boolean(pool.inFlight || (creditsMode && pool.peerInFlight));
   const totalCnt = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
   const title = shortPoolTitle(displayTitle);
-  const showRemote = remoteVal >= 0.005 || Boolean(pool.peerInFlight);
+  const showRemote = !creditsMode && (remoteVal >= 0.005 || Boolean(pool.peerInFlight));
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[5px] py-[4px] leading-none">
@@ -397,10 +430,10 @@ const PoolCompactTwoRowCell: React.FC<{
         </span>
       </div>
 
-      {/* Row 2: Hero Quota % + Compact Rate */}
+      {/* Row 2: Hero Quota % (or Credits) + Compact Rate */}
       <div className="flex items-baseline justify-between gap-1 min-w-0 overflow-hidden">
-        <span className="text-[12.5px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
-          {fmtPct2(pool.remPct)}
+        <span className={`text-[12.5px] font-bold tabular-nums tracking-tight leading-none text-crisp shrink-0 ${creditsMode ? "text-amber-200" : "text-white"}`}>
+          {creditsMode ? fmtCreditsHero(pool.credits) : fmtPct2(pool.remPct)}
         </span>
         {isPendingCheckout ? (
           <span className="text-[10.5px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
@@ -412,12 +445,19 @@ const PoolCompactTwoRowCell: React.FC<{
           </span>
         ) : (
           <span
-            className={`text-[10.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
-              rateVal,
-              pool.paceRatio
-            )}`}
+            className={`text-[10.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${
+              creditsMode
+                ? rateVal >= rateThreshold
+                  ? rateColorClass(1, paceVal)
+                  : "text-[#9AA7BF]"
+                : rateColorClass(rateVal, paceVal)
+            }`}
           >
-            {rateVal >= 0.005 ? `-${rateVal.toFixed(2)}` : "0.00"}
+            {creditsMode
+              ? fmtCreditsRateCompact(rateVal)
+              : rateVal >= 0.005
+                ? `-${rateVal.toFixed(2)}`
+                : "0.00"}
           </span>
         )}
       </div>
@@ -437,10 +477,14 @@ const PoolThreeRowCell: React.FC<{
   modelAliases?: Record<string, string>;
   t: I18nDict;
 }> = ({ displayTitle, pool, modelAliases, t }) => {
-  const rateVal = pool.rateLive ?? 0;
-  const remoteVal = pool.rateRemote ?? 0;
-  const isPendingCheckout = rateVal < 0.005 && Boolean(pool.inFlight);
-  const remoteStr = fmtRemoteRate(remoteVal);
+  const creditsMode = isPoolCreditsMode(pool);
+  const rateVal = creditsMode ? (pool.creditsRateLive ?? 0) : (pool.rateLive ?? 0);
+  const rateThreshold = creditsMode ? 0.05 : 0.005;
+  const paceVal = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+  const remoteVal = creditsMode ? 0 : (pool.rateRemote ?? 0);
+  const isPendingCheckout =
+    rateVal < rateThreshold && Boolean(pool.inFlight || (creditsMode && pool.peerInFlight));
+  const remoteStr = creditsMode ? "" : fmtRemoteRate(remoteVal);
   const localCnt = pool.activeCount ?? 0;
   const peerCnt = pool.peerActiveCount ?? 0;
   const totalCnt = localCnt + peerCnt;
@@ -503,6 +547,12 @@ const PoolThreeRowCell: React.FC<{
         </span>
       );
     }
+  } else if (creditsMode) {
+    row3Left = (
+      <span className="text-[10px] leading-[1.15] font-medium text-amber-200/80 tabular-nums truncate text-crisp">
+        {t.idle} · {t.weeklyExhausted}
+      </span>
+    );
   } else if (pool.credits !== null && pool.credits !== undefined) {
     row3Left = (
       <span className="text-[10px] leading-[1.15] font-medium text-[#98A8C2] tabular-nums truncate text-crisp">
@@ -532,11 +582,11 @@ const PoolThreeRowCell: React.FC<{
         </div>
       </div>
 
-      {/* Row 2 (Hero Row): Large 2-Decimal Quota % + Full-Size Local Rate + Cloud/Peer Rate */}
+      {/* Row 2 (Hero Row): Large 2-Decimal Quota % (or Credits) + Full-Size Local Rate + Cloud/Peer Rate */}
       <div className="flex items-baseline justify-between gap-1 min-w-0 overflow-hidden">
         <div className="flex items-baseline gap-[3px] min-w-0">
-          <span className="text-[13px] font-bold tabular-nums text-white tracking-tight leading-none text-crisp shrink-0">
-            {fmtPct2(pool.remPct)}
+          <span className={`text-[13px] font-bold tabular-nums tracking-tight leading-none text-crisp shrink-0 ${creditsMode ? "text-amber-200" : "text-white"}`}>
+            {creditsMode ? fmtCreditsHero(pool.credits) : fmtPct2(pool.remPct)}
           </span>
           {isPendingCheckout ? (
             <span className="text-[11.5px] font-bold tracking-widest leading-none text-cyan-300 animate-live-dot text-crisp shrink-0">
@@ -544,19 +594,24 @@ const PoolThreeRowCell: React.FC<{
             </span>
           ) : (
             <span
-              className={`text-[11.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${rateColorClass(
-                rateVal,
-                pool.paceRatio
-              )}`}
+              className={`text-[11.5px] font-semibold tabular-nums tracking-tight leading-none text-crisp truncate ${
+                creditsMode
+                  ? rateVal >= rateThreshold
+                    ? rateColorClass(1, paceVal)
+                    : "text-[#9AA7BF]"
+                  : rateColorClass(rateVal, paceVal)
+              }`}
             >
-              {remoteStr || pool.peerInFlight
-                ? fmtCompactRateNum(rateVal)
-                : fmtRate(rateVal)}
+              {creditsMode
+                ? fmtCreditsRate(rateVal, true)
+                : remoteStr || pool.peerInFlight
+                  ? fmtCompactRateNum(rateVal)
+                  : fmtRate(rateVal)}
             </span>
           )}
         </div>
 
-        {(remoteStr || pool.peerInFlight) && (
+        {!creditsMode && (remoteStr || pool.peerInFlight) && (
           <span className="text-[10.5px] font-semibold tabular-nums leading-none text-violet-300 shrink-0 truncate text-crisp">
             {remoteStr || "☁···"}
           </span>

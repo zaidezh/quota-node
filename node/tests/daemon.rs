@@ -224,6 +224,60 @@ async fn enabled_probe_discovers_new_root_and_reactivation_skips_disabled_histor
 }
 
 #[tokio::test]
+async fn r14_07_stdio_peer_delivers_full_replay_to_a_slow_reader() {
+    use tokio::io::AsyncReadExt;
+    let fx = Fixture::new();
+    #[cfg(windows)]
+    let server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .create(&fx.endpoint)
+        .unwrap();
+    #[cfg(unix)]
+    let server = tokio::net::UnixListener::bind(&fx.endpoint).unwrap();
+    let mut bridge = fx
+        .command()
+        .arg("--stdio-peer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_open = bridge.stdin.take().unwrap();
+    let mut stdout = bridge.stdout.take().unwrap();
+    let replay: Vec<u8> = (0..88)
+        .flat_map(|i| format!("QW1:{i:01019}\n").into_bytes())
+        .collect();
+    assert_eq!(replay.len(), 88 * 1024);
+    timeout(Duration::from_secs(40), async {
+        let daemon = async {
+            #[cfg(windows)]
+            let mut conn = {
+                server.connect().await.unwrap();
+                server
+            };
+            #[cfg(unix)]
+            let (mut conn, _) = server.accept().await.unwrap();
+            let mut hello = [0; 12];
+            conn.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello, b"QWIRE-STDIO\n");
+            conn.write_all(&replay).await.unwrap();
+            conn.flush().await.unwrap();
+        };
+        let reader = async {
+            let mut buf = [0; 1024];
+            for expected in replay.chunks_exact(1024) {
+                sleep(Duration::from_millis(250)).await;
+                stdout.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, expected);
+            }
+            assert_eq!(stdout.read(&mut buf).await.unwrap(), 0);
+        };
+        tokio::join!(daemon, reader);
+        assert!(bridge.wait().await.unwrap().success());
+    })
+    .await
+    .expect("slow replay stalled");
+}
+
+#[tokio::test]
 async fn unread_saturated_stdout_does_not_hold_bridge_open() {
     use tokio::io::AsyncReadExt;
     let fx = Fixture::new();

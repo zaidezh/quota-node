@@ -25,6 +25,14 @@ import type {
 import { useI18n, type I18nDict } from "../i18n";
 import { updateTelemetry } from "../telemetryState";
 import {
+  CREDITS_PALETTE,
+  fmtCreditsHeroNumber,
+  fmtCreditsRate,
+  fmtCreditsRateSummary,
+  isCodexRemExhausted,
+  isPoolCreditsMode,
+} from "../creditsFormat";
+import {
   QuotaChart,
   chooseBucketSec,
   cycleDomain,
@@ -85,36 +93,85 @@ const KpiPoolCard: React.FC<{
   pool: QuotaPoolData;
   t: I18nDict;
 }> = ({ account, pool, t }) => {
-  const rem =
-    pool.remPct !== null && pool.remPct !== undefined
+  const creditsMode = isPoolCreditsMode(pool);
+  const rem = creditsMode
+    ? (pool.credits ?? 0) > 0
+      ? 100
+      : 0
+    : pool.remPct !== null && pool.remPct !== undefined
       ? Math.max(0, Math.min(100, pool.remPct))
       : 0;
-  const live = pool.rateLive ?? 0;
-  const peerRate = pool.ratePeer ?? 0;
-  const cloudRate = pool.rateCloud ?? 0;
-  const pace = pool.paceRatio;
-  const accent = poolColor(pool.shortTag);
-  const isBurning = live >= 0.005 || Boolean(pool.inFlight);
+  const live = creditsMode ? (pool.creditsRateLive ?? 0) : (pool.rateLive ?? 0);
+  const liveThreshold = creditsMode ? 0.05 : 0.005;
+  const peerRate = creditsMode ? 0 : (pool.ratePeer ?? 0);
+  const cloudRate = creditsMode ? 0 : (pool.rateCloud ?? 0);
+  const pace = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+  const accent = creditsMode ? CREDITS_PALETTE.accent : poolColor(pool.shortTag);
+  const isActiveFlight = Boolean(pool.inFlight || (creditsMode && pool.peerInFlight));
+  const isBurning = live >= liveThreshold || isActiveFlight;
 
-  // Match the node's sustained pace strictly (6h smoothed, falling back to 1h).
-  const rate6h = pool.rate6h ?? 0;
-  const rate1h = pool.rate1h ?? 0;
-  const effectiveBurn = rate6h >= 0.05 ? rate6h : rate1h >= 0.05 ? rate1h : 0;
-  const etaHours =
-    effectiveBurn > 0 && pool.remPct !== null && pool.remPct !== undefined
-      ? pool.remPct / effectiveBurn
+  // Match the node's configured sustained pace strictly (`rateSustained` / `creditsRateSustained`).
+  const rate6h = creditsMode ? (pool.creditsRate6h ?? 0) : (pool.rate6h ?? 0);
+  const rate1h = creditsMode ? (pool.creditsRate1h ?? 0) : (pool.rate1h ?? 0);
+  const isExhausted = creditsMode
+    ? (pool.credits ?? 0) <= 0.005
+    : isCodexRemExhausted(pool.remPct) &&
+      (pool.credits === null || pool.credits === undefined || pool.credits <= 0.005);
+  const hasExplicitCreditsSustained = pool.creditsRateSustained !== undefined;
+  const backendCreditsSustained: number | null = hasExplicitCreditsSustained
+    ? (pool.creditsRateSustained ?? null)
+    : pool.creditsEtaHours && pool.creditsEtaHours > 0 && (pool.credits ?? 0) > 0
+      ? (pool.credits ?? 0) / pool.creditsEtaHours
       : null;
-  const targetRate =
-    pool.hoursUntilReset && pool.hoursUntilReset > 0 && pool.remPct !== null && pool.remPct !== undefined
+  const hasExplicitPctSustained = pool.rateSustained !== undefined;
+  const effectiveBurn = creditsMode
+    ? hasExplicitCreditsSustained
+      ? (backendCreditsSustained ?? 0)
+      : backendCreditsSustained !== null && backendCreditsSustained >= 0.1
+        ? backendCreditsSustained
+        : rate6h >= 0.1
+          ? rate6h
+          : rate1h >= 0.1
+            ? rate1h
+            : live >= 0.1
+              ? live
+              : 0
+    : hasExplicitPctSustained
+      ? (pool.rateSustained ?? 0)
+      : rate6h >= 0.05
+        ? rate6h
+        : rate1h >= 0.05
+          ? rate1h
+          : 0;
+  const etaHours = isExhausted
+    ? 0
+    : creditsMode
+      ? (pool.creditsEtaHours ??
+        (effectiveBurn > 0 && (pool.credits ?? 0) > 0 ? (pool.credits ?? 0) / effectiveBurn : null))
+      : (pool.etaExhaustHours ??
+        (effectiveBurn > 0 && pool.remPct !== null && pool.remPct !== undefined
+          ? pool.remPct / effectiveBurn
+          : null));
+  const targetRate = creditsMode
+    ? pool.hoursUntilReset && pool.hoursUntilReset > 0 && (pool.credits ?? 0) > 0
+      ? (pool.credits ?? 0) / pool.hoursUntilReset
+      : null
+    : pool.hoursUntilReset && pool.hoursUntilReset > 0 && pool.remPct !== null && pool.remPct !== undefined
       ? pool.remPct / pool.hoursUntilReset
       : null;
+  const effectivePace =
+    pace !== null && pace !== undefined && Number.isFinite(pace)
+      ? pace
+      : targetRate && effectiveBurn > 0
+        ? effectiveBurn / targetRate
+        : null;
   const trimPct =
-    targetRate && effectiveBurn > targetRate * 1.05
-      ? Math.min(99, Math.round((1 - targetRate / effectiveBurn) * 100))
+    !isExhausted && effectivePace !== null && effectivePace > 1.05
+      ? Math.min(99, Math.round((1 - 1 / effectivePace) * 100))
       : null;
   const headroomPct =
-    targetRate && effectiveBurn > 0 && effectiveBurn <= targetRate * 0.95
-      ? Math.min(999, Math.round((targetRate / effectiveBurn - 1) * 100))
+    !isExhausted && effectivePace !== null && effectivePace > 0 && effectivePace <= 0.95
+      ? Math.min(999, Math.round((1 / effectivePace - 1) * 100))
       : null;
   const activeThreads = (pool.activeCount ?? 0) + (pool.peerActiveCount ?? 0);
   const anchorAgeSec =
@@ -138,6 +195,7 @@ const KpiPoolCard: React.FC<{
         : pace <= 1.35
           ? "bg-[#E6B84C]/16 text-[#E6B84C]"
           : "bg-[#E58E52]/18 text-[#E58E52]";
+  const etaForBadge = creditsMode ? pool.creditsEtaHours : pool.etaExhaustHours;
 
   return (
     <ArchPanel
@@ -154,7 +212,14 @@ const KpiPoolCard: React.FC<{
           <span className="text-[12.5px] font-semibold text-[#EDF0F5] truncate">
             {pool.id === "google-claude" ? pool.label : account.name}
           </span>
-          <span className="text-[11px] font-mono text-[#7D8799] shrink-0">{pool.shortTag}</span>
+          <span className="text-[11px] font-mono text-[#7D8799] shrink-0">
+            {creditsMode ? "CR" : pool.shortTag}
+          </span>
+          {creditsMode && (
+            <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.25 rounded-[4px] bg-[#F59E0B]/15 text-[#FBBF24]">
+              {t.weeklyExhausted}
+            </span>
+          )}
           {activeThreads > 0 && (
             <span className="text-[10.5px] font-mono tabular-nums px-1.5 py-0.25 rounded-[4px] bg-[#3DD598]/14 text-[#3DD598]">
               ×{activeThreads}
@@ -164,7 +229,15 @@ const KpiPoolCard: React.FC<{
         {pace !== null && pace !== undefined && (
           <span className={`text-[11px] font-mono font-semibold tabular-nums px-2 py-0.5 rounded-[4px] ${paceCls}`}>
             {pace.toFixed(2)}×
-            {pool.etaExhaustHours && pace > 0.95 ? ` · ${Math.round(pool.etaExhaustHours)}h` : ""}
+            {etaForBadge && etaForBadge > 0 && pace > 0.95
+              ? ` · ${
+                  etaForBadge < 1
+                    ? `${Math.max(1, Math.round(etaForBadge * 60))}m`
+                    : etaForBadge < 10
+                      ? `${etaForBadge.toFixed(1)}h`
+                      : `${Math.round(etaForBadge)}h`
+                }`
+              : ""}
           </span>
         )}
       </div>
@@ -172,13 +245,18 @@ const KpiPoolCard: React.FC<{
       {/* Hero Readout + Burn Rate */}
       <div className="flex items-end justify-between gap-2 font-mono">
         <div className="flex items-baseline gap-1.5">
-          <span className="text-[34px] font-bold tracking-[-0.03em] tabular-nums text-[#EDF0F5] leading-none">
-            {pool.remPct !== null && pool.remPct !== undefined
-              ? pool.remPct.toFixed(2)
-              : "--.--"}
+          <span className={`text-[34px] font-bold tracking-[-0.03em] tabular-nums leading-none ${creditsMode ? "text-[#FDE68A]" : "text-[#EDF0F5]"}`}>
+            {creditsMode
+              ? fmtCreditsHeroNumber(pool.credits)
+              : pool.remPct !== null && pool.remPct !== undefined
+                ? pool.remPct.toFixed(2)
+                : "--.--"}
           </span>
-          <span className="text-[14px] font-medium text-[#7D8799]">%</span>
-          {pool.estUncertaintyPct !== null &&
+          <span className="text-[14px] font-medium text-[#7D8799]">
+            {creditsMode ? "cr" : "%"}
+          </span>
+          {!creditsMode &&
+            pool.estUncertaintyPct !== null &&
             pool.estUncertaintyPct !== undefined &&
             pool.estUncertaintyPct > 0.004 && (
               <span className="text-[11px] text-[#7D8799] tabular-nums">
@@ -190,24 +268,33 @@ const KpiPoolCard: React.FC<{
         <div className="text-right tabular-nums">
           <div
             className={`text-[14px] font-semibold leading-none ${
-              live >= 0.005
+              live >= liveThreshold
                 ? "text-[#E6B84C]"
-                : pool.inFlight
+                : isActiveFlight
                   ? "text-[#E6B84C] animate-live-dot"
                   : "text-[#687182]"
             }`}
           >
-            {live >= 0.005 ? `-${live.toFixed(2)}%/h` : pool.inFlight ? "···" : "0.00%/h"}
+            {live >= liveThreshold
+              ? creditsMode
+                ? fmtCreditsRate(live, true)
+                : `-${live.toFixed(2)}%/h`
+              : isActiveFlight
+                ? "···"
+                : creditsMode
+                  ? "0cr/h"
+                  : "0.00%/h"}
           </div>
-          {cloudRate >= 0.005 ? (
-            <div className="text-[11px] font-medium text-[#F472B6] mt-1">
-              ☁ {t.unlinkedBurn} -{cloudRate.toFixed(2)}%/h
-            </div>
-          ) : peerRate >= 0.005 || pool.peerInFlight ? (
-            <div className="text-[11px] font-medium text-[#A896F5] mt-1">
-              {peerRate >= 0.005 ? `${t.peerBurn} -${peerRate.toFixed(2)}%/h` : `${t.peerBurn} ···`}
-            </div>
-          ) : null}
+          {!creditsMode &&
+            (cloudRate >= 0.005 ? (
+              <div className="text-[11px] font-medium text-[#F472B6] mt-1">
+                ☁ {t.unlinkedBurn} -{cloudRate.toFixed(2)}%/h
+              </div>
+            ) : peerRate >= 0.005 || pool.peerInFlight ? (
+              <div className="text-[11px] font-medium text-[#A896F5] mt-1">
+                {peerRate >= 0.005 ? `${t.peerBurn} -${peerRate.toFixed(2)}%/h` : `${t.peerBurn} ···`}
+              </div>
+            ) : null)}
         </div>
       </div>
 
@@ -225,12 +312,17 @@ const KpiPoolCard: React.FC<{
           <span className="text-[#7D8799]">{t.enduranceLabel}</span>
           <span
             className={
-              etaHours !== null && pool.hoursUntilReset && etaHours < pool.hoursUntilReset
+              isExhausted ||
+              (etaHours !== null && pool.hoursUntilReset && etaHours < pool.hoursUntilReset)
                 ? "text-[#E58E52] font-semibold"
                 : "text-[#3DD598] font-medium"
             }
           >
-            {etaHours !== null ? fmtResetFull(etaHours, t) : "∞"}
+            {isExhausted
+              ? t.exhaustedLabel
+              : etaHours !== null
+                ? fmtResetFull(etaHours, t)
+                : "∞"}
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -249,22 +341,44 @@ const KpiPoolCard: React.FC<{
       {/* Micro Context Row (Tufte proximity) */}
       <div className="flex items-center justify-between gap-2 text-[11px] text-[#7D8799] tabular-nums font-mono">
         <div className="flex items-center gap-2.5 flex-wrap">
-          {pool.rate1h !== null && pool.rate1h !== undefined && (
-            <span>
-              1h <strong className="text-[#C6CEDD] font-medium">{pool.rate1h.toFixed(2)}</strong>
-            </span>
-          )}
-          {pool.rate6h !== null && pool.rate6h !== undefined && (
-            <span>
-              6h <strong className="text-[#C6CEDD] font-medium">{pool.rate6h.toFixed(2)}</strong>
-            </span>
-          )}
-          {pool.subIntPct !== null && pool.subIntPct !== undefined && (
-            <span>
-              {t.serverShort}{" "}
-              <strong className="text-[#C6CEDD] font-medium">{pool.subIntPct.toFixed(0)}%</strong>
-              {anchorAgeLabel ? ` · ${anchorAgeLabel}` : ""}
-            </span>
+          {creditsMode ? (
+            <>
+              {pool.creditsRate1h !== null && pool.creditsRate1h !== undefined && (
+                <span>
+                  1h <strong className="text-[#C6CEDD] font-medium">{fmtCreditsRateSummary(pool.creditsRate1h)}</strong>
+                </span>
+              )}
+              {pool.creditsRate6h !== null && pool.creditsRate6h !== undefined && (
+                <span>
+                  6h <strong className="text-[#C6CEDD] font-medium">{fmtCreditsRateSummary(pool.creditsRate6h)}</strong>
+                </span>
+              )}
+              {anchorAgeLabel && (
+                <span>
+                  <strong className="text-[#C6CEDD] font-medium">{anchorAgeLabel}</strong>
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              {pool.rate1h !== null && pool.rate1h !== undefined && (
+                <span>
+                  1h <strong className="text-[#C6CEDD] font-medium">{pool.rate1h.toFixed(2)}</strong>
+                </span>
+              )}
+              {pool.rate6h !== null && pool.rate6h !== undefined && (
+                <span>
+                  6h <strong className="text-[#C6CEDD] font-medium">{pool.rate6h.toFixed(2)}</strong>
+                </span>
+              )}
+              {pool.subIntPct !== null && pool.subIntPct !== undefined && (
+                <span>
+                  {t.serverShort}{" "}
+                  <strong className="text-[#C6CEDD] font-medium">{pool.subIntPct.toFixed(0)}%</strong>
+                  {anchorAgeLabel ? ` · ${anchorAgeLabel}` : ""}
+                </span>
+              )}
+            </>
           )}
           {pool.window5hPct !== null && pool.window5hPct !== undefined && (
             <span>
@@ -281,6 +395,110 @@ const KpiPoolCard: React.FC<{
   );
 };
 
+export function createCoalescedHistoryLoader(
+  fetcher: (hours: number) => Promise<HistoryBundle>,
+  onCommit: (bundle: HistoryBundle) => void,
+  isActive: () => boolean = () => true,
+  onError?: () => void
+) {
+  let epoch = 0;
+  let inFlightHours: number | null = null;
+  let pendingHours: number | null = null;
+  let committedRev: number | null = null;
+  let committedGen: number | null = null;
+
+  const run = async (h: number, runEpoch: number): Promise<void> => {
+    inFlightHours = h;
+    try {
+      const b = await fetcher(h);
+      if (runEpoch === epoch) {
+        const gen =
+          typeof b.daemonGen === "number" && Number.isFinite(b.daemonGen)
+            ? b.daemonGen
+            : null;
+        const rev =
+          typeof b.codexStateRev === "number" && Number.isFinite(b.codexStateRev)
+            ? b.codexStateRev
+            : null;
+        const genChanged =
+          gen !== null && committedGen !== null && gen !== committedGen;
+        // Enforce monotonic revision ordering within one daemon generation even across
+        // window changes (R31-15), while resetting the revision epoch on daemon restart (R29-02).
+        const canCommit =
+          genChanged ||
+          committedRev === null ||
+          rev === null ||
+          rev >= committedRev;
+        if (canCommit) {
+          if (gen !== null) committedGen = gen;
+          if (genChanged) {
+            committedRev = rev;
+          } else if (rev !== null) {
+            committedRev = rev;
+          }
+          onCommit(b);
+        }
+      }
+    } catch {
+      // keep previous chart data
+      if (runEpoch === epoch) onError?.();
+    } finally {
+      if (runEpoch === epoch) {
+        inFlightHours = null;
+        const next = pendingHours;
+        pendingHours = null;
+        if (next !== null && isActive()) {
+          void run(next, epoch);
+        }
+      }
+    }
+  };
+
+  return (h: number): Promise<void> => {
+    if (inFlightHours !== null) {
+      if (inFlightHours === h) {
+        // Coalesce overlapping refreshes for the same window into one trailing reload
+        // so continuously advancing revisions never starve history commits.
+        if (isActive()) {
+          pendingHours = h;
+        }
+        return Promise.resolve();
+      }
+      // Window changed (e.g., 7d <-> all): supersede stale-window responses immediately.
+      epoch += 1;
+      pendingHours = null;
+      return run(h, epoch);
+    }
+    return run(h, epoch);
+  };
+}
+
+/**
+ * Pure material-change signature for Codex history refresh triggering (H1/R30-02/R30-03).
+ * Intentionally EXCLUDES `lastAnchorTs` so flat-balance timestamp-only official confirmations
+ * never trigger 64 req/min full-history storms, while still reacting immediately to genuine
+ * balance/credits/mode/reset/daemon-generation transitions.
+ */
+export function buildCodexMaterialSig(
+  daemonGen: number | null | undefined,
+  codexPool: QuotaPoolData | undefined
+): string | null {
+  if (!codexPool) return null;
+  const genPart =
+    typeof daemonGen === "number" && Number.isFinite(daemonGen) ? String(daemonGen) : "";
+  const remPart =
+    typeof codexPool.lastAnchorRemPct === "number" && Number.isFinite(codexPool.lastAnchorRemPct)
+      ? String(codexPool.lastAnchorRemPct)
+      : "";
+  const creditsPart =
+    typeof codexPool.credits === "number" && Number.isFinite(codexPool.credits)
+      ? String(Math.round(codexPool.credits * 100))
+      : "";
+  const modePart = codexPool.creditsMode ? "1" : "0";
+  const resetPart = codexPool.resetTime ?? "";
+  return `${genPart}|${remPart}|${modePart}|${creditsPart}|${resetPart}`;
+}
+
 export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   snapshot,
   config,
@@ -295,6 +513,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [autoZoom, setAutoZoom] = useState<boolean>(false);
   const [show5h, setShow5h] = useState<boolean>(false);
   const [hours, setHours] = useState<number>(24);
+  const [historyFetchHours, setHistoryFetchHours] = useState<number>(168);
   const [chartExpanded, setChartExpanded] = useState<boolean>(false);
   const [nowUnix, setNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
   const [rangeFrom, setRangeFrom] = useState<number>(() => Math.floor(Date.now() / 1000) - 24 * 3600);
@@ -310,7 +529,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [nodeError, setNodeError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const historyReqSeq = useRef(0);
 
   const [openaiName, setOpenaiName] = useState(config.openaiName);
   const [googleName, setGoogleName] = useState(config.googleName);
@@ -318,6 +536,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [aliasMapDraft, setAliasMapDraft] = useState<Record<string, string>>(
     () => ({ ...(config.modelAliases ?? {}) })
   );
+  const effectivePaceWindowSec =
+    nodeTelemetry?.node?.pace_window_sec ?? snapshot.paceWindowSec ?? 300;
+  const [paceWindowDraft, setPaceWindowDraft] = useState<string>(() =>
+    String(effectivePaceWindowSec)
+  );
+  const paceWindowDirtyRef = useRef<boolean>(false);
 
   useEffect(() => {
     setOpenaiName(config.openaiName);
@@ -325,6 +549,26 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     setClaudeName(config.claudeName ?? "");
     setAliasMapDraft({ ...(config.modelAliases ?? {}) });
   }, [config.openaiName, config.googleName, config.claudeName, config.modelAliases]);
+
+  useEffect(() => {
+    if (!paceWindowDirtyRef.current) {
+      setPaceWindowDraft(String(effectivePaceWindowSec));
+    }
+  }, [effectivePaceWindowSec]);
+
+  // Extract distinct (model, pool) pairs from history ONCE when history changes
+  // (never iterate 100k bucketEvents on every 1-second live telemetry tick!).
+  const historyDiscoveredModels = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const ev of history?.bucketEvents ?? []) {
+      if (ev.unlinked || ev.model === "__unlinked__") continue;
+      const m = ev.model.trim();
+      if (m && !seen.has(m)) {
+        seen.set(m, ev.pool);
+      }
+    }
+    return Array.from(seen.entries());
+  }, [history?.bucketEvents]);
 
   // Dynamically discover every observed model across fitting, active flights, history & saved aliases
   const detectedModels = useMemo(() => {
@@ -365,9 +609,8 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     for (const fl of snapshot.activeFlights) {
       upsert(fl.model, fl.channel, undefined, true);
     }
-    for (const ev of history?.bucketEvents ?? []) {
-      if (ev.unlinked || ev.model === "__unlinked__") continue;
-      upsert(ev.model, ev.pool, undefined, true);
+    for (const [model, pool] of historyDiscoveredModels) {
+      upsert(model, pool, undefined, true);
     }
     for (const [key, val] of Object.entries(aliasMapDraft)) {
       if (val.trim()) upsert(key, undefined, undefined, false);
@@ -376,7 +619,15 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     return Array.from(map.values()).sort(
       (a, b) => order[a.pool] - order[b.pool] || a.model.localeCompare(b.model)
     );
-  }, [nodeTelemetry?.fitting?.models, snapshot.accounts, snapshot.activeFlights, history?.bucketEvents, aliasMapDraft]);
+  }, [nodeTelemetry?.fitting?.models, snapshot.accounts, snapshot.activeFlights, historyDiscoveredModels, aliasMapDraft]);
+
+  const commitPaceWindowSec = async (rawSec: number) => {
+    const clamped = Math.min(86400, Math.max(30, Math.round(rawSec)));
+    paceWindowDirtyRef.current = false;
+    setPaceWindowDraft(String(clamped));
+    await handleUpdateNodeConfig({ pace_window_sec: clamped });
+    void onRefresh();
+  };
 
   const handleSaveSettings = () => {
     const cleanedAliases: Record<string, string> = {};
@@ -391,18 +642,79 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
       claudeName: claudeName.trim(),
       modelAliases: cleanedAliases,
     });
+    const parsedPace = Number(paceWindowDraft.trim());
+    if (Number.isFinite(parsedPace) && parsedPace > 0) {
+      const clamped = Math.min(86400, Math.max(30, Math.round(parsedPace)));
+      if (clamped !== effectivePaceWindowSec) {
+        void commitPaceWindowSec(clamped);
+      } else {
+        paceWindowDirtyRef.current = false;
+        setPaceWindowDraft(String(clamped));
+      }
+    } else {
+      paceWindowDirtyRef.current = false;
+      setPaceWindowDraft(String(effectivePaceWindowSec));
+    }
   };
 
-  const loadHistory = useCallback(async (h: number) => {
-    const seq = ++historyReqSeq.current;
-    try {
-      const b = await invoke<HistoryBundle>("get_history", { hours: h });
-      if (seq === historyReqSeq.current) {
+  const [docVisible, setDocVisible] = useState<boolean>(
+    () => (typeof document === "undefined" ? true : document.visibilityState !== "hidden")
+  );
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setDocVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const quotaHistoryActive = docVisible && activeTab === "quota";
+  const quotaHistoryActiveRef = useRef<boolean>(quotaHistoryActive);
+  quotaHistoryActiveRef.current = quotaHistoryActive;
+
+  const liveDaemonGen =
+    typeof snapshot.daemonGen === "number" && Number.isFinite(snapshot.daemonGen)
+      ? snapshot.daemonGen
+      : null;
+  const codexLivePool = snapshot.accounts[0]?.pools[0];
+  const codexMaterialSig = buildCodexMaterialSig(liveDaemonGen, codexLivePool);
+  const currentMaterialSigRef = useRef<string | null>(codexMaterialSig);
+  currentMaterialSigRef.current = codexMaterialSig;
+  const fetchStartMaterialSigRef = useRef<string | null>(null);
+  const resolvedMaterialSigRef = useRef<string | null>(null);
+  const lastHistoryFetchMsRef = useRef<number>(0);
+  const [historyRetryTick, setHistoryRetryTick] = useState<number>(0);
+  const historyTimerRef = useRef<number | null>(null);
+  const schedulerEpochRef = useRef<number>(0);
+  const attemptedGenRef = useRef<number | null>(null);
+
+  const historyLoaderRef = useRef<((h: number) => Promise<void>) | null>(null);
+  if (!historyLoaderRef.current) {
+    historyLoaderRef.current = createCoalescedHistoryLoader(
+      (h) => {
+        fetchStartMaterialSigRef.current = currentMaterialSigRef.current;
+        return invoke<HistoryBundle>("get_history", { hours: h });
+      },
+      (b) => {
+        resolvedMaterialSigRef.current = fetchStartMaterialSigRef.current;
         setHistory(b);
+      },
+      () => quotaHistoryActiveRef.current,
+      () => {
+        // Bounded trailing retry if a material- or generation-triggered history request failed (R30-02/R31-01).
+        if (
+          quotaHistoryActiveRef.current &&
+          currentMaterialSigRef.current !== null &&
+          resolvedMaterialSigRef.current !== currentMaterialSigRef.current
+        ) {
+          setHistoryRetryTick((n) => n + 1);
+        }
       }
-    } catch {
-      // keep previous chart data
-    }
+    );
+  }
+
+  const loadHistory = useCallback((h: number) => {
+    lastHistoryFetchMsRef.current = Date.now();
+    return historyLoaderRef.current ? historyLoaderRef.current(h) : Promise.resolve();
   }, []);
 
   const loadNodeTelemetry = useCallback(async () => {
@@ -421,16 +733,139 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     }
   }, []);
 
+  const fixedViewportNeedsAllHistory =
+    quotaHistoryActive &&
+    axisMode === "unified" &&
+    !pinEndToNow &&
+    historyFetchHours !== 0 &&
+    rangeFrom < Math.max(nowUnix, Math.floor(Date.now() / 1000)) - 165 * 3600;
+
+  // Unified single-deadline history scheduler (H1 + R29-02 + R30-02 + R30-03 + R30-09 + R31-01 + R31-02 + M9):
+  // - Pauses completely when hidden or on non-Quota tabs (Mesh / Engine / Storage).
+  // - Promotes aging fixed viewports (>165h) BEFORE issuing a fetch so visibility restoration
+  //   never fires overlapping 168h + 0h requests (R30-09 / R31-02), without re-running on 1s ticks.
+  // - Treats a newly observed daemonGen transition as immediate ONCE, then enforces the 1.5s
+  //   anti-storm retry floor on repeated IPC failures (R31-01).
+  // - Guards every `.finally` and timeout callback with `schedulerEpochRef` so superseded
+  //   requests can never cancel or reinstall an obsolete periodic timer (R31-02).
+  const prevSchedulerKeyRef = useRef<string>("");
   useEffect(() => {
-    // Always fetch full 7d in-RAM window (or all when hours === 0) so the knurled time faders scrub at 60fps with zero network lag!
-    const fetchHours = hours === 0 ? 0 : Math.max(168, hours);
-    void loadHistory(fetchHours);
-    const id = window.setInterval(() => void loadHistory(fetchHours), 8000);
-    return () => window.clearInterval(id);
-  }, [hours, loadHistory]);
+    const myEpoch = ++schedulerEpochRef.current;
+    let cancelled = false;
+    if (historyTimerRef.current !== null) {
+      window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
+    if (!quotaHistoryActive) {
+      prevSchedulerKeyRef.current = "";
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Check aging fixed historical viewport coverage synchronously BEFORE fetching (R30-09).
+    if (fixedViewportNeedsAllHistory) {
+      setHistoryFetchHours(0);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const schedulerKey = `${historyFetchHours}`;
+    const activatedOrWindowChanged = prevSchedulerKeyRef.current !== schedulerKey;
+    prevSchedulerKeyRef.current = schedulerKey;
+
+    const histGen =
+      typeof history?.daemonGen === "number" && Number.isFinite(history.daemonGen)
+        ? history.daemonGen
+        : null;
+    const daemonGenChanged =
+      liveDaemonGen !== null && histGen !== null && liveDaemonGen !== histGen;
+    const firstGenAttempt =
+      daemonGenChanged && attemptedGenRef.current !== liveDaemonGen;
+    if (firstGenAttempt) {
+      attemptedGenRef.current = liveDaemonGen;
+    } else if (!daemonGenChanged && liveDaemonGen !== null) {
+      attemptedGenRef.current = liveDaemonGen;
+    }
+
+    const materialUnresolved =
+      codexMaterialSig !== null &&
+      resolvedMaterialSigRef.current !== null &&
+      resolvedMaterialSigRef.current !== codexMaterialSig;
+    const preInitMaterialChanged =
+      history !== null &&
+      codexMaterialSig !== null &&
+      resolvedMaterialSigRef.current === null;
+
+    const nowMs = Date.now();
+    const elapsed = nowMs - lastHistoryFetchMsRef.current;
+
+    let delayMs: number;
+    if (activatedOrWindowChanged || firstGenAttempt) {
+      delayMs = 0;
+    } else if (daemonGenChanged || materialUnresolved || preInitMaterialChanged) {
+      delayMs = elapsed >= 1500 ? 0 : Math.max(250, 1500 - elapsed);
+    } else {
+      delayMs = Math.max(250, 15000 - elapsed);
+    }
+
+    const targetHours = historyFetchHours;
+    const schedulePeriodic = () => {
+      if (cancelled || schedulerEpochRef.current !== myEpoch || !quotaHistoryActiveRef.current) {
+        return;
+      }
+      if (historyTimerRef.current !== null) {
+        window.clearTimeout(historyTimerRef.current);
+      }
+      historyTimerRef.current = window.setTimeout(() => {
+        if (cancelled || schedulerEpochRef.current !== myEpoch || !quotaHistoryActiveRef.current) {
+          return;
+        }
+        void loadHistory(targetHours).finally(schedulePeriodic);
+      }, 15000);
+    };
+
+    if (delayMs === 0) {
+      void loadHistory(targetHours).finally(schedulePeriodic);
+    } else {
+      historyTimerRef.current = window.setTimeout(() => {
+        if (cancelled || schedulerEpochRef.current !== myEpoch || !quotaHistoryActiveRef.current) {
+          return;
+        }
+        void loadHistory(targetHours).finally(schedulePeriodic);
+      }, delayMs);
+    }
+
+    return () => {
+      cancelled = true;
+      if (historyTimerRef.current !== null) {
+        window.clearTimeout(historyTimerRef.current);
+        historyTimerRef.current = null;
+      }
+    };
+  }, [
+    quotaHistoryActive,
+    fixedViewportNeedsAllHistory,
+    historyFetchHours,
+    codexMaterialSig,
+    liveDaemonGen,
+    history?.daemonGen,
+    history?.codexStateRev,
+    historyRetryTick,
+    loadHistory,
+  ]);
 
   useEffect(() => {
-    const id = window.setInterval(() => {
+    if (hours === 0 && pinEndToNow && history?.series?.length) {
+      const earliest = Math.floor(history.series[0].t);
+      setRangeFrom((prev) => (earliest < prev ? earliest : prev));
+    }
+  }, [hours, pinEndToNow, history]);
+
+  useEffect(() => {
+    if (!docVisible) return;
+    const tick = () => {
       const now = Math.floor(Date.now() / 1000);
       setNowUnix(now);
       if (pinEndToNow) {
@@ -439,15 +874,18 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           setRangeFrom(now - hours * 3600);
         }
       }
-    }, 1000);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [pinEndToNow, hours]);
+  }, [pinEndToNow, hours, docVisible]);
 
   const applyPresetHours = useCallback(
     (h: number) => {
       const now = Math.floor(Date.now() / 1000);
       setAxisMode("unified");
       setHours(h);
+      setHistoryFetchHours(h === 0 ? 0 : Math.max(168, h));
       setPreviewFrom(null);
       setPreviewTo(null);
       setPinEndToNow(true);
@@ -463,8 +901,10 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   );
 
   const handleChartZoom = useCallback((nextFrom: number, nextTo: number) => {
+    const now = Math.floor(Date.now() / 1000);
     setAxisMode("unified");
     setHours(-1);
+    setHistoryFetchHours((prev) => (prev === 0 || nextFrom < now - 165 * 3600 ? 0 : prev));
     setPinEndToNow(false);
     setPreviewFrom(null);
     setPreviewTo(null);
@@ -473,17 +913,125 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!docVisible) return;
     void loadNodeTelemetry();
     const id = window.setInterval(() => void loadNodeTelemetry(), 2500);
     return () => window.clearInterval(id);
-  }, [loadNodeTelemetry]);
+  }, [loadNodeTelemetry, docVisible]);
+
+  // Memoize QuotaChart pool props on primitive fields (H6) and leave `creditsMode` undefined
+  // when live Codex telemetry is unavailable so failed `/live` polls cannot force `%` axis (R30-07).
+  const codexPoolLive = snapshot.accounts[0]?.pools[0];
+  const geminiPoolLive = snapshot.accounts[1]?.pools[0];
+  const claudePoolLive = snapshot.accounts[1]?.pools[1];
+  const parsePoolResetUnix = (p: QuotaPoolData | undefined, nowU: number): number | null => {
+    if (!p) return null;
+    if (p.resetTime) {
+      const ms = Date.parse(p.resetTime);
+      if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+    }
+    if (p.hoursUntilReset && p.hoursUntilReset > 0) {
+      return Math.floor(nowU + p.hoursUntilReset * 3600);
+    }
+    return null;
+  };
+  const pickPoolRate = (p?: QuotaPoolData): number =>
+    p?.rateSustained !== undefined
+      ? (p.rateSustained ?? 0)
+      : (p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0);
+
+  const codexNameVal = snapshot.accounts[0]?.name || config.openaiName;
+  const codexRemPctVal = codexPoolLive?.remPct ?? null;
+  const codexServerRemIntVal = codexPoolLive?.subIntPct ?? null;
+  const codexLastAnchorTsVal = codexPoolLive?.lastAnchorTs ?? null;
+  const codexStateRevVal = codexPoolLive?.stateRev ?? null;
+  const codexRateVal = pickPoolRate(codexPoolLive);
+  const codexResetUnixVal = parsePoolResetUnix(codexPoolLive, nowUnix);
+  const codexCreditsVal = codexPoolLive?.credits ?? null;
+  // Preserve omitted live `creditsMode` provenance (R29-P2-01 / R31-09): only forward an explicit
+  // boolean so QuotaChart can fall back to authoritative history when live mode is omitted.
+  const codexCreditsModeVal =
+    codexPoolLive && typeof codexPoolLive.creditsMode === "boolean"
+      ? codexPoolLive.creditsMode
+      : undefined;
+  const codexCreditsRateVal =
+    codexPoolLive?.creditsRateSustained !== undefined
+      ? (codexPoolLive.creditsRateSustained ?? 0)
+      : codexPoolLive?.creditsEtaHours &&
+          codexPoolLive.creditsEtaHours > 0 &&
+          (codexPoolLive.credits ?? 0) > 0
+        ? (codexPoolLive.credits ?? 0) / codexPoolLive.creditsEtaHours
+        : (codexPoolLive?.creditsRate6h ?? 0) >= 0.1
+          ? (codexPoolLive?.creditsRate6h ?? 0)
+          : (codexPoolLive?.creditsRate1h ?? 0) >= 0.1
+            ? (codexPoolLive?.creditsRate1h ?? 0)
+            : (codexPoolLive?.creditsRateLive ?? 0);
+
+  const geminiNameVal = snapshot.accounts[1]?.name || config.googleName;
+  const geminiRemPctVal = geminiPoolLive?.remPct ?? null;
+  const geminiRateVal = pickPoolRate(geminiPoolLive);
+  const geminiResetUnixVal = parsePoolResetUnix(geminiPoolLive, nowUnix);
+
+  const claudeNameVal = claudePoolLive?.label || config.claudeName || config.googleName;
+  const claudeRemPctVal = claudePoolLive?.remPct ?? null;
+  const claudeRateVal = pickPoolRate(claudePoolLive);
+  const claudeResetUnixVal = parsePoolResetUnix(claudePoolLive, nowUnix);
+
+  const chartPools = useMemo(
+    () => ({
+      codex: {
+        name: codexNameVal,
+        remPct: codexRemPctVal,
+        serverRemInt: codexServerRemIntVal,
+        lastAnchorTs: codexLastAnchorTsVal,
+        stateRev: codexStateRevVal,
+        ratePctPerH: codexRateVal,
+        resetUnix: codexResetUnixVal,
+        credits: codexCreditsVal,
+        creditsMode: codexCreditsModeVal,
+        creditsRatePerH: codexCreditsRateVal,
+      },
+      gemini: {
+        name: geminiNameVal,
+        remPct: geminiRemPctVal,
+        ratePctPerH: geminiRateVal,
+        resetUnix: geminiResetUnixVal,
+      },
+      claude: {
+        name: claudeNameVal,
+        remPct: claudeRemPctVal,
+        ratePctPerH: claudeRateVal,
+        resetUnix: claudeResetUnixVal,
+      },
+    }),
+    [
+      codexNameVal,
+      codexRemPctVal,
+      codexServerRemIntVal,
+      codexLastAnchorTsVal,
+      codexStateRevVal,
+      codexRateVal,
+      codexResetUnixVal,
+      codexCreditsVal,
+      codexCreditsModeVal,
+      codexCreditsRateVal,
+      geminiNameVal,
+      geminiRemPctVal,
+      geminiRateVal,
+      geminiResetUnixVal,
+      claudeNameVal,
+      claudeRemPctVal,
+      claudeRateVal,
+      claudeResetUnixVal,
+    ]
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await onRefresh();
       await Promise.all([
-        loadHistory(hours === 0 ? 0 : Math.max(168, hours)),
+        loadHistory(historyFetchHours),
         loadNodeTelemetry(),
       ]);
     } finally {
@@ -495,6 +1043,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     roles?: NodeRole[];
     default_proxy?: string;
     anchor_lease_sec?: number;
+    pace_window_sec?: number;
     claude_auto_start_cycle?: boolean;
   }) => {
     try {
@@ -725,6 +1274,45 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                     onClick={() => onUpdateConfig({ refreshSec: sec })}
                     className={`px-2.5 py-1 rounded-[4px] border cursor-pointer transition-colors ${
                       config.refreshSec === sec
+                        ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
+                        : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 font-mono flex-wrap">
+                <span className="text-[#8D97A8] font-sans" title={t.paceWindowHint}>
+                  {t.paceWindowLabel}
+                </span>
+                <input
+                  type="number"
+                  min={30}
+                  max={86400}
+                  step={10}
+                  value={paceWindowDraft}
+                  onChange={(e) => {
+                    paceWindowDirtyRef.current = true;
+                    setPaceWindowDraft(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const v = Number(paceWindowDraft.trim());
+                      if (Number.isFinite(v) && v > 0) void commitPaceWindowSec(v);
+                    }
+                  }}
+                  title={t.paceWindowHint}
+                  className="w-20 px-2 py-1 text-[11.5px] font-mono text-right bg-[#0E1014] border border-white/[0.10] rounded-[4px] text-[#E6B84C] outline-none focus:border-[#E6B84C]/60"
+                />
+                {[60, 300, 900, 3600, 21600].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => void commitPaceWindowSec(sec)}
+                    className={`px-2 py-1 rounded-[4px] border cursor-pointer transition-colors ${
+                      effectivePaceWindowSec === sec
                         ? "bg-[#E6B84C]/15 text-[#E6B84C] border-[#E6B84C]/40 font-semibold"
                         : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
                     }`}
@@ -1075,13 +1663,18 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   otherUnix={faderToVal}
                   maxUnix={faderToVal - 300}
                   onChangeUnix={(next) => {
+                    const nextFrom = Math.min(next, baseTo - 300);
+                    const now = Math.floor(Date.now() / 1000);
                     setAxisMode("unified");
                     setHours(-1);
+                    setHistoryFetchHours((prev) =>
+                      prev === 0 || nextFrom < now - 165 * 3600 ? 0 : prev
+                    );
                     if (isCycleMode) {
                       setRangeTo(baseTo);
                       setPinEndToNow(false);
                     }
-                    setRangeFrom(Math.min(next, baseTo - 300));
+                    setRangeFrom(nextFrom);
                   }}
                   onPreviewUnix={(p) => {
                     setPreviewFrom(p !== null ? Math.min(p, baseTo - 300) : null);
@@ -1133,6 +1726,9 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
 
               <QuotaChart
                 series={history?.series ?? []}
+                historyCodexStateRev={history?.codexStateRev ?? null}
+                historyCodexCreditsMode={history?.codexCreditsMode ?? null}
+                historyCodexCredits={history?.codexCredits ?? null}
                 bucketEvents={history?.bucketEvents ?? []}
                 axisMode={chartAxisMode}
                 viewMode={viewMode}
@@ -1143,28 +1739,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                 rangeTo={effTo}
                 nowUnix={nowUnix}
                 onZoomRange={handleChartZoom}
-                pools={{
-                  codex: {
-                    name: snapshot.accounts[0]?.name || config.openaiName,
-                    remPct: codexPool?.remPct ?? null,
-                    serverRemInt: codexPool?.subIntPct ?? null,
-                    lastAnchorTs: codexPool?.lastAnchorTs ?? null,
-                    ratePctPerH: pickRate(codexPool),
-                    resetUnix: parseResetU(codexPool),
-                  },
-                  gemini: {
-                    name: snapshot.accounts[1]?.name || config.googleName,
-                    remPct: geminiPool?.remPct ?? null,
-                    ratePctPerH: pickRate(geminiPool),
-                    resetUnix: parseResetU(geminiPool),
-                  },
-                  claude: {
-                    name: claudePool?.label || config.claudeName || config.googleName,
-                    remPct: claudePool?.remPct ?? null,
-                    ratePctPerH: pickRate(claudePool),
-                    resetUnix: parseResetU(claudePool),
-                  },
-                }}
+                pools={chartPools}
                 modelAliases={config.modelAliases}
                 lang={lang}
               />

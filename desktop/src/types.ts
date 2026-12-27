@@ -45,6 +45,7 @@ export interface QuotaPoolData {
   accent: string;
   remPct: number | null;
   lastAnchorTs?: number | null;
+  stateRev?: number | null;
   lastAnchorRemPct?: number | null;
   estUncertaintyPct?: number | null;
   subIntPct?: number | null;
@@ -57,8 +58,17 @@ export interface QuotaPoolData {
   activeModels?: ModelFlightCount[];
   calls1h?: number;
   credits?: number | null;
+  creditsMode?: boolean;
+  creditsRateLive?: number | null;
+  creditsRateSustained?: number | null;
+  creditsRate1h?: number | null;
+  creditsRate6h?: number | null;
+  creditsRate24h?: number | null;
+  creditsEtaHours?: number | null;
+  creditsPaceRatio?: number | null;
   alertTag?: string | null;
   rateLive?: number | null;
+  rateSustained?: number | null;
   rateRemote?: number | null;
   ratePeer?: number | null;
   rateCloud?: number | null;
@@ -112,6 +122,8 @@ export interface PeerNodeSummary {
 export interface TelemetrySnapshot {
   transport?: "IPC" | "HTTP" | null;
   source: "live_mem" | "local_file" | "none";
+  daemonGen?: number | null;
+  paceWindowSec?: number | null;
   fetchedAtMs: number;
   updatedAt?: string | null;
   error?: string | null;
@@ -126,6 +138,9 @@ export interface HistorySeriesPoint {
   kind: string;
   codexSmoothPct?: number | null;
   codexServerPct?: number | null;
+  codexCredits?: number | null;
+  codexAnchorTs?: number | null;
+  codexCreditsTs?: number | null;
   geminiWeeklyPct?: number | null;
   gemini5hPct?: number | null;
   claudeWeeklyPct?: number | null;
@@ -154,6 +169,10 @@ export interface BucketDebitEvent {
 export interface HistoryBundle {
   t: number;
   hours: number;
+  daemonGen?: number | null;
+  codexStateRev?: number | null;
+  codexCreditsMode?: boolean | null;
+  codexCredits?: number | null;
   series: HistorySeriesPoint[];
   recentDebits: DebitEventItem[];
   bucketEvents?: BucketDebitEvent[];
@@ -276,6 +295,7 @@ export interface NodeTelemetryPayload {
     mesh_ws_bind: string;
     default_proxy: string;
     anchor_lease_sec: number;
+    pace_window_sec?: number;
     claude_auto_start_cycle?: boolean;
     version: string;
     os: string;

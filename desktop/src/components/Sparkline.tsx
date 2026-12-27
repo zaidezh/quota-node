@@ -36,8 +36,9 @@ export const Sparkline: React.FC<SparklineProps> = ({
   let vMax = Math.max(...points.map((p) => p.v));
   if (vMax - vMin < 1.5) {
     const mid = (vMin + vMax) / 2;
+    const isPctScale = vMax <= 100 && vMin >= 0;
     vMin = Math.max(0, mid - 1);
-    vMax = Math.min(100, mid + 1);
+    vMax = isPctScale ? Math.min(100, mid + 1) : mid + 1;
   }
   const padX = 2;
   const padY = 3;
