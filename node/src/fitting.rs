@@ -519,7 +519,7 @@ pub fn auto_short_model_name(raw: &str) -> String {
     }
     // Generic zero-maintenance rule: extract version token (e.g. "7.0") + core word stem
     let parts: Vec<&str> = raw
-        .split(|c: char| c == '-' || c == '_' || c == '/' || c == ':')
+        .split(['-', '_', '/', ':'])
         .filter(|s| !s.is_empty())
         .collect();
     let ver = parts
@@ -770,6 +770,7 @@ impl ConsensusFitter {
     /// Reconcile a causal-complete multi-machine anchor interval `[t1, t2)`.
     /// - Input `model_ktok`: summed equiv_out_tokens / 1000 across all linked nodes in the interval
     /// - Input `delta_server_ubp`: official server quota drop in ubp (`>= 0`)
+    ///
     /// Returns cloud usage and the changes made by this window.
     /// - Uses Huber dirty-window gate to separate unlinked cloud burn from local+peer calibration!
     /// - Supports both 1D single-model clean windows AND multi-model concurrent Kaczmarz/RLS updates!

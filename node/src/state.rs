@@ -5371,7 +5371,11 @@ impl NodeState {
             let (r_live, r_peer, r_cloud, r1, r6, r24, sustained_r, c1, c6, c24, loc_inf, peer_inf) =
                 self.compute_pool_rates(pool, now_u, balance, &fitter, &bursts[pool as usize]);
             // Apply the reporting floor once so ETA, pace and forecast share a rate.
-            let sustained_r = if sustained_r >= 0.05 { sustained_r } else { 0.0 };
+            let sustained_r = if sustained_r >= 0.05 {
+                sustained_r
+            } else {
+                0.0
+            };
             let (credits_mode, eff_credits, cr) = if pool == PoolCode::Codex {
                 (
                     endpoint.credits_mode,
@@ -6388,6 +6392,7 @@ impl HistoryCycle {
 
 // A held reservation is not a confirmation. Debit attribution spans the
 // entire half-open interval between changes in the unheld level.
+#[expect(clippy::too_many_arguments)]
 fn unlinked_events(
     pool: PoolCode,
     samples: &[HistorySample],
@@ -6574,6 +6579,7 @@ fn codex_history_debits<'a>(
         )
 }
 
+#[expect(clippy::too_many_arguments)]
 fn rebuild_codex_series(
     series: &mut BTreeMap<i64, Value>,
     floors: &[CodexFloor],

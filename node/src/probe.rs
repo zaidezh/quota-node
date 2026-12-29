@@ -633,6 +633,10 @@ fn should_scan_root(root: &Path, known: bool, sweep: bool, full: bool) -> bool {
     !known || (sweep && (full || !cli::is_log_root(root)))
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the tail cursor inline to avoid an extra allocation per open"
+)]
 enum TailRead {
     Duplicate(PathBuf),
     Opened {
@@ -887,6 +891,7 @@ impl ProbeSchedule {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn probe_worker(
     state: Arc<RwLock<NodeState>>,
     mut force_rx: mpsc::Receiver<()>,
@@ -950,7 +955,9 @@ async fn probe_worker(
             }
             // A cold replacement can preserve both length and modification time.
             let force_full_reconcile = lost
-                || (sweep && sweep_count > 0 && sweep_count % FULL_RECONCILE_EVERY_SWEEPS == 0);
+                || (sweep
+                    && sweep_count > 0
+                    && sweep_count.is_multiple_of(FULL_RECONCILE_EVERY_SWEEPS));
             let current = discover_roots();
             roots.retain(|root| current.contains(root));
             let mut roots_to_scan = Vec::new();
@@ -2339,6 +2346,84 @@ async fn apply_official_result(
 fn agy_flight_id(path: &std::path::Path) -> String {
     let hash = blake3::hash(path.as_os_str().as_encoded_bytes());
     format!("local:agy:{}", &hash.to_hex()[..16])
+}
+
+fn find_codex_binary() -> Option<PathBuf> {
+    let mut dirs: Vec<_> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        add_npm_codex_dirs(&mut dirs, &PathBuf::from(appdata).join("npm"));
+    }
+    let home = home_dir();
+    if !home.as_os_str().is_empty() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    #[cfg(unix)]
+    dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
+    codex_in_dirs(&dirs)
+}
+
+#[cfg(windows)]
+fn add_npm_codex_dirs(dirs: &mut Vec<PathBuf>, npm: &Path) {
+    dirs.push(npm.to_owned());
+    let packages = npm.join("node_modules/@openai");
+    for package in [
+        "codex",
+        "codex-win32-x64",
+        "codex/node_modules/@openai/codex-win32-x64",
+    ] {
+        let vendor = packages.join(package).join("vendor/x86_64-pc-windows-msvc");
+        dirs.extend([vendor.join("codex"), vendor.join("bin")]);
+    }
+}
+
+fn codex_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names = ["codex.exe", "codex.cmd", "codex.bat"];
+    #[cfg(not(windows))]
+    let names = ["codex"];
+
+    names.into_iter().find_map(|name| {
+        dirs.iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+fn find_agy_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let p = home_dir()
+            .join("AppData")
+            .join("Local")
+            .join("agy")
+            .join("bin")
+            .join("agy.EXE");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path_env.split(sep) {
+            for name in if cfg!(windows) {
+                &["agy.EXE", "agy.exe"][..]
+            } else {
+                &["agy"][..]
+            } {
+                let c = PathBuf::from(dir).join(name);
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -5150,82 +5235,4 @@ mod tests {
         assert_eq!(l3, vec![r#"{"type":"second","ok":true}"#]);
         assert!(pending.pending.is_empty());
     }
-}
-
-fn find_codex_binary() -> Option<PathBuf> {
-    let mut dirs: Vec<_> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        add_npm_codex_dirs(&mut dirs, &PathBuf::from(appdata).join("npm"));
-    }
-    let home = home_dir();
-    if !home.as_os_str().is_empty() {
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".npm-global/bin"));
-        dirs.push(home.join(".cargo/bin"));
-    }
-    #[cfg(unix)]
-    dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
-    codex_in_dirs(&dirs)
-}
-
-#[cfg(windows)]
-fn add_npm_codex_dirs(dirs: &mut Vec<PathBuf>, npm: &Path) {
-    dirs.push(npm.to_owned());
-    let packages = npm.join("node_modules/@openai");
-    for package in [
-        "codex",
-        "codex-win32-x64",
-        "codex/node_modules/@openai/codex-win32-x64",
-    ] {
-        let vendor = packages.join(package).join("vendor/x86_64-pc-windows-msvc");
-        dirs.extend([vendor.join("codex"), vendor.join("bin")]);
-    }
-}
-
-fn codex_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let names = ["codex.exe", "codex.cmd", "codex.bat"];
-    #[cfg(not(windows))]
-    let names = ["codex"];
-
-    names.into_iter().find_map(|name| {
-        dirs.iter()
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-    })
-}
-
-fn find_agy_binary() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let p = home_dir()
-            .join("AppData")
-            .join("Local")
-            .join("agy")
-            .join("bin")
-            .join("agy.EXE");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_env.split(sep) {
-            for name in if cfg!(windows) {
-                &["agy.EXE", "agy.exe"][..]
-            } else {
-                &["agy"][..]
-            } {
-                let c = PathBuf::from(dir).join(name);
-                if c.is_file() {
-                    return Some(c);
-                }
-            }
-        }
-    }
-    None
 }

@@ -4026,7 +4026,7 @@ async fn stale_flights_and_heartbeats_cannot_roll_back_link_state() {
             assert_eq!((ls.active_flights, ls.models.as_str()), (1, "gpt-5"));
             assert_eq!(st.remote_flights["remote"][0].last_seen, 101.0);
         } else {
-            assert!(st.remote_flights.get("remote").is_none());
+            assert!(!st.remote_flights.contains_key("remote"));
             assert_eq!((ls.active_flights, ls.models.as_str()), (0, ""));
         }
     }

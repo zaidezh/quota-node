@@ -74,7 +74,7 @@ fn transport_to_code(s: &str) -> u8 {
 pub fn topic_allowed(topics: &[SyncTopic], payload: &WirePayload) -> bool {
     match envelope_topic(payload) {
         None => true,
-        Some(t) => topics.iter().any(|x| *x == t),
+        Some(t) => topics.contains(&t),
     }
 }
 
@@ -521,6 +521,7 @@ pub(crate) async fn inbound_id(state: &RwLock<NodeState>, prefix: &str) -> Strin
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub async fn handle_inbound_envelope(
     state: &Arc<RwLock<NodeState>>,
     relay_tx: &broadcast::Sender<(String, MeshEnvelope)>,

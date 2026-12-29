@@ -368,7 +368,7 @@ fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 // Walk sibling blocks and balance nested elements of the same type.
-fn blocks<'a>(mut s: &'a str, accept: impl Fn(&str, &str) -> bool) -> Vec<(&'a str, &'a str)> {
+fn blocks(mut s: &str, accept: impl Fn(&str, &str) -> bool) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     while let Some((_, tail)) = s.split_once('<') {
         let Some((tag, rest)) = tail.split_once('>') else {

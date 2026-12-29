@@ -24,21 +24,16 @@ pub enum LinkTransport {
     SshStdio,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncProfile {
     /// Local/LAN ultra-low-latency edge push + 1s sync heartbeat
     Turbo,
     /// Edge-triggered instant push + 30s NAT keepalive (<50MB/mo internet target)
+    #[default]
     LowBw,
     /// Micro-batched ultra-frugal mode
     Eco,
-}
-
-impl Default for SyncProfile {
-    fn default() -> Self {
-        Self::LowBw
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -251,7 +246,7 @@ impl NodeConfig {
     }
 
     pub fn has_role(&self, role: NodeRole) -> bool {
-        self.roles.iter().any(|r| *r == role)
+        self.roles.contains(&role)
     }
 
     pub fn data_path(&self) -> PathBuf {
@@ -295,7 +290,7 @@ pub fn default_data_dir() -> PathBuf {
 pub fn default_ipc_endpoint() -> String {
     #[cfg(target_os = "windows")]
     {
-        return r"\\.\pipe\quota-node-v1".to_string();
+        r"\\.\pipe\quota-node-v1".to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {

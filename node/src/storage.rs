@@ -559,6 +559,7 @@ impl AppendOnlyStore {
         let res = (|| -> std::io::Result<usize> {
             let mut fh = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&self.wal_path)?;
