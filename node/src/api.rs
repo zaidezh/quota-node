@@ -8,6 +8,7 @@ use crate::config::{save_config, LinkConfig, NodeRole, MAX_PACE_WINDOW_SEC, MIN_
 use crate::mesh::{
     handle_inbound_envelope, ingest_legacy_json_frame, write_inbound_ws_batch, L3_L4_OVERHEAD_TCP,
 };
+use crate::process_telemetry::{ProcessMonitor, Route, RouteLatencyTracker};
 use crate::state::{LinkLiveStats, NodeState};
 use axum::{
     extract::{
@@ -24,16 +25,23 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 #[derive(Clone)]
 pub struct ApiCtx {
+    pub reset_radar: Arc<crate::reset_radar::ResetRadarService>,
+    pub radar_refresh_tx: mpsc::Sender<()>,
+    pub config_writer: Arc<tokio::sync::Mutex<()>>,
+    pub process: Arc<ProcessMonitor>,
+    pub latency: Arc<RouteLatencyTracker>,
     pub history_workers: Arc<tokio::sync::Semaphore>,
     pub state: Arc<RwLock<NodeState>>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     pub config_path: PathBuf,
-    pub config_generation: tokio::sync::watch::Sender<u64>,
+    pub radar_config_generation: tokio::sync::watch::Sender<u64>,
+    pub mesh_generation: tokio::sync::watch::Sender<u64>,
+    pub probe_generation: tokio::sync::watch::Sender<u64>,
     pub probe_ready: tokio::sync::watch::Receiver<u64>,
     pub force_tx: mpsc::Sender<()>,
     pub relay_tx: broadcast::Sender<(String, crate::codec::MeshEnvelope)>,
@@ -56,12 +64,17 @@ pub fn build_router(ctx: ApiCtx) -> Router {
     Router::new()
         // Telemetry & refresh endpoints consumed by the desktop UI
         .route("/live", get(get_live))
+        .route("/api/node/reset-radar", get(get_radar))
+        .route("/api/node/reset-radar/ack", post(ack_radar))
+        .route("/api/node/reset-radar/refresh", post(refresh_radar))
         .route("/history", get(get_history))
         .route("/peers", get(get_peers))
         .route("/peer/push", post(post_legacy_peer_push))
         .route("/peer/mode", post(post_peer_mode))
         .route("/refresh", post(post_refresh))
         // Rich Node Mesh, Codec, Fitting & Storage Control Plane
+        .route("/api/node/events", get(get_events))
+        .route("/api/node/diagnostics", get(get_diagnostics))
         .route("/api/node/telemetry", get(get_node_telemetry))
         .route("/api/node/config", put(put_node_config))
         .route("/api/node/links", post(post_upsert_link))
@@ -72,9 +85,67 @@ pub fn build_router(ctx: ApiCtx) -> Router {
         .with_state(ctx)
 }
 
+async fn read_snapshot(ctx: &ApiCtx, build: fn(&NodeState, f64) -> Value) -> Value {
+    let job = {
+        let state = ctx.state.read().await;
+        state.ratio_rebuild(now_unix())
+    };
+    let output = if let Some(job) = job {
+        match tokio::task::spawn_blocking(move || job.run()).await {
+            Ok(Ok(output)) => Some(output),
+            Ok(Err(e)) => {
+                eprintln!("Cannot reconcile Codex credits: {e}");
+                None
+            }
+            Err(e) => {
+                eprintln!("Credits ratio worker stopped: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let state = ctx.state.read().await;
+    let fresh_now = now_unix();
+    if let Some(output) = output {
+        state.publish_ratio(fresh_now, output);
+    }
+    build(&state, fresh_now)
+}
+
 async fn get_live(State(ctx): State<ApiCtx>) -> Json<Value> {
-    let g = ctx.state.read().await;
-    Json(g.build_live_json(now_unix()))
+    let start = Instant::now();
+    let mut value = read_snapshot(&ctx, NodeState::build_live_json).await;
+    value["reset_radar"] = ctx.reset_radar.live();
+    ctx.latency.record(Route::Live, start.elapsed());
+    Json(value)
+}
+
+async fn get_radar(State(ctx): State<ApiCtx>) -> Json<Value> {
+    Json(ctx.reset_radar.full())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RadarAck {
+    keys: Vec<String>,
+    all: bool,
+}
+
+async fn ack_radar(State(ctx): State<ApiCtx>, Json(req): Json<RadarAck>) -> Json<Value> {
+    Json(ctx.reset_radar.ack(req.keys, req.all).await)
+}
+
+async fn refresh_radar(State(ctx): State<ApiCtx>) -> Json<Value> {
+    if ctx.reset_radar.off() {
+        return Json(json!({"ok":false,"error":"reset_radar is off"}));
+    }
+    match ctx.radar_refresh_tx.try_send(()) {
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            Json(json!({"ok":false,"error":"radar worker stopped"}))
+        }
+        _ => Json(json!({"ok":true})),
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,7 +169,14 @@ fn history_query(uri: &Uri) -> Result<(f64, bool), &'static str> {
 }
 
 async fn get_history(State(ctx): State<ApiCtx>, uri: Uri) -> (StatusCode, Json<Value>) {
-    let (hours, sparkline) = match history_query(&uri) {
+    let start = Instant::now();
+    let result = history_response(&ctx, &uri).await;
+    ctx.latency.record(Route::History, start.elapsed());
+    result
+}
+
+async fn history_response(ctx: &ApiCtx, uri: &Uri) -> (StatusCode, Json<Value>) {
+    let (hours, sparkline) = match history_query(uri) {
         Ok(q) => q,
         Err(error) => {
             return (
@@ -107,7 +185,7 @@ async fn get_history(State(ctx): State<ApiCtx>, uri: Uri) -> (StatusCode, Json<V
             )
         }
     };
-    match history(&ctx, hours, sparkline).await {
+    match history(ctx, hours, sparkline).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,7 +245,8 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
         "eco" => "eco",
         _ => "low_bw",
     };
-    let mut g = ctx.state.write().await;
+    let _writer = ctx.config_writer.lock().await;
+    let g = ctx.state.read().await;
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
     }
@@ -176,10 +255,13 @@ async fn post_peer_mode(State(ctx): State<ApiCtx>, Json(req): Json<PeerModeReq>)
     }
     let mut candidate = g.config.clone();
     candidate.peer_sync_mode = m.to_string();
-    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+    drop(g);
+    let saved = save_config(&ctx.config_path, &candidate);
+    let mut g = ctx.state.write().await;
+    if let Err(e) = saved {
         return Json(json!({ "ok": false, "error": format!("mode save failed: {e}") }));
     }
-    g.replace_config(candidate);
+    apply_config(&ctx, &mut g, candidate);
     Json(json!({ "ok": true, "mode": m }))
 }
 
@@ -192,25 +274,103 @@ async fn post_refresh(State(ctx): State<ApiCtx>) -> Json<Value> {
 }
 
 async fn get_node_telemetry(State(ctx): State<ApiCtx>) -> Json<Value> {
-    let g = ctx.state.read().await;
-    Json(g.build_node_telemetry_json(now_unix()))
+    let start = Instant::now();
+    let value = telemetry(&ctx).await;
+    ctx.latency.record(Route::Telemetry, start.elapsed());
+    Json(value)
+}
+
+async fn telemetry(ctx: &ApiCtx) -> Value {
+    let mut value = read_snapshot(ctx, NodeState::build_node_telemetry_json).await;
+    value["process"] = json!(ctx.process.sample());
+    value["ipc_latency"] = ctx.latency.snapshot();
+    value
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+    kind: Option<String>,
+    pool: Option<String>,
+}
+
+async fn get_events(State(ctx): State<ApiCtx>, Query(q): Query<EventsQuery>) -> Json<Value> {
+    Json(ctx.state.read().await.events.query(
+        q.since_seq,
+        q.limit.unwrap_or(100),
+        q.kind.as_deref(),
+        q.pool.as_deref(),
+    ))
+}
+
+async fn get_diagnostics(State(ctx): State<ApiCtx>) -> Json<Value> {
+    let mut value = {
+        let state = ctx.state.read().await;
+        crate::diagnostics::bundle(&state, now_unix())
+    };
+    value["process"] = json!(ctx.process.sample());
+    value["ipc_latency"] = ctx.latency.snapshot();
+    Json(value)
 }
 
 #[derive(Deserialize)]
 struct NodeConfigPatch {
+    reset_radar: Option<crate::config::ResetRadarConfig>,
     display_name: Option<String>,
     roles: Option<Vec<NodeRole>>,
     default_proxy: Option<String>,
     anchor_lease_sec: Option<f64>,
     pace_window_sec: Option<u64>,
     claude_auto_start_cycle: Option<bool>,
+    #[serde(default)]
+    eco_qos: Option<bool>,
     cluster_psk: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) async fn test_put_config(ctx: &ApiCtx, patch: Value) -> Value {
+    put_node_config(
+        State(ctx.clone()),
+        Json(serde_json::from_value(patch).unwrap()),
+    )
+    .await
+    .0
+}
+
+fn apply_config(ctx: &ApiCtx, g: &mut NodeState, candidate: crate::config::NodeConfig) -> bool {
+    let old = &g.config;
+    let proxy_changed = candidate.default_proxy != old.default_proxy;
+    let mesh_changed = proxy_changed
+        || candidate.links != old.links
+        || candidate.cluster_psk != old.cluster_psk
+        || candidate.roles != old.roles
+        || candidate.peer_sync_mode != old.peer_sync_mode
+        || candidate.udp_bind != old.udp_bind
+        || candidate.mesh_ws_bind != old.mesh_ws_bind
+        || candidate.legacy_udp_bind != old.legacy_udp_bind;
+    let toggled = old.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
+    if proxy_changed || candidate.reset_radar != old.reset_radar {
+        ctx.reset_radar.configure(&candidate);
+        ctx.radar_config_generation
+            .send_modify(|v| *v = v.wrapping_add(1));
+    }
+    g.replace_config(candidate);
+    if mesh_changed {
+        ctx.mesh_generation.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    if toggled {
+        g.probe_generation = g.probe_generation.saturating_add(1);
+        ctx.probe_generation.send_replace(g.probe_generation);
+    }
+    toggled
 }
 
 async fn put_node_config(
     State(ctx): State<ApiCtx>,
     Json(patch): Json<NodeConfigPatch>,
 ) -> Json<Value> {
+    let _writer = ctx.config_writer.lock().await;
     let mut g = ctx.state.write().await;
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
@@ -219,6 +379,12 @@ async fn put_node_config(
         return Json(json!({"ok":false,"error":err}));
     }
     let mut candidate = g.config.clone();
+    if let Some(mut radar) = patch.reset_radar {
+        if let Err(error) = radar.normalize() {
+            return Json(json!({"ok":false,"error":error}));
+        }
+        candidate.reset_radar = radar;
+    }
     if let Some(dn) = patch.display_name {
         if !dn.trim().is_empty() {
             candidate.display_name = dn.trim().to_string();
@@ -244,6 +410,9 @@ async fn put_node_config(
     if let Some(enabled) = patch.claude_auto_start_cycle {
         candidate.claude_auto_start_cycle = enabled;
     }
+    if let Some(enabled) = patch.eco_qos {
+        candidate.eco_qos = enabled;
+    }
     let enabling = candidate.claude_auto_start_cycle && !g.config.claude_auto_start_cycle;
     // Commit the latch first while the feature is still disabled. A crash
     // between the two writes cannot start a command.
@@ -251,7 +420,10 @@ async fn put_node_config(
     if enabling && g.rearm_ping().is_err() {
         return Json(json!({"ok":false,"error":"could not persist Claude cycle latch"}));
     }
-    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+    drop(g);
+    let saved = save_config(&ctx.config_path, &candidate);
+    let mut g = ctx.state.write().await;
+    if let Err(e) = saved {
         if enabling {
             if let Err(rollback) = g.save_ping(previous.clone()) {
                 g.claude_ping = previous;
@@ -262,22 +434,31 @@ async fn put_node_config(
         }
         return Json(json!({ "ok": false, "error": format!("config save failed: {e}") }));
     }
-    let toggled = g.config.has_role(NodeRole::Probe) != candidate.has_role(NodeRole::Probe);
-    g.replace_config(candidate);
-    if toggled {
-        g.config_generation = g.config_generation.saturating_add(1);
-        ctx.config_generation.send_replace(g.config_generation);
+    let toggled = apply_config(&ctx, &mut g, candidate);
+    if let Some(enabled) = patch.eco_qos {
+        if let Err(e) = ctx.process.set_eco(enabled) {
+            eprintln!("[quota-node] EcoQoS unavailable: {e}");
+            g.event("warning", None, "runtime", "EcoQoS unavailable", json!({}));
+        }
     }
-    let generation = *ctx.config_generation.borrow();
+    g.event(
+        "config",
+        None,
+        "local",
+        "Updated node configuration",
+        json!({"eco_qos":g.config.eco_qos}),
+    );
+    drop(_writer);
+    let generation = g.probe_generation;
     drop(g);
     if enabling {
         let _ = ctx.force_tx.try_send(());
     }
     let mut ready = ctx.probe_ready.clone();
-    if ready.wait_for(|&v| v >= generation).await.is_err() {
+    if toggled && ready.wait_for(|&v| v >= generation).await.is_err() {
         return Json(json!({"ok":false,"error":"probe worker stopped"}));
     }
-    Json(ctx.state.read().await.build_node_telemetry_json(now_unix()))
+    Json(telemetry(&ctx).await)
 }
 
 fn reserved_link_id(id: &str) -> bool {
@@ -294,7 +475,8 @@ async fn post_upsert_link(
     if lk.id.trim().is_empty() {
         lk.id = format!("link-{}", (now_unix() as u64) % 100000);
     }
-    let mut g = ctx.state.write().await;
+    let _writer = ctx.config_writer.lock().await;
+    let g = ctx.state.read().await;
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
     }
@@ -307,10 +489,13 @@ async fn post_upsert_link(
     } else {
         candidate.links.push(lk.clone());
     }
-    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+    drop(g);
+    let saved = save_config(&ctx.config_path, &candidate);
+    let mut g = ctx.state.write().await;
+    if let Err(e) = saved {
         return Json(json!({ "ok": false, "error": format!("link save failed: {e}") }));
     }
-    g.replace_config(candidate);
+    apply_config(&ctx, &mut g, candidate);
     let eff_proxy = g.config.effective_proxy(&lk.proxy);
     g.link_stats.insert(
         lk.id.clone(),
@@ -332,7 +517,8 @@ async fn post_upsert_link(
 }
 
 async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<Value> {
-    let mut g = ctx.state.write().await;
+    let _writer = ctx.config_writer.lock().await;
+    let g = ctx.state.read().await;
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
     }
@@ -344,113 +530,19 @@ async fn delete_link(State(ctx): State<ApiCtx>, Path(id): Path<String>) -> Json<
     }
     let mut candidate = g.config.clone();
     candidate.links.retain(|x| x.id != id);
-    if let Err(e) = save_config(&ctx.config_path, &candidate) {
+    drop(g);
+    let saved = save_config(&ctx.config_path, &candidate);
+    let mut g = ctx.state.write().await;
+    if let Err(e) = saved {
         return Json(json!({ "ok": false, "error": format!("link delete save failed: {e}") }));
     }
-    g.replace_config(candidate);
+    apply_config(&ctx, &mut g, candidate);
     g.link_stats.remove(&id);
     Json(g.build_node_telemetry_json(now_unix()))
 }
 
 pub(crate) async fn post_compact_archive(State(ctx): State<ApiCtx>) -> Json<Value> {
-    let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
-    let (recs, archive_dir, guard) = {
-        let mut g = ctx.state.write().await;
-        if g.shutting_down {
-            return Json(json!({"ok":false,"error":"shutting down"}));
-        }
-        if let Err(e) = g.store.flush_wal() {
-            return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
-        }
-        if g.uncompacted_debits.is_empty() {
-            let anchors = g.compacted_anchors(now_unix());
-            // Compaction retains admitted readings verbatim in arrival order.
-            if anchors.len() != g.persisted_anchors.len() {
-                let interner = g.interner.clone();
-                if let Err(e) = g.store.compact_anchors_only(&interner, &anchors) {
-                    return Json(
-                        json!({"ok": false, "error": format!("anchor compaction failed: {e}")}),
-                    );
-                }
-                g.replace_persisted_anchors(anchors);
-            }
-            return Json(json!({
-                "ok": true,
-                "block": null,
-                "storage": g.store.metrics,
-            }));
-        }
-        (
-            g.uncompacted_debits.clone(),
-            g.store.archive_dir.clone(),
-            g.compactions.start(),
-        )
-    };
-
-    // Step 2: Run CPU-heavy Zstd columnar compression OFF the async lock (P1-29).
-    let prepared = match tokio::task::spawn_blocking(move || {
-        guard.stage_archive_blocks(&day_tag, &recs, &archive_dir)
-    })
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            let storage = ctx.state.read().await.store.metrics.clone();
-            return Json(json!({
-                "ok": false,
-                "error": format!("archive staging failed: {e}"),
-                "storage": storage,
-            }));
-        }
-        Err(e) => {
-            let storage = ctx.state.read().await.store.metrics.clone();
-            return Json(json!({
-                "ok": false,
-                "error": format!("archive worker failed: {e}"),
-                "storage": storage,
-            }));
-        }
-    };
-
-    // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
-    let mut g = ctx.state.write().await;
-    if g.shutting_down {
-        return Json(json!({"ok":false,"error":"shutting down"}));
-    }
-    if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.0.first_ord) {
-        return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
-    }
-    let max_ord = prepared.0.max_archived_ord;
-    let remaining_debits: Vec<_> = g
-        .uncompacted_debits
-        .iter()
-        .filter(|r| r.event_ordinal > max_ord)
-        .cloned()
-        .collect();
-    let interner_snap = g.interner.clone();
-    let anchors_snap = g.compacted_anchors(now_unix());
-    match g.store.commit_prepared_block(
-        prepared.0,
-        &interner_snap,
-        &anchors_snap,
-        &remaining_debits,
-    ) {
-        Ok(info) => {
-            g.uncompacted_debits = remaining_debits;
-            g.replace_persisted_anchors(anchors_snap);
-            Json(json!({
-                "ok": true,
-                "block": info.last(), "blocks":info,
-                "storage": g.store.metrics,
-            }))
-        }
-        Err(e) => Json(json!({
-            "ok": false,
-            "error": format!("archive commit failed: {e}"),
-            "storage": g.store.metrics,
-        })),
-    }
+    crate::compaction::compact(&ctx.state, false).await
 }
 
 async fn ws_mesh_handler(ws: WebSocketUpgrade, State(ctx): State<ApiCtx>) -> impl IntoResponse {
@@ -596,7 +688,15 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
         }
     }
     match (m.as_str(), p) {
-        ("GET", "/live") => ctx.state.read().await.build_live_json(now_unix()),
+        ("GET", "/api/node/reset-radar") => get_radar(State(ctx.clone())).await.0,
+        ("POST", "/api/node/reset-radar/refresh") => refresh_radar(State(ctx.clone())).await.0,
+        ("POST", "/api/node/reset-radar/ack") => {
+            match serde_json::from_value(req.body.unwrap_or(Value::Null)) {
+                Ok(ack) => ack_radar(State(ctx.clone()), Json(ack)).await.0,
+                Err(_) => json!({"ok":false,"error":"invalid acknowledgement"}),
+            }
+        }
+        ("GET", "/live") => get_live(State(ctx.clone())).await.0,
         ("GET", s) if s == "/history" || s.starts_with("/history?") => match s.parse::<Uri>() {
             Ok(uri) => {
                 let (_, Json(body)) = get_history(State(ctx.clone()), uri).await;
@@ -619,29 +719,25 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
                 .and_then(|b| b.get("mode"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("low_bw");
-            let norm = match mode {
-                "turbo" | "realtime" => "turbo",
-                "eco" => "eco",
-                _ => "low_bw",
-            };
-            let mut g = ctx.state.write().await;
-            if g.shutting_down {
-                return json!({"ok":false,"error":"shutting down"});
-            }
-            let mut candidate = g.config.clone();
-            candidate.peer_sync_mode = norm.to_string();
-            if let Err(e) = save_config(&ctx.config_path, &candidate) {
-                return json!({ "ok": false, "error": format!("mode save failed: {e}") });
-            }
-            g.replace_config(candidate);
-            json!({ "ok": true, "mode": norm })
+            post_peer_mode(State(ctx.clone()), Json(PeerModeReq { mode: mode.into() }))
+                .await
+                .0
         }
         ("POST", "/refresh") => {
             let _ = ctx.force_tx.try_send(());
             json!({ "ok": true })
         }
-        ("GET", "/api/node/telemetry") => {
-            ctx.state.read().await.build_node_telemetry_json(now_unix())
+        ("GET", "/api/node/telemetry") => get_node_telemetry(State(ctx.clone())).await.0,
+        ("GET", "/api/node/diagnostics") => get_diagnostics(State(ctx.clone())).await.0,
+        ("GET", s) if s == "/api/node/events" || s.starts_with("/api/node/events?") => {
+            match s
+                .parse::<Uri>()
+                .ok()
+                .and_then(|uri| Query::<EventsQuery>::try_from_uri(&uri).ok())
+            {
+                Some(q) => get_events(State(ctx.clone()), q).await.0,
+                None => json!({"ok":false,"error":"invalid events query"}),
+            }
         }
         ("PUT", "/api/node/config") => {
             if let Some(body) = req.body {
@@ -1099,4 +1195,318 @@ async fn history_archive_and_worker_failures_reach_http_and_ipc() {
     assert!(history(&ctx, 1.0, false).await.is_ok());
     std::fs::remove_file(&path).unwrap();
     check_error(&ctx, &name).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn node_observability_over_http_and_ipc() {
+    use crate::{
+        codec::PoolCode,
+        regression::{reading, test_api, TestDir},
+    };
+    let dir = TestDir::new();
+    let legacy: crate::config::NodeConfig = toml::from_str("anchor_lease_sec = 100.0").unwrap();
+    assert!(!legacy.eco_qos);
+    let mut st = dir.boot();
+    st.config.cluster_psk = "secret-value-123".into();
+    st.config.default_proxy = "socks5://private.proxy:1080".into();
+    st.config.links.push(LinkConfig {
+        endpoint: "private.peer:443".into(),
+        peer_name: "private-peer".into(),
+        remote_cmd: Some("private-command".into()),
+        ..Default::default()
+    });
+    st.link_stats.insert(
+        "link-1".into(),
+        LinkLiveStats {
+            last_error: Some(
+                "private.peer:443 secret-value-123 /home/bob/file Bearer token123".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    st.store.metrics.last_io_error =
+        Some(r"failed C:\Users\Alice\log socks5://private.proxy:1080".into());
+    st.store.metrics.wal_path = r"C:\Users\Alice\wal.qlog".into();
+    assert!(st.record_anchor(reading(PoolCode::Gemini, now_unix(), 70.), false, true));
+    let mut ctx = test_api(st);
+    ctx.config_path = dir.0.join("node.toml");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(ctx.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |ipc: bool, path: &'static str, body: Option<Value>| {
+        let client = &client;
+        let root = &root;
+        let ctx = &ctx;
+        async move {
+            if ipc {
+                dispatch_ipc(
+                    ctx,
+                    IpcRequest {
+                        method: if body.is_some() { "PUT" } else { "GET" }.into(),
+                        path: path.into(),
+                        body,
+                    },
+                )
+                .await
+            } else {
+                let url = format!("{root}{path}");
+                let req = if let Some(value) = body {
+                    client.put(url).json(&value)
+                } else {
+                    client.get(url)
+                };
+                req.send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        }
+    };
+    for ipc in [false, true] {
+        let events = request(
+            ipc,
+            "/api/node/events?since_seq=0&limit=1&kind=%61nchor&pool=gemini",
+            None,
+        )
+        .await;
+        assert_eq!(events["count"], 1);
+        assert_eq!(events["events"][0]["seq"], 1);
+        assert_eq!(
+            request(ipc, "/api/node/events?since_seq=1&pool=gemini", None).await["count"],
+            0
+        );
+        for enabled in [true, false] {
+            let reply = request(ipc, "/api/node/config", Some(json!({"eco_qos":enabled}))).await;
+            assert_eq!(reply["node"]["eco_qos"], enabled);
+            assert_eq!(reply["process"]["eco_qos_active"], enabled && cfg!(windows));
+            assert_eq!(
+                crate::config::load_or_create_config(&ctx.config_path)
+                    .unwrap()
+                    .eco_qos,
+                enabled
+            );
+        }
+        for path in [
+            "/live",
+            "/history",
+            "/api/node/telemetry",
+            "/api/node/diagnostics",
+        ] {
+            let reply = request(ipc, path, None).await;
+            if path.starts_with("/api/") {
+                assert_eq!(reply["process"]["pid"], std::process::id());
+                assert!(reply["ipc_latency"]["live"]["count"].as_u64().unwrap() > 0);
+            }
+            if path.ends_with("diagnostics") {
+                assert_eq!(reply["schema_version"], 1);
+                assert_eq!(reply["recent_events"][0]["kind"], "anchor");
+                assert_eq!(reply["links"]["total"], 1);
+                assert!(reply["fitting"]["credits_ratio"]["status"].is_string());
+                let serialized = reply.to_string();
+                for forbidden in [
+                    "cluster_psk",
+                    "secret-value",
+                    "default_proxy",
+                    "socks5",
+                    "private.proxy",
+                    "private.peer",
+                    "private-command",
+                    "private-peer",
+                    "Alice",
+                    "bob",
+                    "token123",
+                    "endpoint",
+                    "node_id",
+                    "display_name",
+                ] {
+                    assert!(!serialized.contains(forbidden), "{forbidden}");
+                }
+            }
+        }
+    }
+    for route in ["live", "history", "telemetry"] {
+        assert_eq!(ctx.latency.snapshot()[route]["count"], 2);
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mesh_edits_only_advance_probe_generation_on_probe_transition() {
+    let dir = crate::regression::TestDir::new();
+    let mut st = dir.boot();
+    st.config.roles = vec![NodeRole::Ui];
+    let mut ctx = crate::regression::test_api(st);
+    ctx.config_path = dir.0.join("node.toml");
+    ctx.probe_ready = tokio::sync::watch::channel(2).1;
+    test_put_config(&ctx, json!({"default_proxy":"direct"})).await;
+    assert_eq!(*ctx.mesh_generation.borrow(), 2);
+    assert_eq!(*ctx.probe_generation.borrow(), 1);
+    test_put_config(&ctx, json!({"roles":["ui","relay"]})).await;
+    assert_eq!(*ctx.mesh_generation.borrow(), 3);
+    assert_eq!(*ctx.probe_generation.borrow(), 1);
+    test_put_config(&ctx, json!({"roles":["ui","relay","probe"]})).await;
+    assert_eq!(*ctx.probe_generation.borrow(), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reset_radar_http_and_ipc_contract() {
+    for ipc in [false, true] {
+        let dir = crate::regression::TestDir::new();
+        let mut st = dir.boot();
+        st.config.data_dir = dir.0.to_string_lossy().into_owned();
+        st.reset_radar = Arc::new(crate::reset_radar::ResetRadarService::new(&st.config));
+        let mut ctx = crate::regression::test_api(st);
+        ctx.config_path = dir.0.join("node.toml");
+        let (tx, rx) = mpsc::channel(1);
+        ctx.radar_refresh_tx = tx;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(crate::reset_radar::run_reset_radar_loop(
+            ctx.reset_radar.clone(),
+            ctx.radar_config_generation.subscribe(),
+            rx,
+            shutdown,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let router = build_router(ctx.clone());
+        let mut server_stop = stop.subscribe();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = server_stop.changed().await;
+                })
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = |method: &'static str, path: &'static str, body: Value| {
+            let ctx = &ctx;
+            let client = &client;
+            let url = format!("{root}{path}");
+            async move {
+                if ipc {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let (mut connection, stream) = tokio::io::duplex(8192);
+                    let task = tokio::spawn(handle_ipc_stream(stream, ctx.clone()));
+                    let frame = json!({"method":method, "path":path, "body":body});
+                    connection
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    connection.shutdown().await.unwrap();
+                    let line = BufReader::new(connection)
+                        .lines()
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    task.await.unwrap();
+                    let mut response: Value = serde_json::from_str(&line).unwrap();
+                    return if response["ok"] == true {
+                        response["data"].take()
+                    } else {
+                        response
+                    };
+                }
+                client
+                    .request(method.parse().unwrap(), url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let radar = "/api/node/reset-radar";
+        let refresh = "/api/node/reset-radar/refresh";
+        assert_eq!(
+            request("GET", "/live", Value::Null).await["reset_radar"]["mode"],
+            "off"
+        );
+        assert_eq!(
+            request("GET", radar, Value::Null).await["config"]["mode"],
+            "off"
+        );
+        assert_eq!(
+            request("POST", refresh, json!({})).await,
+            json!({"ok":false,"error":"reset_radar is off"})
+        );
+        for bad in ["file://private", "javascript:alert(1)", "https://"] {
+            assert_eq!(
+                request(
+                    "PUT",
+                    "/api/node/config",
+                    json!({"reset_radar":{"mode":"builtin","custom_feed_url":bad}})
+                )
+                .await["ok"],
+                false
+            );
+            assert!(!ctx.config_path.exists());
+        }
+        let path = dir.0.join("private-watcher.json");
+        std::fs::write(
+            &path,
+            r#"{"recent_alerts":[{"title":"Gemini preview","key":"a"}]}"#,
+        )
+        .unwrap();
+        let patch = json!({"reset_radar":{"mode":"local_file","local_state_path":path,"custom_feed_url":"https://private.invalid/feed","auto_expire_hours":900,"poll_interval_sec":1}});
+        request("PUT", "/api/node/config", patch).await;
+        assert_eq!(*ctx.probe_generation.borrow(), 1);
+        assert_eq!(*ctx.radar_config_generation.borrow(), 2);
+        let saved = crate::config::load_or_create_config(&ctx.config_path).unwrap();
+        assert_eq!(saved.reset_radar.auto_expire_hours, 168);
+        assert_eq!(saved.reset_radar.poll_interval_sec, 60);
+        assert_eq!(request("POST", refresh, json!({})).await["ok"], true);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while ctx.reset_radar.live()["unread_count"] != 1 {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
+        let live = request("GET", "/live", Value::Null).await;
+        assert_eq!(
+            live["reset_radar"]["active_notices"][0]["title"],
+            "Gemini preview"
+        );
+        let full = request("GET", radar, Value::Null).await;
+        assert_eq!(full["mode"], "local_file");
+        assert_eq!(full["unread_gemini"], 1);
+        let diag = request("GET", "/api/node/diagnostics", Value::Null).await;
+        assert_eq!(diag["reset_radar"]["unread_count"], 1);
+        assert!(
+            !diag.to_string().contains("private-watcher")
+                && !diag.to_string().contains("private.invalid")
+        );
+        assert_eq!(
+            request(
+                "POST",
+                "/api/node/reset-radar/ack",
+                json!({"keys":[full["notices"][0]["key"]]})
+            )
+            .await,
+            json!({"ok":true,"unread_count":0})
+        );
+        assert_eq!(
+            request("GET", radar, Value::Null).await["notices"][0]["acknowledged"],
+            true
+        );
+        stop.send_replace(true);
+        worker.await.unwrap();
+        server.await.unwrap();
+    }
 }

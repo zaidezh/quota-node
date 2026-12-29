@@ -133,6 +133,7 @@ async fn broadcast_local_batch(
 
 /// Core Mesh Supervisor: drains `state.outbound_queue` into broadcast bus, runs UDP listeners & link workers
 pub async fn run_mesh_supervisor(
+    mesh_generation: tokio::sync::watch::Receiver<u64>,
     state: Arc<RwLock<NodeState>>,
     relay_tx: broadcast::Sender<(String, MeshEnvelope)>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -264,60 +265,78 @@ pub async fn run_mesh_supervisor(
         });
     }
 
-    // 4. Dynamic Link Worker Supervisor (reconciles enabled links in config every 2s!)
-    let mut running_links: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
-    let mut running_fingerprints: HashMap<String, String> = HashMap::new();
+    run_link_reconciler(
+        &state,
+        &relay_tx,
+        mesh_generation,
+        &mut shutdown,
+        &mut workers,
+    )
+    .await;
+    workers.shutdown().await;
+}
 
+#[derive(PartialEq)]
+struct LinkFingerprint {
+    link: LinkConfig,
+    effective_proxy: String,
+    psk_hash: blake3::Hash,
+}
+
+fn link_fingerprint(cfg: &crate::config::NodeConfig, link: &LinkConfig) -> LinkFingerprint {
+    LinkFingerprint {
+        link: link.clone(),
+        effective_proxy: cfg.effective_proxy(&link.proxy),
+        psk_hash: blake3::hash(cfg.cluster_psk.as_bytes()),
+    }
+}
+
+async fn run_link_reconciler(
+    state: &Arc<RwLock<NodeState>>,
+    relay_tx: &broadcast::Sender<(String, MeshEnvelope)>,
+    mut mesh_generation: tokio::sync::watch::Receiver<u64>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    workers: &mut tokio::task::JoinSet<()>,
+) {
+    let mut running: HashMap<String, (LinkFingerprint, tokio::task::AbortHandle)> = HashMap::new();
     loop {
-        let links = { state.read().await.config.links.clone() };
-        let mut active_ids = std::collections::HashSet::new();
+        mesh_generation.borrow_and_update();
+        let mut desired: HashMap<_, _> = {
+            let g = state.read().await;
+            g.config
+                .links
+                .iter()
+                .filter(|link| link.enabled)
+                .map(|link| (link.id.clone(), link_fingerprint(&g.config, link)))
+                .collect()
+        };
 
-        for lk in links {
-            if !lk.enabled {
-                continue;
+        // Keep unchanged workers and their buffered UDP debits across config edits.
+        running.retain(|id, (fingerprint, handle)| {
+            if !handle.is_finished() && desired.get(id) == Some(fingerprint) {
+                desired.remove(id);
+                true
+            } else {
+                handle.abort();
+                false
             }
-            active_ids.insert(lk.id.clone());
-            let fp = serde_json::to_string(&lk).unwrap_or_default();
-            let need_spawn = match running_fingerprints.get(&lk.id) {
-                Some(old) => old != &fp,
-                None => true,
-            };
-            if need_spawn {
-                if let Some(h) = running_links.remove(&lk.id) {
-                    h.abort();
-                }
-                running_fingerprints.insert(lk.id.clone(), fp);
-                let st_c = state.clone();
-                let rtx = relay_tx.clone();
-                let rrx = relay_tx.subscribe();
-                let lk_c = lk.clone();
-                let handle = workers.spawn(async move {
-                    run_single_link_worker(st_c, lk_c, rtx, rrx).await;
-                });
-                running_links.insert(lk.id.clone(), handle);
-            }
+        });
+        for (id, fingerprint) in desired {
+            let handle = workers.spawn(run_single_link_worker(
+                state.clone(),
+                fingerprint.link.clone(),
+                relay_tx.clone(),
+                relay_tx.subscribe(),
+            ));
+            running.insert(id, (fingerprint, handle));
         }
-
-        // Stop deleted or disabled links
-        let stale: Vec<String> = running_links
-            .keys()
-            .filter(|id| !active_ids.contains(*id))
-            .cloned()
-            .collect();
-        for id in stale {
-            if let Some(h) = running_links.remove(&id) {
-                h.abort();
-            }
-            running_fingerprints.remove(&id);
-        }
-
         while workers.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown.wait_for(|&stop| stop) => break,
+            changed = mesh_generation.changed() => if changed.is_err() { break; },
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
-    workers.shutdown().await;
 }
 
 async fn run_udp_listener(
@@ -536,6 +555,15 @@ pub async fn handle_inbound_envelope(
         let allowed = source.is_none_or(|l| topic_allowed(&l.recv_topics, &env.payload));
         let relay_enabled = source.is_none_or(|l| l.relay_forward);
         let fresh = allowed && g.ingest_for_mesh(env, now_u, relay_enabled);
+        if fresh {
+            g.event(
+                "mesh_rx",
+                None,
+                "mesh",
+                "Accepted inbound envelope",
+                serde_json::json!({"wire_bytes":wire_bytes}),
+            );
+        }
         if fresh
             && env.ttl > 1
             && relay_enabled
@@ -742,6 +770,13 @@ pub async fn ingest_legacy_json_frame(
     ls.rx_header_bytes = ls.rx_header_bytes.saturating_add(L3_L4_OVERHEAD_TCP);
     ls.active_flights = fl_cnt;
     ls.models = model_names.join(",");
+    g.event(
+        "mesh_rx",
+        None,
+        "legacy",
+        "Accepted legacy peer frame",
+        serde_json::json!({"wire_bytes":raw_json.len()}),
+    );
     g.record_traffic(
         &peer_id,
         now_u,
@@ -2666,6 +2701,27 @@ pub async fn run_stdio_peer_loop<
 mod tests {
     use super::*;
     use crate::regression::{envelope, TestDir};
+
+    #[test]
+    fn link_fingerprint_tracks_effective_proxy_and_psk() {
+        let mut cfg = crate::config::NodeConfig::default();
+        let direct = LinkConfig {
+            transport: LinkTransport::LanUdp,
+            proxy: "direct".into(),
+            ..Default::default()
+        };
+        let inherited = LinkConfig {
+            proxy: "default".into(),
+            ..direct.clone()
+        };
+        let udp = link_fingerprint(&cfg, &direct);
+        let before = link_fingerprint(&cfg, &inherited);
+        cfg.default_proxy = "http://localhost:8080".into();
+        assert!(udp == link_fingerprint(&cfg, &direct));
+        assert!(before != link_fingerprint(&cfg, &inherited));
+        cfg.cluster_psk.push('x');
+        assert!(udp != link_fingerprint(&cfg, &direct));
+    }
 
     fn anchor(pool: PoolCode) -> WirePayload {
         WirePayload::AnchorResidual {

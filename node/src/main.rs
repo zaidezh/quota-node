@@ -1,11 +1,16 @@
 mod api;
 mod codec;
+mod compaction;
 mod config;
+mod credits_ratio;
+mod diagnostics;
 mod fitting;
 mod mesh;
 mod probe;
+mod process_telemetry;
 #[cfg(test)]
 mod regression;
+mod reset_radar;
 mod state;
 mod storage;
 
@@ -157,14 +162,42 @@ async fn main() {
         std::process::exit(4);
     }
 
+    let process = Arc::new(process_telemetry::ProcessMonitor::default());
+    if cfg.eco_qos {
+        if let Err(e) = process.set_eco(true) {
+            eprintln!("[quota-node] EcoQoS unavailable: {e}");
+            node_state.event(
+                "warning",
+                None,
+                "runtime",
+                "EcoQoS unavailable",
+                serde_json::json!({}),
+            );
+        }
+    }
+    let reset_radar = node_state.reset_radar.clone();
     let shared = Arc::new(RwLock::new(node_state));
-    let (config_generation, config_rx) = tokio::sync::watch::channel(1u64);
+    let (mesh_generation, mesh_rx) = watch::channel(1u64);
+    let (probe_generation, probe_rx) = tokio::sync::watch::channel(1u64);
+    let (radar_config_generation, radar_config_rx) = watch::channel(1u64);
     let (ready_tx, mut probe_ready) = tokio::sync::watch::channel(0u64);
     let (force_tx, force_rx) = mpsc::channel::<()>(8);
     let (relay_tx, _) = broadcast::channel::<(String, crate::codec::MeshEnvelope)>(256);
 
     let (shutdown_tx, shutdown) = watch::channel(false);
     let mut workers = JoinSet::new();
+
+    let (radar_refresh_tx, radar_refresh_rx) = mpsc::channel(1);
+    workers.spawn(reset_radar::run_reset_radar_loop(
+        reset_radar.clone(),
+        radar_config_rx,
+        radar_refresh_rx,
+        shutdown.clone(),
+    ));
+    workers.spawn(until_shutdown(
+        shutdown.clone(),
+        compaction::run(shared.clone()),
+    ));
 
     // Background Append-Only WAL Flusher (durable sync_data only when dirty!)
     {
@@ -197,7 +230,7 @@ async fn main() {
 
     workers.spawn(until_shutdown(
         shutdown.clone(),
-        run_probe_loop(shared.clone(), force_rx, config_rx, ready_tx),
+        run_probe_loop(shared.clone(), force_rx, probe_rx, ready_tx),
     ));
 
     if probe_ready.wait_for(|&v| v >= 1).await.is_err() {
@@ -206,6 +239,7 @@ async fn main() {
     }
 
     workers.spawn(run_mesh_supervisor(
+        mesh_rx,
         shared.clone(),
         relay_tx.clone(),
         shutdown.clone(),
@@ -216,11 +250,18 @@ async fn main() {
     let mesh_ws_bind = cfg.mesh_ws_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
     let ctx = ApiCtx {
+        reset_radar,
+        radar_refresh_tx,
+        config_writer: Default::default(),
+        process,
+        latency: Default::default(),
         history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         state: shared.clone(),
         shutdown: shutdown.clone(),
         config_path: cfg_path,
-        config_generation,
+        mesh_generation,
+        probe_generation,
+        radar_config_generation,
         probe_ready,
         force_tx,
         relay_tx,

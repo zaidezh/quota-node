@@ -138,6 +138,16 @@ pub async fn request(
     Ok((value, "HTTP"))
 }
 
+pub async fn post_radar(
+    client: &reqwest::Client,
+    path: &str,
+    body: Value,
+) -> Result<Value, String> {
+    request(client, "POST", path, Some(body), 15000)
+        .await
+        .map(|(data, _)| data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

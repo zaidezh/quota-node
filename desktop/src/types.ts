@@ -8,7 +8,10 @@ export type AppLang = "zh" | "en";
 export type TaskbarVisualTier = "detailed" | "compact" | "stacked" | "mini" | "icon";
 export type TaskbarMaxMode = TaskbarVisualTier | "tray";
 
+export type TaskbarVisualStyle = "card" | "text";
+
 export interface UserConfig {
+  visualStyle?: TaskbarVisualStyle;
   mode: TaskbarMaxMode;
   placement: "right" | "left_start" | "left_edge" | "auto";
   refreshSec: number;
@@ -119,7 +122,32 @@ export interface PeerNodeSummary {
   models: string[];
 }
 
+export type NoticeKind = "forecast" | "reset_confirmed" | "banked_credit" | "notice";
+export type RadarPool = "codex" | "gemini";
+
+export interface ResetNoticeItem {
+  key: string;
+  pool: RadarPool | "both" | "unknown";
+  kind: NoticeKind;
+  verifiedLandedAt?: number | null;
+  verifiedCodexAt?: number | null;
+  verifiedGeminiAt?: number | null;
+  title: string;
+  sourceUrl?: string | null;
+}
+
+export interface ResetRadarSummary {
+  mode: string;
+  healthy: boolean;
+  stale: boolean;
+  unreadCount: number;
+  unreadCodex: number;
+  unreadGemini: number;
+  activeNotices: ResetNoticeItem[];
+}
+
 export interface TelemetrySnapshot {
+  resetRadar?: ResetRadarSummary;
   transport?: "IPC" | "HTTP" | null;
   source: "live_mem" | "local_file" | "none";
   daemonGen?: number | null;

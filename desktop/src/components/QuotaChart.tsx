@@ -1162,7 +1162,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     const sync = () => {
       const r = el.getBoundingClientRect();
       const nw = Math.max(320, Math.floor(r.width));
-      const nh = Math.max(260, Math.floor(r.height));
+      const nh = Math.max(240, Math.floor(r.height));
       setBox((prev) => (prev.w === nw && prev.h === nh ? prev : { w: nw, h: nh }));
     };
     sync();
@@ -2369,7 +2369,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   const noData = !hasCurve && !hasActivity;
 
   return (
-    <div ref={hostRef} className="relative flex-1 min-h-[260px] w-full">
+    <div ref={hostRef} className="quota-plot relative flex-1 min-h-[260px] w-full">
         {noData ? (
           <div className="w-full h-full flex items-center justify-center text-[12px] text-[#7E889E] bg-[#0E1014] rounded-[4px] border border-white/[0.05]">
             {t.noChartData}

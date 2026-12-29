@@ -1,0 +1,1755 @@
+#[path = "viewport.rs"]
+mod viewport;
+use crate::{
+    ipc::History,
+    motion::{HoverWand, STRING_RADIUS, WandStyle},
+    paint::*,
+};
+use chrono::{Local, TimeZone};
+use gpui_kit::*;
+use std::sync::Arc;
+#[path = "buckets.rs"]
+mod buckets;
+use buckets::Buckets;
+pub use buckets::{Density as BucketDensity, Options as BucketOptions};
+#[path = "chart_series.rs"]
+mod series;
+pub use buckets::{choose_bucket_sec, fmt_bucket_label};
+pub use viewport::{AxisMode, Viewport};
+use viewport::{Domain, countdown, show_now};
+
+use crate::lanes::{AXIS, GAP, LaneWindow, row_height};
+
+fn hover_visible(hovered: bool, inside: bool, alpha: f32) -> bool {
+    hovered && inside && alpha > 0.
+}
+#[derive(Default)]
+pub struct Chart {
+    forecast: [Option<(f64, f64, bool)>; 3],
+    pub options: BucketOptions,
+    pub custom_cursor: bool,
+    prepared_options: BucketOptions,
+    lanes: [LanePlot; 3],
+    grids: [Option<gpui::Path>; 3],
+    pixel_grid: PixelGrid,
+    prepared_forecast: [Option<(f64, f64, bool)>; 3],
+    clean: series::Clean,
+    signals: series::Signals,
+    prepared_signals: series::Signals,
+    domains: [Domain; 3],
+    gauges: bool,
+    wide_axis: bool,
+    window: LaneWindow,
+    pool_name_lines: Option<([String; 3], [ShapedLine; 3])>,
+    tip_time_cache: Option<(String, ShapedLine)>,
+    tip_val_cache: [Option<(String, ShapedLine)>; 3],
+    probe_cache: [Option<(String, ShapedLine)>; 2],
+    empty_line: Option<ShapedLine>,
+    samples: [Vec<(f64, f64)>; 3],
+
+    view: Viewport,
+    bucket: bool,
+    bins: Buckets,
+    y_labels: Vec<(f32, f32, ShapedLine)>,
+    x_labels: Vec<(f32, f32, ShapedLine)>,
+    bounds: Option<Bounds<Pixels>>,
+
+    source: Option<Arc<History>>,
+}
+
+const GAUGE: f32 = 8.;
+#[derive(Default, Clone, Copy)]
+struct LaneGeometry {
+    plot_bounds: Rect,
+    gauge_bounds: Rect,
+    y_domain: Domain,
+    time_domain: Domain,
+}
+impl LaneGeometry {
+    fn new(
+        r: Rect,
+        slot: usize,
+        count: usize,
+        bucket: bool,
+        wide_axis: bool,
+        y_domain: Domain,
+        time_domain: Domain,
+    ) -> Self {
+        let h = row_height(r.h, count);
+        let plot_bounds = if bucket {
+            Rect::new(r.x, r.y + slot as f32 * (h + GAP), r.w, h)
+        } else {
+            r
+        };
+        let gauge_bounds = Rect::new(
+            r.x - axis_width(wide_axis) - GAUGE,
+            plot_bounds.y,
+            GAUGE,
+            plot_bounds.h,
+        );
+        Self {
+            plot_bounds,
+            gauge_bounds,
+            y_domain,
+            time_domain,
+        }
+    }
+    fn y(&self, v: f64) -> f32 {
+        let (a, b) = self.y_domain;
+        sample_y(self.plot_bounds, (v - a) / (b - a).max(0.5) * 100.)
+    }
+    fn fill(&self, v: f64) -> Rect {
+        let g = self.gauge_bounds;
+        let y = self.y(v);
+        Rect::new(g.x, y, g.w, (g.y + g.h - y).max(0.))
+    }
+}
+fn axis_width(wide: bool) -> f32 {
+    if wide { 38. } else { 28. }
+}
+fn plot(area: Rect, bucket: bool, credit: bool, gauges: bool) -> Rect {
+    let left = axis_width(bucket && credit) + if bucket && gauges { GAUGE } else { 0. };
+    let right = if !bucket && credit {
+        axis_width(true)
+    } else {
+        0.
+    };
+    Rect::new(
+        area.x + left,
+        area.y,
+        (area.w - left - right).max(1.),
+        (area.h - AXIS - GAP).max(1.),
+    )
+}
+fn axis_label(v: f64, credit: bool) -> String {
+    if credit && v >= 1_000_000. {
+        format!("{:.1}M", v / 1_000_000.)
+    } else if credit && v >= 10_000. {
+        format!("{:.1}k", v / 1000.)
+    } else if credit && v < 100. && v.fract() != 0. {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.0}")
+    }
+}
+fn now_hairline(plot: Rect, domain: Domain, now: f64) -> Option<Rect> {
+    if !show_now(domain, now) {
+        return None;
+    }
+    let f = ((now - domain.0) / (domain.1 - domain.0)) as f32;
+    let left = (plot.w * f - 0.5).clamp(0., (plot.w - 1.).max(0.));
+    Some(Rect::new(plot.x + left, plot.y, 1., plot.h))
+}
+fn tick_edges(axis: Rect, y: f32) -> [Rect; 2] {
+    [axis.x, axis.x + axis.w - 3.].map(|x| {
+        Rect::new(
+            x,
+            (y - 0.5).clamp(axis.y, axis.y + (axis.h - 1.).max(0.)),
+            3.,
+            1.,
+        )
+    })
+}
+fn draw_tick(p: &mut Painter, axis: Rect, y: f32, line: &ShapedLine) {
+    for tick in tick_edges(axis, y) {
+        p.rect(tick, 0., 0x596272);
+    }
+    let center = y.clamp(axis.y + 6., axis.y + (axis.h - 6.).max(6.));
+    p.paint_line(
+        axis.x + (axis.w - f32::from(line.width)) * 0.5,
+        center - 8.5,
+        line,
+    );
+}
+pub(crate) fn pool_label(i: usize, name: &str) -> &str {
+    if name == ["Codex", "Gemini", "Claude"][i] {
+        ["龙娘", "哈基米", "大小姐"][i]
+    } else {
+        name
+    }
+}
+fn ticks(r: Rect) -> usize {
+    ((r.w / 120.) as usize).clamp(4, 8)
+}
+fn time(ts: f64, pattern: &str) -> String {
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|d| d.format(pattern).to_string())
+        .unwrap_or_default()
+}
+
+fn sample_y(r: Rect, v: f64) -> f32 {
+    r.y + r.h * (1. - v.clamp(0., 100.) as f32 / 100.)
+}
+
+fn nearest(samples: &[(f64, f64)], t: f64) -> Option<(f64, f64)> {
+    let idx = samples.partition_point(|s| s.0 < t);
+    samples[idx.saturating_sub(1)..(idx + 1).min(samples.len())]
+        .iter()
+        .copied()
+        .min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs()))
+}
+
+fn cached_line<'a>(
+    p: &Painter,
+    slot: &'a mut Option<(String, ShapedLine)>,
+    text: String,
+    color: u32,
+) -> &'a ShapedLine {
+    if slot.as_ref().is_none_or(|(old, _)| *old != text) {
+        let line = p.shape(text.clone(), color);
+        *slot = Some((text, line));
+    }
+    &slot.as_ref().unwrap().1
+}
+
+/// Per-pixel envelope decimation: collapses thousands of dense samples sharing a
+/// single horizontal pixel column into at most `[first, min, max, last]` points so
+/// GPU path tessellation stays < 1 ms at 200 Hz with zero visual spike loss.
+fn decimate_segment(grid: PixelGrid, pts: &[(f32, f32)], out: &mut Vec<(f32, f32)>) {
+    let mut i = 0;
+    while i < pts.len() {
+        let col = (pts[i].0 * grid.0).floor() as i32;
+        let first = pts[i];
+        let mut min_p = first;
+        let mut max_p = first;
+        let mut last = first;
+        i += 1;
+        while i < pts.len() && (pts[i].0 * grid.0).floor() as i32 == col {
+            let p = pts[i];
+            if p.1 < min_p.1 {
+                min_p = p;
+            }
+            if p.1 > max_p.1 {
+                max_p = p;
+            }
+            last = p;
+            i += 1;
+        }
+        let push_uniq = |buf: &mut Vec<(f32, f32)>, pt_v: (f32, f32)| {
+            if buf
+                .last()
+                .is_none_or(|&(lx, ly)| (lx - pt_v.0).abs() > 0.05 || (ly - pt_v.1).abs() > 0.05)
+            {
+                buf.push(pt_v);
+            }
+        };
+        push_uniq(out, first);
+        // Emit vertical extrema in chronological order (approx by x) to preserve crisp spikes.
+        if min_p.0 <= max_p.0 {
+            push_uniq(out, min_p);
+            push_uniq(out, max_p);
+        } else {
+            push_uniq(out, max_p);
+            push_uniq(out, min_p);
+        }
+        push_uniq(out, last);
+    }
+}
+
+fn stroke(grid: PixelGrid, points: &[(f32, f32)], width: f32) -> Option<gpui::Path> {
+    let mut reduced = Vec::new();
+    decimate_segment(grid, points, &mut reduced);
+    // A subpixel run can collapse to a single point at a cycle boundary.
+    // Extending it by one logical pixel draws a fictitious horizontal step.
+    if reduced.len() < 2 {
+        return None;
+    }
+    let width = grid.thickness(width);
+    let mut pen = PathBuilder::default().with_style(gpui::PathStyle::Stroke(gpui::StrokeOptions {
+        line_width: width,
+        line_cap: gpui::LineCap::Round,
+        line_join: gpui::LineJoin::Round,
+        ..Default::default()
+    }));
+    append_run(&mut pen, grid, &reduced, width);
+    pen.build().ok()
+}
+
+#[derive(Default)]
+struct LanePlot {
+    geometry: LaneGeometry,
+    credit: bool,
+    color: u32,
+    paths: Vec<(gpui::Path, u32)>,
+    dots: Vec<(f32, f32)>,
+}
+fn domain(values: impl Iterator<Item = f64>, credit: bool, zoom: bool) -> (f64, f64) {
+    let (lo, hi) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+        (a.min(v), b.max(v))
+    });
+    if !lo.is_finite() || (!credit && !zoom) {
+        return (0., 100.);
+    }
+    if credit {
+        let pad = if lo >= hi {
+            25f64.max(hi * 0.05)
+        } else {
+            10f64.max((hi - lo) * 0.16)
+        };
+        return (
+            if !zoom && lo < hi * 0.55 {
+                0.
+            } else {
+                (lo - pad).floor().max(0.)
+            },
+            (hi + pad).ceil(),
+        );
+    }
+    if lo >= hi {
+        return ((lo - 6.).floor().max(0.), (hi + 6.).ceil().min(100.));
+    }
+    let pad = 2f64.max((hi - lo) * 0.16);
+    (
+        ((lo - pad) / 2.).floor().max(0.) * 2.,
+        ((hi + pad) / 2.).ceil().min(50.) * 2.,
+    )
+}
+fn series_break(a: (f64, f64), b: (f64, f64), i: usize, credit: bool) -> bool {
+    let (dt, dv) = (b.0 - a.0, b.1 - a.1);
+    if credit {
+        return dt > 4500. || (dv * 100.).round() >= 5000.;
+    }
+    if (i == 0 && b.1 >= 99.5 && dv > 1.5) || (dv * 10000.).round() >= 50000. {
+        return true;
+    }
+    if i == 0 && (dt == 0. || dv == 0.) {
+        return false;
+    }
+    dt > 4500. || (dt < 120. && dv < -4.)
+}
+fn value_at(pts: &[(f64, f64)], t: f64, i: usize, credit: bool) -> Option<f64> {
+    let k = pts.partition_point(|v| v.0 <= t);
+    if k > 0 && k < pts.len() {
+        let (a, b) = (pts[k - 1], pts[k]);
+        if a.0 == t {
+            return Some(a.1);
+        }
+        if !series_break(a, b, i, credit) {
+            return Some(a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0));
+        }
+    }
+    nearest(pts, t)
+        .filter(|p| (p.0 - t).abs() <= 60.)
+        .map(|p| p.1)
+}
+fn append_run(pen: &mut PathBuilder, grid: PixelGrid, points: &[(f32, f32)], width: f32) {
+    pen.move_to(grid.stroke_point(points, 0, width));
+    for i in 1..points.len() {
+        pen.line_to(grid.stroke_point(points, i, width));
+    }
+}
+
+fn dashed(
+    grid: PixelGrid,
+    points: &[(f32, f32)],
+    width: f32,
+    dash: f32,
+    gap: f32,
+) -> Option<gpui::Path> {
+    if points.len() < 2 {
+        return None;
+    }
+    let width = grid.thickness(width);
+    let mut pen = PathBuilder::stroke(px(width))
+        .dash_array(&[px(grid.thickness(dash)), px(grid.thickness(gap))]);
+    append_run(&mut pen, grid, points, width);
+    pen.build().ok()
+}
+impl LanePlot {
+    fn curves(
+        &mut self,
+        grid: PixelGrid,
+        i: usize,
+        bins: Option<&Buckets>,
+        samples: &[(f64, f64)],
+        x: impl Fn(f64) -> f32,
+    ) {
+        let point = |(t, v)| (x(t), self.geometry.y(v));
+        let mut run = Vec::new();
+        let mut color = self.color;
+        let mut paths = Vec::new();
+        let mut dots = Vec::new();
+        let mut flush = |run: &mut Vec<_>, color: u32| {
+            if run.len() > 1
+                && let Some(path) = stroke(grid, run, if bins.is_some() { 2.2 } else { 2.1 })
+            {
+                paths.push((path, (color << 8) | 255))
+            }
+            run.clear()
+        };
+
+        let mut connected = false;
+        for (j, &pt) in samples.iter().enumerate() {
+            if let Some(&next) = samples.get(j + 1)
+                && !series_break(pt, next, i, self.credit)
+            {
+                let ink = bins.map_or(self.color, |b| b.segment_color(i, pt.0, next.0, self.color));
+                if ink != color {
+                    flush(&mut run, color);
+                    color = ink
+                }
+                if run.is_empty() {
+                    run.push(point(pt))
+                }
+                run.push(point(next));
+                connected = true;
+            } else {
+                flush(&mut run, color);
+                if !connected {
+                    dots.push(point(pt))
+                }
+                connected = false;
+            }
+        }
+        self.paths.extend(paths);
+        self.dots = dots;
+    }
+}
+struct BucketSpan {
+    left: f32,
+    width: f32,
+    shade: f32,
+}
+
+// Project the epoch grid once per lane. Rounding a normalized f32 fraction
+// before scaling can move nominal half-pixel edges to opposite sides of a tie.
+fn bucket_spans(
+    row: Rect,
+    (start, end): Domain,
+    first: f64,
+    step: f64,
+    now: f64,
+    scale: f32,
+) -> impl Fn(usize) -> Option<BucketSpan> {
+    let scale = f64::from(scale.max(1.));
+    let left = f64::from(row.x) * scale;
+    let rate = f64::from(row.w) * scale / (end - start);
+    let origin = left + (first - start) * rate;
+    let pitch = step * rate;
+    let right = left + (now.clamp(start, end) - start) * rate;
+    let edge = move |k: usize| (origin + k as f64 * pitch).clamp(left, right).round();
+    // React reserves 0.6 logical px above 2.4 px. Decide once for the
+    // whole grid so alternating 2/3-pixel spans never lose every other seam.
+    let gap = if pitch > 2.4 * scale {
+        (0.6 * scale).round()
+    } else {
+        0.
+    };
+    move |k| {
+        let x = edge(k);
+        let width = edge(k + 1) - x;
+        (width > 0.).then(|| BucketSpan {
+            left: (x / scale) as f32,
+            width: ((width - gap).max(1.) / scale) as f32,
+            // A one-pixel gap can disappear under downsampling. Darken the
+            // last filled pixel as well, without shrinking the colored bar.
+            shade: if gap == 1. && pitch >= 5. && width >= 3. {
+                (1. / scale) as f32
+            } else {
+                0.
+            },
+        })
+    }
+}
+
+const PINK: u32 = 0xf472b6;
+fn hatch(p: &mut Painter, r: Rect) {
+    p.area_alpha(r, 0., PINK, 0.13);
+    let mut pen = PathBuilder::stroke(px(p.grid().thickness(1.5)));
+    let mut dx = 0.;
+    while dx < r.w + 0.7 * r.h {
+        let y0 = ((dx - r.w) / 0.7).max(0.);
+        let y1 = (dx / 0.7).min(r.h);
+        if y1 > y0 {
+            pen.move_to(pt(r.x + dx - 0.7 * y0, r.y + y0));
+            pen.line_to(pt(r.x + dx - 0.7 * y1, r.y + y1))
+        }
+        dx += 7.32;
+    }
+    if let Ok(path) = pen.build() {
+        p.window.paint_path(path, rgba((PINK << 8) | 87))
+    }
+}
+impl Chart {
+    pub fn set_window(&mut self, window: &LaneWindow) {
+        if &self.window != window {
+            self.bounds = None;
+            self.window = window.clone();
+        }
+    }
+    pub fn contains_plot(&self, p: Point<Pixels>) -> bool {
+        self.window.bound().any(|i| {
+            let r = self.lanes[i].geometry.plot_bounds;
+            r.w > 0. && r.contains(p) && p.y < px(r.y + r.h)
+        })
+    }
+    pub fn gauges_visible(&self) -> bool {
+        self.gauges
+    }
+    pub fn set_gauges(&mut self, enabled: bool) {
+        if enabled != self.gauges {
+            self.bounds = None;
+            self.gauges = enabled;
+        }
+    }
+    pub fn signal(&mut self, live: &crate::ipc::Live) {
+        let c = &live.codex;
+        let s = series::Signals {
+            server: c.server_rem_int,
+            anchor: c.last_anchor_ts,
+            rev: c.state_rev,
+            credits: c.credits,
+            mode: c.credits_mode,
+            rem: [c.rem_pct, live.gemini.rem_pct, live.claude_agy.rem_pct],
+        };
+
+        self.signals = s;
+        self.forecast = std::array::from_fn(|i| {
+            let pool = [&live.codex, &live.gemini, &live.claude_agy][i];
+            let cr = i == 0 && crate::kpi::credits_mode(pool);
+            if cr {
+                Some((pool.credits?, crate::kpi::credit_rate(pool), true))
+            } else {
+                Some((
+                    pool.rem_pct?,
+                    pool.rate_sustained
+                        .or(pool.rate_6h)
+                        .or(pool.rate_1h)
+                        .or(pool.rate_live)
+                        .unwrap_or_default(),
+                    false,
+                ))
+            }
+        });
+    }
+    pub fn area(&self, area: Rect, bucket: bool) -> Rect {
+        plot(area, bucket, self.wide_axis, self.gauges)
+    }
+    pub fn hit_lane(&self, y: f32) -> usize {
+        self.window
+            .bound()
+            .find(|&i| {
+                let r = self.lanes[i].geometry.plot_bounds;
+                y <= r.y + r.h
+            })
+            .unwrap_or_else(|| self.window.bound().next_back().unwrap_or(0))
+    }
+    fn prepare_lanes(&mut self, r: Rect, now: f64, credit: bool) {
+        let mut steps = if credit || !self.window.bound().any(|i| i == 0) {
+            vec![]
+        } else {
+            self.clean.build_codex_step_points(
+                self.domains[0],
+                now,
+                self.signals,
+                self.view.axis.is_reset(),
+            )
+        };
+        let shared = domain(
+            self.window
+                .bound()
+                .filter(|&i| i != 0 || !credit)
+                .flat_map(|i| &self.samples[i])
+                .chain(&steps)
+                .map(|p| p.1),
+            false,
+            self.options.auto_zoom,
+        );
+        for (slot, _, source) in self.window.slots() {
+            let Some(i) = source else {
+                continue;
+            };
+            let base = COLORS[i];
+            let (start, end) = self.domains[i];
+            let x = |t: f64| r.x + r.w * ((t - start) / (end - start)) as f32;
+            let cr = i == 0 && credit;
+            let color = if cr { 0xf59e0b } else { base };
+            let samples = &self.samples[i];
+            let reference = if i == 0 && !cr {
+                std::mem::take(&mut steps)
+            } else if i == 1 && self.options.show_5h {
+                series::slice(&self.clean.five, (start, end), now, None, false, None, true)
+            } else {
+                vec![]
+            };
+            let forecast = self.forecast[i]
+                .and_then(|(v, rate, c)| {
+                    let current = if i == 0 && !self.clean.fresh(self.signals, cr) {
+                        samples.last()?.1
+                    } else {
+                        v
+                    };
+                    Some((current, rate, c))
+                })
+                .filter(|&(_, rate, c)| {
+                    c == cr && show_now((start, end), now) && rate > if cr { 0.05 } else { 0.005 }
+                })
+                .map(|(value, rate, _)| {
+                    (
+                        value,
+                        (value - rate * (end - now) / 3600.).max(0.),
+                        now + value.max(0.) / rate * 3600.,
+                    )
+                });
+            let extra = forecast
+                .filter(|_| cr)
+                .into_iter()
+                .flat_map(|(a, b, _)| [a, b]);
+            let dom = domain(
+                samples
+                    .iter()
+                    .chain(reference.iter().filter(|_| i == 0))
+                    .map(|p| p.1)
+                    .chain(extra),
+                cr,
+                self.options.auto_zoom,
+            );
+            let mut plot = LanePlot {
+                geometry: LaneGeometry::new(
+                    r,
+                    slot,
+                    self.window.visible().len(),
+                    self.bucket,
+                    self.wide_axis,
+                    if !self.bucket && !cr { shared } else { dom },
+                    (start, end),
+                ),
+                color,
+                credit: cr,
+                ..Default::default()
+            };
+            let y = |v| plot.geometry.y(v);
+            let mut refs = Vec::new();
+            let mut pts = Vec::new();
+            let mut prev = None;
+            let (dash, gap, five_width) = if self.bucket {
+                (3.5, 2.5, 1.25)
+            } else {
+                (4., 3., 1.3)
+            };
+            for (t, v) in reference {
+                if let Some((last_t, last_v)) = prev {
+                    if i == 0 {
+                        pts.push((x(t), y(last_v)))
+                    } else if series_break((last_t, last_v), (t, v), i, false) {
+                        if let Some(path) = dashed(self.pixel_grid, &pts, five_width, dash, gap) {
+                            refs.push((path, 0x7ce5ba8c))
+                        }
+                        pts.clear()
+                    }
+                }
+                pts.push((x(t), y(v)));
+                prev = Some((t, v));
+            }
+            if pts.len() > 1
+                && let Some(path) = dashed(
+                    self.pixel_grid,
+                    &pts,
+                    if i == 0 { 1.15 } else { five_width },
+                    dash,
+                    gap,
+                )
+            {
+                refs.push((path, if i == 0 { 0x7fc3ec52 } else { 0x7ce5ba8c }))
+            }
+
+            if let Some((a, b, zero)) = forecast {
+                let mut forecast_pts = vec![(x(now), y(a))];
+                if zero > now && zero < end {
+                    forecast_pts.push((x(zero), y(0.)))
+                }
+                forecast_pts.push((x(end), y(b)));
+                if let Some(path) = dashed(self.pixel_grid, &forecast_pts, 1.5, 5., 3.5) {
+                    refs.push((path, (color << 8) | 140))
+                }
+            }
+            plot.paths = refs;
+            plot.curves(
+                self.pixel_grid,
+                i,
+                self.bucket.then_some(&self.bins),
+                samples,
+                x,
+            );
+            self.lanes[i] = plot;
+        }
+    }
+
+    fn geometry(&mut self, history: &History, area: Rect) -> Rect {
+        let v = self.view;
+        let domains = self.domains;
+        let bucket = self.bucket;
+        let now = v.now(history);
+        let live = self.signals;
+        self.samples = std::array::from_fn(|i| {
+            let mut src = self.clean.pools[i].as_slice();
+            if i == 0 && v.axis.is_reset() {
+                src = series::cycle_samples(src, domains[i].0);
+            }
+            series::slice(
+                src,
+                domains[i],
+                now,
+                live.rem[i],
+                i == 0,
+                live.anchor,
+                i != 0 || self.clean.fresh(live, false),
+            )
+        });
+        let crs = series::credits_window(
+            &self.clean.credits,
+            domains[0],
+            now,
+            live.credits.or(history.codex_credits),
+            self.clean.fresh(live, true),
+        );
+        let mode = live
+            .mode
+            .filter(|_| self.clean.fresh(live, false))
+            .or(history.codex_credits_mode)
+            .filter(|_| domains[0].0 <= now && now <= domains[0].1);
+        let credit = mode.map_or_else(
+            || {
+                !self.samples[0].is_empty()
+                    && self.samples[0].iter().all(|p| crate::kpi::exhausted(p.1))
+                    && crs.iter().any(|p| p.1 > 0.)
+            },
+            |on| on && !crs.is_empty(),
+        );
+        if credit {
+            self.samples[0] = crs
+        }
+        let credit = credit && self.window.bound().any(|i| i == 0);
+        if !credit {
+            self.lanes[0].credit = false;
+        }
+        // Reserve a wider column only if the padded credit scale can reach four digits.
+        self.wide_axis = credit
+            && (!bucket
+                || self.samples[0].iter().any(|(_, v)| *v >= 850.)
+                || self.forecast[0].is_some_and(|(v, _, cr)| cr && v >= 850.));
+        let r = self.area(area, bucket);
+        if bucket {
+            self.bins = Buckets::aggregate(history, domains, self.options.density);
+        }
+        self.prepare_lanes(r, now, credit);
+        r
+    }
+    fn prepare(
+        &mut self,
+        p: &Painter,
+        b: Bounds<Pixels>,
+        history: &Arc<History>,
+        v: Viewport,
+        bucket: bool,
+    ) -> Rect {
+        let changed = self
+            .source
+            .as_ref()
+            .is_none_or(|h| !Arc::ptr_eq(h, history));
+        let domains = v.domains(history);
+        if !changed
+            && self.pixel_grid == p.grid()
+            && self.options == self.prepared_options
+            && self.forecast == self.prepared_forecast
+            && self.signals == self.prepared_signals
+            && self.bounds == Some(b)
+            && self.domains == domains
+            && self.view.axis == v.axis
+            && self.view.clock == v.clock
+            && self.bucket == bucket
+        {
+            return self.area(b.into(), bucket);
+        }
+        if changed {
+            self.clean = series::Clean::new(history);
+            self.source = Some(history.clone());
+        }
+        if changed || self.signals != self.prepared_signals {
+            self.clean.reconcile(history, self.signals);
+        }
+        self.pixel_grid = p.grid();
+        self.bounds = Some(b);
+        self.prepared_options = self.options;
+        self.prepared_signals = self.signals;
+        self.prepared_forecast = self.forecast;
+        self.view = v;
+        self.bucket = bucket;
+        self.domains = domains;
+        let r = self.geometry(history, b.into());
+        let credit = self.lanes[0].credit;
+        self.y_labels.clear();
+        self.x_labels.clear();
+        if !bucket {
+            for i in 0..=4 {
+                let f = i as f64 / 4.;
+                let y = r.y + r.h * (1. - f as f32);
+                for cr in [false, true] {
+                    if cr && !credit {
+                        continue;
+                    }
+                    let (lo, hi) = if cr {
+                        self.lanes[0].geometry.y_domain
+                    } else {
+                        self.window
+                            .bound()
+                            .find(|&i| !self.lanes[i].credit)
+                            .map_or((0., 100.), |i| self.lanes[i].geometry.y_domain)
+                    };
+                    let label = p.shape_size(
+                        axis_label(lo + (hi - lo) * f, cr),
+                        if cr { ACCENT } else { MUTED },
+                        10.,
+                    );
+                    self.y_labels.push((
+                        if cr {
+                            r.x + r.w
+                        } else {
+                            r.x - axis_width(false)
+                        },
+                        y,
+                        label,
+                    ));
+                }
+            }
+        }
+        // Both reset modes span one week. The card supplies each absolute interval.
+        let count = ticks(r);
+        let (start, end) = domains[self.window.bound().next().unwrap_or(0)];
+        for k in 0..=count {
+            let f = k as f64 / count as f64;
+            let label = if v.axis.is_reset() {
+                countdown(viewport::WEEK * (1. - f))
+            } else {
+                time(
+                    start + (end - start) * f,
+                    if end - start > 108000. {
+                        "%-m/%-d %H:%M"
+                    } else {
+                        "%H:%M"
+                    },
+                )
+            };
+            let line = p.shape_size(label, 0x8c96a8, 10.);
+            let w = f32::from(line.width);
+            let x = r.x + r.w * f as f32
+                - if k == 0 {
+                    0.
+                } else if k == count {
+                    w
+                } else {
+                    w / 2.
+                };
+            if self.gauges || x >= f32::from(b.origin.x) + crate::lanes::CARD_WIDTH {
+                self.x_labels
+                    .push((x, r.y + r.h + GAP + (AXIS - 17.) / 2., line));
+            }
+        }
+        if bucket {
+            self.grids = self.lanes.each_ref().map(|lane| {
+                let row = lane.geometry.plot_bounds;
+                let pixels = self.pixel_grid;
+                let width = pixels.thickness(1.);
+                let mut grid = PathBuilder::stroke(px(width))
+                    .dash_array(&[px(pixels.thickness(2.)), px(pixels.thickness(3.))]);
+                let left = pixels.edge(row.x);
+                let right = pixels.edge(row.x + row.w);
+                if right - width / 2. < left + width / 2. {
+                    return None;
+                }
+                for k in 0..=count {
+                    let x = r.x + r.w * k as f32 / count as f32;
+                    let x = pixels
+                        .center(x, width)
+                        .clamp(left + width / 2., right - width / 2.);
+                    grid.move_to(pt(x, pixels.edge(row.y)));
+                    grid.line_to(pt(x, pixels.edge(row.y + row.h)));
+                }
+                grid.build().ok()
+            });
+        }
+        r
+    }
+    fn paint_lanes(&self, p: &mut Painter, r: Rect, now: f64) {
+        let right = r.x + r.w;
+        for i in self.window.bound() {
+            let plot = &self.lanes[i];
+            let geometry = plot.geometry;
+            let row = geometry.plot_bounds;
+            let (start, end) = geometry.time_domain;
+            if self.gauges {
+                let g = geometry.gauge_bounds;
+                p.rect(g, 2., CONTROL);
+                // Never put a live credit balance on a historical percentage axis.
+                if let Some((v, _, _)) =
+                    self.forecast[i].filter(|(v, _, cr)| v.is_finite() && *cr == plot.credit)
+                {
+                    let fill = geometry.fill(v);
+                    if fill.h > 0. {
+                        p.rect(fill, 1., plot.color);
+                    }
+                    if v < geometry.y_domain.0 || v > geometry.y_domain.1 {
+                        let marker = p.shape_size(
+                            if v < geometry.y_domain.0 {
+                                "▼"
+                            } else {
+                                "▲"
+                            },
+                            ACCENT,
+                            9.,
+                        );
+                        p.paint_line(g.x, fill.y - 8., &marker);
+                    }
+                }
+            }
+            let x = |t: f64| r.x + r.w * ((t - start) / (end - start)).clamp(0., 1.) as f32;
+            let xn = x(now);
+            let data = &self.bins.lanes[i];
+            p.area_alpha(row, 0., 0x0f1218, 1.);
+            if end > now + 60. {
+                p.area_alpha(Rect::new(xn, row.y, right - xn, row.h), 0., 0xffffff, 0.025)
+            }
+            let span = bucket_spans(
+                row,
+                (start, end),
+                data.start,
+                self.bins.step,
+                now,
+                p.window.scale_factor(),
+            );
+            for (k, b) in data.bars.iter().enumerate() {
+                if b.calls == 0 && b.unlinked_bp <= 0. {
+                    continue;
+                }
+                let Some(BucketSpan {
+                    left,
+                    width: w,
+                    shade,
+                }) = span(k)
+                else {
+                    continue;
+                };
+                let unlinked = row.h * b.unlinked_fraction() as f32;
+                if unlinked > 0. {
+                    hatch(p, Rect::new(left, row.y, w, unlinked))
+                }
+                let mut bottom = row.y + row.h;
+                for (id, f) in b.partitions() {
+                    let h = row.h * f as f32;
+                    bottom -= h;
+                    p.area_alpha(Rect::new(left, bottom, w, h), 0., data.families[id].1, 0.30);
+                }
+                if shade > 0. {
+                    p.rect_alpha(
+                        Rect::new(left + w - shade, row.y, shade, row.h),
+                        0.,
+                        0x0f1218,
+                        0.5,
+                    );
+                }
+            }
+            for f in [0., 0.5, 1.] {
+                let v = plot.geometry.y_domain.0
+                    + (plot.geometry.y_domain.1 - plot.geometry.y_domain.0) * f;
+                let y = plot.geometry.y(v);
+                // Two offset hairlines alternated between overlap and separation.
+                // Combine their opacity into one stable axis stroke.
+                let alpha = if f == 0.5 {
+                    0.05
+                } else {
+                    1. - (1. - 0.08) * (1. - 0.05)
+                };
+                p.rect_alpha(Rect::new(r.x, y - 0.5, r.w, 1.), 0., 0xffffff, alpha);
+                let text = axis_label(v, plot.credit);
+                let size = if text.len() > 3 && !self.wide_axis {
+                    9.
+                } else {
+                    10.
+                };
+                let line = p.shape_size(text, if plot.credit { ACCENT } else { 0x8c96a8 }, size);
+                let width = axis_width(self.wide_axis);
+                draw_tick(p, Rect::new(row.x - width, row.y, width, row.h), y, &line);
+            }
+            let mask = gpui::ContentMask {
+                bounds: Bounds::new(pt(r.x, row.y), size(px(row.w), px(row.h))),
+            };
+            p.window.with_content_mask(Some(mask), |window| {
+                if let Some(grid) = &self.grids[i] {
+                    window.paint_path(grid.clone(), rgba(0xffffff0a))
+                }
+                for (path, c) in &plot.paths {
+                    window.paint_path(path.clone(), rgba(*c))
+                }
+            });
+            for &(x, y) in &plot.dots {
+                let y = y.clamp(row.y + 3., row.y + row.h.max(6.) - 3.);
+                p.rect(Rect::new(x - 1.5, y - 1., 3., 2.), 0., plot.color)
+            }
+            if let Some(line) = now_hairline(row, geometry.time_domain, now) {
+                p.rect_alpha(line, 0., 0xea580c, 0.85);
+            }
+        }
+    }
+    pub fn paint(
+        &mut self,
+        p: &mut Painter,
+        b: Bounds<Pixels>,
+        history: &Arc<History>,
+        names: &[String; 3],
+        wand: &HoverWand,
+        v: Viewport,
+        bucket: bool,
+        show_probe: bool,
+        inside: bool,
+    ) {
+        let r = self.prepare(p, b, history, v, bucket);
+        if bucket {
+            self.paint_lanes(p, r, v.now(history))
+        } else {
+            if v.axis == AxisMode::TimeAlign
+                && let Some(line) = now_hairline(r, v.range(history), v.now(history))
+            {
+                p.rect_alpha(
+                    Rect::new(line.x, r.y, r.x + r.w - line.x, r.h),
+                    0.,
+                    ACCENT,
+                    0.04,
+                );
+                p.rect_alpha(line, 0., 0xea580c, 0.85);
+            }
+            let divisions = 4;
+            for i in 0..=divisions {
+                let y = r.y + r.h * i as f32 / divisions as f32;
+                p.rect_alpha(Rect::new(r.x, y, r.w, 1.), 0., 0xffffff, 0.055);
+            }
+            for (lx, ly, line) in &self.y_labels {
+                draw_tick(
+                    p,
+                    Rect::new(*lx, r.y, axis_width(*lx > r.x), r.h),
+                    *ly,
+                    line,
+                );
+            }
+            for i in 0..=ticks(r) {
+                let x = r.x + r.w * i as f32 / ticks(r) as f32;
+                p.rect_alpha(Rect::new(x, r.y, 1., r.h), 0., 0xffffff, 0.035);
+            }
+            for i in self.window.bound().rev() {
+                let lane = &self.lanes[i];
+                for (path, c) in &lane.paths {
+                    p.window.paint_path(path.clone(), rgba(*c));
+                }
+                for &(x, y) in &lane.dots {
+                    p.rect(Rect::new(x - 1.5, y - 1., 3., 2.), 0., lane.color)
+                }
+            }
+        }
+        for (lx, ly, line) in &self.x_labels {
+            p.paint_line(*lx, *ly, line)
+        }
+        let slots = self.window.bound().take(if bucket {
+            self.window.visible().len()
+        } else {
+            1
+        });
+        for i in slots.clone() {
+            let r = self.lanes[i].geometry.plot_bounds;
+            let xpos = |f: f64| r.x + r.w * ((f - v.view_start) / v.span()).clamp(0., 1.) as f32;
+            if let Some((a, b)) = v.selection {
+                let l = xpos(a);
+                let right = xpos(b);
+                p.rect_alpha(Rect::new(l, r.y, right - l, r.h), 0., ACCENT, 0.16);
+                for x in [l, right] {
+                    p.rect(Rect::new(x, r.y, 1., r.h), 0., ACCENT);
+                }
+            }
+        }
+        if self.window.bound().all(|i| {
+            self.samples[i].is_empty()
+                && (!bucket || {
+                    let l = &self.bins.lanes[i];
+                    l.calls == 0 && !l.unlinked
+                })
+        }) {
+            p.rect(
+                Rect::new(r.x + r.w / 2. - 86., r.y + r.h / 2. - 17., 172., 34.),
+                7.,
+                PANEL,
+            );
+            let line = self
+                .empty_line
+                .get_or_insert_with(|| p.shape("暂无可绘制的配额记录", MUTED));
+            p.paint_line(r.x + r.w / 2. - 66., r.y + r.h / 2. - 9., line);
+        }
+        if !hover_visible(wand.hovered, inside, wand.appear_alpha) || !wand.activated {
+            return;
+        }
+        if wand.style == WandStyle::MagneticDetent {
+            for k in 0..=24 {
+                let notch = r.x + r.w * (k as f32 / 24.);
+                if wand.detent_x == Some(notch) {
+                    p.rect(Rect::new(notch - 1., r.y, 2., 9.), 1., TEXT);
+                } else {
+                    p.rect(Rect::new(notch - 0.5, r.y, 1., 5.), 0., LINE_STRONG);
+                }
+            }
+        }
+        let x = wand.vis_x;
+        let alpha = wand.appear_alpha * wand.presence_alpha;
+        let color = ACCENT;
+        let glow = wand.speed_glow();
+        let y = wand.vis_y;
+        let (raw, _) = wand.raw_target();
+        let dist = (raw - x).abs();
+        let flash = wand.impact_flash * alpha;
+        let juicy = wand.style == WandStyle::JuicyTrail;
+        let fraction = ((x - r.x) / r.w).clamp(0., 1.) as f64;
+        let mut times = self.domains.map(|(a, b)| a + fraction * (b - a));
+        let t = times[self.hit_lane(y)];
+        if v.axis == AxisMode::ResetSplit {
+            times = [t; 3];
+        }
+        let positions: [f32; 3] = std::array::from_fn(|i| {
+            let (a, b) = self.domains[i];
+            r.x + r.w * ((times[i] - a) / (b - a)) as f32
+        });
+        for i in slots {
+            let r = self.lanes[i].geometry.plot_bounds;
+            let x = positions[i];
+            if x < r.x || x > r.x + r.w {
+                continue;
+            }
+            if y >= r.y && y <= r.y + r.h {
+                p.rect_alpha(
+                    Rect::new(r.x, y - 0.5, r.w, 1.),
+                    0.,
+                    DIM,
+                    wand.hline_alpha * wand.appear_alpha,
+                );
+            }
+            if juicy {
+                for (i, &(tx, weight)) in wand.trail[..wand.trail_len].iter().enumerate().rev() {
+                    let taper = 1. - i as f32 / 6.;
+                    let w = 1. + 3. * taper;
+                    p.rect_alpha(
+                        Rect::new(tx - w / 2., r.y, w, r.h),
+                        1.,
+                        color,
+                        alpha * 0.34 * weight * taper.powi(2),
+                    );
+                }
+            }
+            let core = match wand.style {
+                WandStyle::DualReticle => 2.25,
+                _ => 1.5,
+            };
+            // Speed changes the halo and flash, never the solid hairline.
+            let grid = p.grid();
+            let width = core + 2. + 4. * glow;
+            let core = grid.thickness(core);
+            let x = grid.center(x, core);
+            p.rect_alpha(
+                Rect::new(x - width / 2., r.y, width, r.h),
+                1.,
+                color,
+                alpha * (0.08 + 0.16 * glow),
+            );
+            p.rect_alpha(Rect::new(x - core / 2., r.y, core, r.h), 0., color, alpha);
+            p.rect_alpha(
+                Rect::new(x - 0.75, r.y, 1.5, r.h),
+                0.,
+                TEXT,
+                flash.max(if juicy { alpha * glow * 0.8 } else { 0. }),
+            );
+            for edge in [r.y, r.y + r.h] {
+                if wand.detent_x.is_some() {
+                    p.rect_alpha(
+                        Rect::new(x - 8., edge - 3., 16., 6.),
+                        3.,
+                        TEXT,
+                        alpha * 0.25,
+                    );
+                    p.rect_alpha(Rect::new(x - 5., edge - 1.5, 10., 3.), 1.5, TEXT, alpha);
+                } else {
+                    p.rect_alpha(Rect::new(x - 3., edge - 1., 6., 2.), 1., color, alpha);
+                }
+            }
+        }
+        // The window overlay owns the pointer reticle. Keep data guides.
+        if wand.hovered && !self.custom_cursor {
+            match wand.style {
+                WandStyle::DirectPrecision => {
+                    for sign in [-1., 1.] {
+                        p.rect_alpha(
+                            Rect::new(x + sign * 6. - 3., y - 0.5, 6., 1.),
+                            0.,
+                            TEXT,
+                            alpha,
+                        );
+                        p.rect_alpha(
+                            Rect::new(x - 0.5, y + sign * 6. - 3., 1., 6.),
+                            0.,
+                            TEXT,
+                            alpha,
+                        );
+                    }
+                }
+                WandStyle::DualReticle => {
+                    let ink = if wand.locked { TEXT } else { ACCENT };
+                    if dist > 2.5 {
+                        p.rect_alpha(
+                            Rect::new(raw.min(x), y - 0.5, dist, 1.),
+                            0.,
+                            ink,
+                            alpha * 0.5,
+                        );
+                    }
+
+                    for edge in [r.y, r.y + r.h - 6.] {
+                        p.rect_alpha(Rect::new(raw - 1., edge, 2., 6.), 1., ink, alpha);
+                    }
+                }
+                WandStyle::PulledString if dist > 2. => {
+                    let tension = if dist >= STRING_RADIUS - 1.5 {
+                        0.9
+                    } else {
+                        0.4
+                    };
+                    p.rect_alpha(
+                        Rect::new(x.min(raw), y - 0.75, dist, 1.5),
+                        0.,
+                        color,
+                        alpha * tension,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !bucket && history.series.is_empty() {
+            return;
+        }
+
+        let tip_time = if v.axis == AxisMode::ResetAlign {
+            countdown(viewport::WEEK * (1. - fraction))
+        } else {
+            time(t, "%m/%d  %H:%M:%S")
+        };
+        if bucket {
+            let mut lines = vec![p.shape_size(tip_time, TEXT, 11.)];
+            for j in self.window.bound() {
+                let plot = &self.lanes[j];
+                let x = positions[j];
+                if x < r.x || x > r.x + r.w {
+                    continue;
+                }
+                let t = times[j];
+                let idx = self.bins.index(j, t);
+                let data = &self.bins.lanes[j];
+                let bar = &data.bars[idx];
+                let val = value_at(&self.samples[j], t, j, plot.credit);
+                let value = val.map_or("—".into(), |v| {
+                    format!("{v:.2}{}", if plot.credit { " cr" } else { "%" })
+                });
+                lines.push(p.styled(
+                    format!(
+                        "{}  {value}  · {}次  {}",
+                        names[j].as_str(),
+                        bar.calls,
+                        if !v.axis.is_reset() {
+                            String::new()
+                        } else {
+                            time(t, "%-m/%-d %H:%M")
+                        }
+                    ),
+                    plot.color,
+                    11.,
+                    600.,
+                    1.,
+                ));
+                for chunk in bar.counts.chunks(3) {
+                    let detail = chunk
+                        .iter()
+                        .map(|&(k, n)| format!("{} {n}", data.families[k].0))
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    lines.push(p.shape_size(detail, 0xb6c0d0, 10.));
+                }
+                if bar.unlinked_bp > 0. {
+                    lines.push(p.shape_size(format!("未关联 {:.2} bp", bar.unlinked_bp), PINK, 10.))
+                }
+            }
+            let w = lines
+                .iter()
+                .map(|l| f32::from(l.width))
+                .fold(170., f32::max)
+                + 20.;
+            let line_height = ((r.h - 12.) / lines.len() as f32).clamp(12., 16.);
+            let h = lines.len() as f32 * line_height + 12.;
+            let (tx, ty) = wand.card_position(r, w, h);
+            p.rect_alpha(Rect::new(tx, ty, w, h), 8., PANEL, wand.appear_alpha);
+            for (k, l) in lines.iter().enumerate() {
+                p.paint_line(tx + 10., ty + 5. + line_height * k as f32, l)
+            }
+            return;
+        }
+        let values: [Option<f64>; 3] =
+            std::array::from_fn(|i| value_at(&self.samples[i], times[i], i, self.lanes[i].credit));
+        let credit = values[0].filter(|_| self.lanes[0].credit).map(|v| (t, v));
+        let (tx, ty) = wand.card_position(r, 190., 106.);
+        let a = wand.appear_alpha;
+        p.rect_alpha(Rect::new(tx, ty, 190., 106.), 8., LINE_STRONG, a);
+        p.rect_alpha(Rect::new(tx + 1., ty + 1., 188., 104.), 7., PANEL, a);
+        if self
+            .pool_name_lines
+            .as_ref()
+            .is_none_or(|(old, _)| old != names)
+        {
+            let lines = std::array::from_fn(|i| {
+                p.shape(names[i].as_str().chars().take(8).collect::<String>(), TEXT)
+            });
+            self.pool_name_lines = Some((names.clone(), lines));
+        }
+        let labels = &self.pool_name_lines.as_ref().unwrap().1;
+        let line = cached_line(p, &mut self.tip_time_cache, tip_time, TEXT);
+        p.paint_line(tx + 12., ty + 7., line);
+        for (slot, _, source) in self.window.slots() {
+            let Some(i) = source else {
+                continue;
+            };
+            let v = values[i];
+            let row = ty + 30. + slot as f32 * 23.;
+            p.rect_alpha(
+                Rect::new(tx + 12., row + 5., 6., 6.),
+                1.,
+                self.lanes[i].color,
+                a,
+            );
+            p.paint_line(tx + 26., row, &labels[i]);
+            let readout = if i == 0
+                && let Some((_, credits)) = credit
+            {
+                format!("{credits:.1} cr")
+            } else {
+                v.map_or("—".to_owned(), |n| format!("{n:.2}%"))
+            };
+            let line = cached_line(p, &mut self.tip_val_cache[i], readout, self.lanes[i].color);
+            p.paint_line(tx + 114., row, line);
+        }
+        if show_probe && wand.hovered {
+            let (raw_x, raw_y) = wand.raw_target();
+            let win_pos = p.window.mouse_position();
+            let win_x: f32 = win_pos.x.into();
+
+            let (obs_x, obs_vx, ema_ms) = wand.observer_state();
+            // Yellow hairline: GPUI window.mouse_position() at exact paint time
+            if (r.x..=r.x + r.w).contains(&win_x) {
+                p.rect_alpha(Rect::new(win_x - 0.5, r.y, 1., r.h), 0., ACCENT, 0.75);
+            }
+            // Red hairline: raw target_x received by HoverWand (zero smoothing)
+            p.rect_alpha(Rect::new(raw_x - 0.75, r.y, 1.5, r.h), 0., 0xff4d6d, 0.92);
+            p.rect_alpha(
+                Rect::new(raw_x - 6., raw_y - 0.75, 12., 1.5),
+                0.,
+                0xff4d6d,
+                0.92,
+            );
+
+            // Green top/bottom tick: Type-3 observer mouse.x
+            let ox = obs_x.clamp(r.x, r.x + r.w);
+            p.rect_alpha(Rect::new(ox - 1., r.y, 2., 12.), 0., 0x3dd598, 0.95);
+            p.rect_alpha(
+                Rect::new(ox - 1., r.y + r.h - 12., 2., 12.),
+                0.,
+                0x3dd598,
+                0.95,
+            );
+            // Compact test-only live readout at top-left of plot
+            let bx = r.x + 10.;
+            let by = r.y + 8.;
+            p.rect_alpha(Rect::new(bx, by, 420., 44.), 6., BG, 0.86);
+            p.rect_alpha(Rect::new(bx, by, 420., 1.), 0., LINE_STRONG, 0.9);
+            let l1 = format!(
+                "TEST  红RAW:{raw_x:6.1}  黄WIN:{win_x:6.1}  蓝WAND:{:6.1}  Δ(蓝-红):{:+6.1}px",
+                wand.vis_x,
+                wand.vis_x - raw_x,
+            );
+            let l2 = format!(
+                "      Δ(红-黄):{:+5.1}px   绿OBS:{obs_x:6.1}   v:{obs_vx:+7.0}px/s   dt_in:{ema_ms:4.1}ms",
+                raw_x - win_x,
+            );
+            let s1 = cached_line(p, &mut self.probe_cache[0], l1, TEXT);
+            p.paint_line(bx + 10., by + 4., s1);
+            let s2 = cached_line(p, &mut self.probe_cache[1], l2, MUTED);
+            p.paint_line(bx + 10., by + 22., s2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::{LaneGeometry, Rect, bucket_spans, domain, nearest, plot, value_at};
+
+    #[test]
+    fn bucket_pixel_snapping_never_fuses_adjacent_bars() {
+        for count in [168, 144, 210] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let span = bucket_spans(
+                    Rect::new(46., 0., 1150., 100.),
+                    (0., count as f64),
+                    0.,
+                    1.,
+                    count as f64,
+                    scale,
+                );
+                let mut previous_end = None;
+                let mut min_width = f32::INFINITY;
+                let mut max_width = 0.0_f32;
+                for i in 0..count {
+                    let bar = span(i).unwrap();
+                    let (left, w) = (bar.left, bar.width);
+                    let px0 = (left * scale).round();
+                    let draw_pw = (w * scale).round();
+                    if let Some(end) = previous_end {
+                        assert_eq!(px0 - end, 1.0, "count={count} scale={scale} i={i}");
+                    }
+                    previous_end = Some(px0 + draw_pw);
+                    min_width = min_width.min(draw_pw);
+                    max_width = max_width.max(draw_pw);
+                }
+                assert!(max_width - min_width <= 1.0, "count={count} scale={scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn reset_align_ultra_uses_uniform_device_grid_with_partial_edges() {
+        for (scale, offset) in [(1., 450.), (1.25, 0.), (1.5, 300.), (2., 225.)] {
+            let start = 1_800_000_000. + offset;
+            let domain = (start, start + super::viewport::WEEK);
+            let events: Vec<_> = (1..168)
+                .map(|i| {
+                    serde_json::json!({
+                        "pool": "codex", "model": "gpt-5",
+                        "t": start + i as f64 * 3600. + (i % 3) as f64 * 600.
+                    })
+                })
+                .collect();
+            let history =
+                serde_json::from_value(serde_json::json!({"bucket_events": events})).unwrap();
+            let bins =
+                super::Buckets::aggregate(&history, [domain; 3], super::BucketDensity::Ultra);
+            let lane = &bins.lanes[0];
+            assert_eq!(bins.step, 3600.);
+            assert_eq!(lane.start, start - offset);
+            for width in [420., 672., 1150.] {
+                let span = bucket_spans(
+                    Rect::new(46., 0., width, 100.),
+                    domain,
+                    lane.start,
+                    bins.step,
+                    domain.1,
+                    scale,
+                );
+                let mut prev = None;
+                let mut widths = Vec::new();
+                for k in 1..168 {
+                    assert_eq!(lane.bars[k].calls, 1);
+                    let bar = span(k).unwrap();
+                    let l = (bar.left * scale).round() as i32;
+                    let r = ((bar.left + bar.width) * scale).round() as i32;
+                    if let Some(p) = prev {
+                        assert_eq!(l - p, 1);
+                    }
+                    prev = Some(r);
+                    widths.push(r - l);
+                }
+                assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_origin_and_resampling_keep_hour_boundaries_visible() {
+        // Live cycle start 07:23:19. Use a fractional canvas origin and
+        // 5/8 nearest-neighbor preview to exercise loss of isolated pixels.
+        let start = 1_798_500_199.;
+        let span = bucket_spans(
+            Rect::new(77.75, 0., 1313., 100.),
+            (start, start + super::viewport::WEEK),
+            start - 1399.,
+            3600.,
+            start + 35501.,
+            1.25,
+        );
+        // GPUI snaps both bounds half toward zero, after adding the width.
+        let snap = |x: f32| (x * 1.25 - 0.5).ceil() as i32;
+        let visible = |lo, hi| {
+            (0..160).any(|i| {
+                let source = (2 * i + 1) * 4 / 5;
+                lo <= source && source < hi
+            })
+        };
+        let mut gaps_only = Vec::new();
+        for k in 0..10 {
+            let bar = span(k).unwrap();
+            let right = snap(bar.left + bar.width);
+            let next = snap(span(k + 1).unwrap().left);
+            assert_eq!(next - right, 1);
+            gaps_only.push(visible(right, next));
+            assert!(visible(snap(bar.left + bar.width - bar.shade), next));
+        }
+        assert_eq!(
+            gaps_only,
+            [
+                false, true, true, false, true, true, false, false, true, false
+            ]
+        );
+    }
+
+    #[test]
+    fn collapsed_run_does_not_draw_a_horizontal_sliver() {
+        assert!(
+            super::stroke(
+                super::PixelGrid::default(),
+                &[(46., 0.), (46.01, 0.01)],
+                2.2
+            )
+            .is_none()
+        );
+        assert!(super::stroke(super::PixelGrid::default(), &[(46., 0.), (47., 0.)], 2.2).is_some());
+    }
+
+    #[test]
+    fn lanes_reclaim_brush_and_stop_at_axis() {
+        let r = plot(Rect::new(0., 0., 630., 406.), true, false, false);
+        assert_eq!(r.x, 28.);
+        let lane = |i| LaneGeometry::new(r, i, 3, true, false, (0., 100.), (0., 1.)).plot_bounds;
+        assert_eq!(lane(0).y, 0.);
+        let last = lane(2);
+        assert!((last.y + last.h - 382.).abs() < 0.001);
+        assert_eq!(domain([40., 50.].into_iter(), false, true), (38., 52.));
+        assert_eq!(
+            value_at(&[(10., 50.), (20., 49.)], 15., 1, false),
+            Some(49.5)
+        );
+        assert_eq!(value_at(&[(10., 20.), (5000., 50.)], 200., 0, false), None);
+    }
+    #[test]
+    fn continuous_values_respect_gaps_and_resets() {
+        assert!(super::series_break((0., 80.), (0., 100.), 0, false));
+        assert!(super::series_break((0., 20.), (10., 25.), 1, false));
+        assert!(super::series_break((0., 90.), (10., 20.), 0, false));
+        assert!(!super::series_break((0., 90.), (9000., 90.), 0, false));
+    }
+    #[test]
+    fn equal_lanes_and_gauges_share_domains() {
+        for height in [480., 700., 800.] {
+            for (credit, domain) in [
+                (false, (0., 100.)),
+                (false, (70., 90.)),
+                (true, (110., 450.)),
+            ] {
+                let r = plot(
+                    Rect::new(0., 0., 800., height - crate::knurled_fader::HEIGHT),
+                    true,
+                    credit,
+                    true,
+                );
+                let expected = (height - crate::lanes::DOCK - 3. * crate::lanes::GAP) / 3.;
+                for i in 0..3 {
+                    let lane = LaneGeometry::new(r, i, 3, true, credit, domain, (1., 2.));
+                    let g = lane.gauge_bounds;
+                    assert_eq!((g.x, g.w), (0., 8.));
+                    assert_eq!(g.h, expected);
+                    assert_eq!(g.y, lane.plot_bounds.y);
+                    assert_eq!(g.y, i as f32 * (expected + 4.));
+                    assert_eq!(lane.fill(domain.1).y, g.y);
+                    assert_eq!(lane.fill(domain.0).h, 0.);
+                    assert!((lane.fill((domain.0 + domain.1) / 2.).h - g.h / 2.).abs() < 0.001);
+                }
+            }
+        }
+    }
+    #[test]
+    fn now_marker_is_a_single_hairline() {
+        let row = Rect::new(36., 0., 800., 200.);
+        let line = super::now_hairline(row, (0., 1000.), 500.).unwrap();
+        assert_eq!((line.x, line.y, line.w, line.h), (435.5, 0., 1., 200.));
+        assert!(super::now_hairline(row, (0., 1000.), 1000.).is_none());
+        assert!(super::now_hairline(row, (0., 1000.), -1.).is_none());
+    }
+    #[test]
+    fn slim_axis_and_hover_gate() {
+        for v in [0., 50., 100.] {
+            assert_eq!(super::axis_label(v, false), format!("{v}"));
+        }
+        let [l, r] = super::tick_edges(Rect::new(8., 0., 28., 200.), 100.);
+        assert_eq!((l.x, r.x + r.w), (8., 36.));
+        assert!(!super::hover_visible(false, true, 1.));
+        assert!(!super::hover_visible(true, false, 1.));
+        assert!(super::hover_visible(true, true, 1.));
+    }
+    #[test]
+    fn reordered_slots_hit_source_not_row() {
+        let mut c = super::Chart::default();
+        c.window.order.rotate_right(1);
+        c.bucket = true;
+        c.prepare_lanes(Rect::new(36., 0., 800., 308.), 0., false);
+        assert_eq!(c.hit_lane(50.), 2);
+        assert_eq!(c.hit_lane(154.), 0);
+        assert_eq!(c.hit_lane(258.), 1);
+        assert!(!c.contains_plot(super::pt(40., 102.)));
+        assert!(!c.contains_plot(super::pt(35., 50.)));
+        assert!(c.contains_plot(super::pt(40., 50.)));
+    }
+    #[test]
+    fn custom_slots_preserve_core_geometry_when_paging() {
+        let mut catalog = crate::lanes::sources();
+        for n in 4..=6 {
+            catalog.push(crate::lanes::LaneId(format!("custom-{n}")));
+            let mut chart = super::Chart::default();
+            chart.bucket = true;
+            let mut order = catalog.clone();
+            order.swap(1, n - 1);
+            chart.set_window(&super::LaneWindow::new(&catalog, &order, 1));
+            chart.prepare_lanes(Rect::new(36., 0., 800., 308.), 0., false);
+            assert!(!chart.contains_plot(super::pt(40., 50.)));
+            assert!(chart.contains_plot(super::pt(40., 154.)));
+            assert_eq!(chart.hit_lane(154.), 2);
+            assert_eq!(chart.lanes[2].geometry.plot_bounds.h, 100.);
+        }
+    }
+    #[test]
+    fn sparse_pool_lookup() {
+        let points = [(10., 99.), (20., 80.)];
+        assert_eq!(nearest(&[], 15.), None);
+        assert_eq!(nearest(&points, 17.), Some(points[1]));
+        assert_eq!(nearest(&points, 1.), Some(points[0]));
+        assert_eq!(nearest(&points, 24.), Some(points[1]));
+    }
+
+    #[test]
+    fn bucket_paths_include_references_and_respect_toggle() {
+        let h:super::History=serde_json::from_str(r#"{"t":900,"series":[{"t":0,"codex_smooth_pct":70,"codex_server_pct":71,"gemini_smooth_pct":90,"gemini_5h_pct":46},{"t":900,"codex_smooth_pct":69,"codex_server_pct":69,"gemini_smooth_pct":85,"gemini_5h_pct":40}]}"#).unwrap();
+        let mut c = super::Chart {
+            domains: [(0., 1800.); 3],
+            bucket: true,
+            clean: super::series::Clean::new(&h),
+            bins: super::Buckets::aggregate(&h, [(0., 1800.); 3], super::BucketDensity::Fine),
+            ..Default::default()
+        };
+        c.forecast[0] = Some((10., 60., false));
+        let r = Rect::new(48., 4., 900., 390.);
+        c.samples = c.clean.pools.clone();
+        c.prepare_lanes(r, h.end(), false);
+        assert_eq!(
+            c.lanes[0].paths.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![0x7fc3ec52, 0x4ea8de8c, 0x4ea8deff]
+        );
+        assert_eq!(c.lanes[1].paths.len(), 1);
+        c.options.show_5h = true;
+        c.samples = c.clean.pools.clone();
+        c.prepare_lanes(r, h.end(), false);
+        assert_eq!(c.lanes[1].paths[0].1, 0x7ce5ba8c);
+        assert_eq!(c.lanes[1].paths.len(), 2);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_geometry(h: &History, live: &crate::ipc::Live) {
+    let mut c = Chart {
+        clean: series::Clean::new(h),
+        ..Default::default()
+    };
+    c.signal(live);
+    c.clean.reconcile(h, c.signals);
+    for (axis, bucket) in [
+        (AxisMode::ResetAlign, true),
+        (AxisMode::ResetSplit, true),
+        (AxisMode::TimeAlign, true),
+        (AxisMode::TimeAlign, false),
+        (AxisMode::Unified, true),
+        (AxisMode::ResetAlign, false),
+    ] {
+        c.view = Viewport {
+            axis,
+            hours: if axis == AxisMode::Unified { 24 } else { 168 },
+            ..Default::default()
+        };
+        c.view.sync(h, live);
+        c.domains = c.view.domains(h);
+        c.bucket = bucket;
+        let area = Rect::new(0., 0., 1190., 335.);
+        let r = c.geometry(h, area);
+        let now = c.view.now(h);
+        if axis == AxisMode::TimeAlign {
+            for lane in &c.lanes {
+                let plot = lane.geometry.plot_bounds;
+                let line = now_hairline(plot, lane.geometry.time_domain, now).unwrap();
+                assert!((line.x + 0.5 - (plot.x + plot.w * 6. / 7.)).abs() < 0.001);
+            }
+        }
+        assert!(
+            c.samples
+                .iter()
+                .zip(c.domains)
+                .all(|(pts, (a, b))| pts.iter().all(|p| p.0 >= a && p.0 <= b.min(now)))
+        );
+        assert!(c.lanes.iter().all(|l| {
+            let row = l.geometry.plot_bounds;
+            row.y + row.h <= r.y + r.h + 0.01
+        }));
+        if bucket {
+            assert_eq!(
+                c.bins.step,
+                if axis == AxisMode::Unified {
+                    600.
+                } else {
+                    3600.
+                }
+            );
+            for (i, (a, b)) in c.domains.iter().copied().enumerate() {
+                let calls = h
+                    .bucket_events
+                    .iter()
+                    .filter(|e| {
+                        crate::ipc::pool_index(&e.pool) == Some(i)
+                            && !e.cloud()
+                            && e.t >= a
+                            && e.t <= b
+                    })
+                    .count();
+                assert_eq!(calls, c.bins.lanes[i].calls);
+            }
+            println!(
+                "{axis:?}: {} · {:?} calls",
+                fmt_bucket_label(c.bins.step),
+                c.bins.lanes.each_ref().map(|l| l.calls)
+            );
+        } else {
+            assert!(c.lanes.iter().all(|l| l.geometry.plot_bounds.h == r.h));
+        }
+    }
+}
+#[core::prelude::v1::test]
+fn overlay_and_split_geometry() {
+    let h:History=serde_json::from_str(r#"{"t":1000000,"series":[{"t":999990,"codex_smooth_pct":80,"gemini_weekly_pct":75,"claude_weekly_pct":50}]}"#).unwrap();
+    let live=serde_json::from_str(r#"{"t":1000001,"codex":{"hours_until_reset":24,"rate_sustained":1,"rem_pct":79},"gemini":{"hours_until_reset":48,"rem_pct":74,"rate_sustained":2},"claude_agy":{"hours_until_reset":72,"rem_pct":49,"rate_sustained":3}}"#).unwrap();
+    check_geometry(&h, &live);
+    let mut c = Chart {
+        clean: series::Clean::new(&h),
+        ..Default::default()
+    };
+    c.signal(&live);
+    c.view.sync(&h, &live);
+    c.domains = c.view.domains(&h);
+    c.geometry(&h, Rect::new(0., 0., 1190., 335.));
+    assert!(
+        c.lanes
+            .iter()
+            .all(|l| l.paths.iter().any(|p| p.1 & 255 == 140))
+    );
+}

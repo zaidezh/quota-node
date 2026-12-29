@@ -346,7 +346,11 @@ impl ModelFitProfile {
     /// Estimate bp from token counts using current online-calibrated kappa
     #[inline]
     pub fn estimate_ubp_from_tokens(&self, equiv_out_tokens: u64) -> i64 {
-        ((self.kappa_ubp_per_ktok as i128 * equiv_out_tokens as i128) / 1000)
+        Self::estimate_with_kappa(self.kappa_ubp_per_ktok, equiv_out_tokens)
+    }
+
+    pub(crate) fn estimate_with_kappa(kappa: i64, equiv_out_tokens: u64) -> i64 {
+        ((kappa as i128 * equiv_out_tokens as i128) / 1000)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 

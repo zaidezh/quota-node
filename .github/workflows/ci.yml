@@ -43,6 +43,32 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked
 
+  desktop-windows:
+    name: Windows desktop and installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-gpui
+            desktop/src-tauri
+      - name: GPUI tests
+        working-directory: desktop-gpui
+        run: cargo test --locked
+      - name: GPUI release check
+        working-directory: desktop-gpui
+        run: cargo check --locked --release
+      - name: Legacy native tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: Installer regression tests
+        shell: powershell
+        run: ./desktop/tests/installWindows.ps1
+
   desktop-frontend:
     name: Desktop UI (TypeScript + Vite)
     runs-on: ubuntu-latest

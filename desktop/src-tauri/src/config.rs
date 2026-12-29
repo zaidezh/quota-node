@@ -20,6 +20,7 @@ extern "system" {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserConfigPatch {
+    pub visual_style: Option<String>,
     pub mode: Option<String>,
     pub placement: Option<String>,
     pub refresh_sec: Option<u64>,
@@ -39,6 +40,8 @@ pub struct UserConfig {
     /// "detailed" (3行详尽) | "compact" (2行极简) | "stacked" (3行叠条) |
     /// "mini" (迷你细条) | "icon" (迷你图标) | "tray" (仅托盘·隐藏底栏)
     pub mode: String,
+    #[serde(default = "default_visual_style")]
+    pub visual_style: String,
     /// "right" (默认, BeforeNotificationArea) | "left_start" | "left_edge" | "auto"
     pub placement: String,
     /// Refresh interval in seconds (default 1)
@@ -69,6 +72,10 @@ fn default_peer_sync_mode() -> String {
     "low_bw".to_string()
 }
 
+fn default_visual_style() -> String {
+    "card".to_string()
+}
+
 fn default_lang() -> String {
     "zh".to_string()
 }
@@ -76,6 +83,7 @@ fn default_lang() -> String {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
+            visual_style: default_visual_style(),
             mode: "detailed".to_string(),
             placement: "right".to_string(),
             refresh_sec: 1,
@@ -109,6 +117,9 @@ impl UserConfig {
     }
 
     pub fn apply_patch(&mut self, patch: UserConfigPatch) {
+        if let Some(v) = patch.visual_style {
+            self.visual_style = v;
+        }
         if let Some(v) = patch.mode {
             self.mode = v;
         }
@@ -156,6 +167,9 @@ impl UserConfig {
             self.placement = "right".to_string();
         }
         self.refresh_sec = self.refresh_sec.clamp(1, 30);
+        if self.visual_style != "text" {
+            self.visual_style = default_visual_style();
+        }
         if self.material != "acrylic" {
             self.material = "solid".to_string();
         }
@@ -300,6 +314,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_config_and_visual_style_patch() {
+        let mut old = serde_json::to_value(UserConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("visualStyle");
+        let mut cfg: UserConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg.visual_style, "card");
+        for (raw, expected) in [("text", "text"), ("unknown", "card")] {
+            cfg.apply_patch(
+                serde_json::from_value(serde_json::json!({"visualStyle": raw})).unwrap(),
+            );
+            assert_eq!(serde_json::to_value(&cfg).unwrap()["visualStyle"], expected);
+        }
+    }
+
+    #[test]
     fn effective_claude_name_follows_custom_google_unless_overridden() {
         let mut cfg = UserConfig::default();
         assert_eq!(cfg.effective_claude_name(), "Claude");
@@ -377,10 +405,7 @@ mod tests {
 
     #[test]
     fn save_config_to_path_atomically_replaces_and_preserves_existing_on_error() {
-        let dir = std::env::temp_dir().join(format!(
-            "quota-bar-cfg-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("quota-bar-cfg-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let cfg_file = dir.join("config.json");

@@ -52,7 +52,7 @@ pub struct PoolGauge {
     last_source_version: Option<(u32, u64)>,
 }
 
-fn credits_x100(raw: Option<f64>) -> Option<i64> {
+pub(crate) fn credits_x100(raw: Option<f64>) -> Option<i64> {
     raw.filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| (v * 100.).round() as i64)
 }
@@ -464,21 +464,25 @@ fn resolve_codex_timeline<'a>(
 ) -> Vec<(CodexFloor, &'a AnchorRecord)> {
     let mut ordered: Vec<_> = anchors.filter(|a| a.is_codex_vote()).collect();
     ordered.sort_by_key(|a| (deciseconds(a.ts_sec), a.origin_node.as_str()));
-    resolve_ordered_codex(&ordered)
+    resolve_ordered_codex(&ordered, None, &mut HashMap::new())
 }
 
-fn resolve_ordered_codex<'a>(ordered: &[&'a AnchorRecord]) -> Vec<(CodexFloor, &'a AnchorRecord)> {
-    let mut incarnations = HashMap::new();
-    let mut floor = None;
+fn resolve_ordered_codex<'a>(
+    ordered: &[&'a AnchorRecord],
+    mut floor: Option<CodexFloor>,
+    incarnations: &mut HashMap<String, Option<u32>>,
+) -> Vec<(CodexFloor, &'a AnchorRecord)> {
     let mut timeline = Vec::with_capacity(ordered.len());
     for group in ordered.chunk_by(|a, b| deciseconds(a.ts_sec) == deciseconds(b.ts_sec)) {
         let tick = deciseconds(group[0].ts_sec);
         let winner = group
             .chunk_by(|a, b| a.origin_node == b.origin_node)
             .filter_map(|origin| {
-                let highest = incarnations
-                    .entry(origin[0].origin_node.as_str())
-                    .or_insert(None);
+                let name = &origin[0].origin_node;
+                let highest = match incarnations.get_mut(name) {
+                    Some(highest) => highest,
+                    None => incarnations.entry(name.clone()).or_default(),
+                };
                 for a in origin {
                     *highest = (*highest).max(a.source_version.map(|v| v.0));
                 }
@@ -501,16 +505,74 @@ fn resolve_ordered_codex<'a>(ordered: &[&'a AnchorRecord]) -> Vec<(CodexFloor, &
     timeline
 }
 
+// WAL order freezes calibration inputs. Sorting the entire WAL by event
+// time would let late debits train earlier fits. Instead seal the prefix
+// strictly before every outstanding vote, keeping ties in the mutable tail.
+#[derive(Default)]
+struct RecoveryIndex {
+    scanned: usize,
+    tail: Vec<usize>,
+    incarnations: HashMap<String, Option<u32>>,
+    floor: Option<CodexFloor>,
+    credits: CodexCredits,
+    debits: BTreeMap<(i64, u64), ColumnarDebitRecord>,
+}
+
+impl RecoveryIndex {
+    fn seal_before(&mut self, anchors: &[AnchorRecord], limit: i64) {
+        let mut sealed = Vec::new();
+        self.tail
+            .extend((self.scanned..anchors.len()).filter(|&i| anchors[i].is_codex_vote()));
+        self.scanned = anchors.len();
+        self.tail.retain(|&i| {
+            let a = &anchors[i];
+            if deciseconds(a.ts_sec) >= limit {
+                return true;
+            }
+            sealed.push(a);
+            false
+        });
+        sealed.sort_by_key(|a| (deciseconds(a.ts_sec), a.origin_node.as_str()));
+        for (f, a) in resolve_ordered_codex(&sealed, self.floor, &mut self.incarnations) {
+            self.floor = Some(f);
+            self.credits.anchor(f.latest_ds, a);
+        }
+    }
+}
+
+fn resolve_replay<'a>(
+    recovery: Option<&RecoveryIndex>,
+    anchors: &'a [AnchorRecord],
+    end: i64,
+) -> Vec<(CodexFloor, &'a AnchorRecord)> {
+    let Some(index) = recovery else {
+        return resolve_codex_timeline(anchors.iter().filter(|a| deciseconds(a.ts_sec) <= end));
+    };
+    let mut ordered: Vec<_> = index
+        .tail
+        .iter()
+        .map(|&i| &anchors[i])
+        .chain(
+            anchors[index.scanned..]
+                .iter()
+                .filter(|a| a.is_codex_vote()),
+        )
+        .filter(|a| deciseconds(a.ts_sec) <= end)
+        .collect();
+    ordered.sort_by_key(|a| (deciseconds(a.ts_sec), a.origin_node.as_str()));
+    resolve_ordered_codex(&ordered, index.floor, &mut index.incarnations.clone())
+}
+
 #[derive(Clone, Copy)]
-struct CodexCreditsFloor {
-    balance_x100: i64,
+pub(crate) struct CodexCreditsFloor {
+    pub(crate) balance_x100: i64,
     low_ts_ds: i64,
     // Minimum rebound and first observation.
     high_candidate: Option<(i64, i64)>,
 }
 
 impl CodexCreditsFloor {
-    fn observe(state: &mut Option<Self>, tick: i64, raw: Option<f64>) -> i64 {
+    pub(crate) fn observe(state: &mut Option<Self>, tick: i64, raw: Option<f64>) -> i64 {
         let Some(raw) = credits_x100(raw) else {
             return 0;
         };
@@ -545,6 +607,7 @@ impl CodexCreditsFloor {
 // drop or a top-up. Late winners rebuild the same accumulator chronologically.
 #[derive(Default)]
 struct CodexCredits {
+    ratio: crate::credits_ratio::RatioCache,
     floor: Option<CodexCreditsFloor>,
     previous: Option<CodexCreditsFloor>,
     first: Option<f64>,
@@ -553,6 +616,17 @@ struct CodexCredits {
 }
 
 impl CodexCredits {
+    fn checkpoint(&self) -> Self {
+        Self {
+            ratio: self.ratio.checkpoint(),
+            floor: self.floor,
+            previous: self.previous,
+            first: self.first,
+            latest_tick: self.latest_tick,
+            drops: self.drops.clone(),
+        }
+    }
+
     fn anchor(&mut self, tick: i64, a: &AnchorRecord) {
         if self.latest_tick == Some(tick) {
             self.floor = self.previous;
@@ -562,6 +636,7 @@ impl CodexCredits {
             if self.drops.back().is_some_and(|&(t, _)| t == tick) {
                 self.drops.pop_back();
             }
+            self.ratio.replace_tick(tick);
         } else {
             self.previous = self.floor;
             self.latest_tick = Some(tick);
@@ -571,6 +646,7 @@ impl CodexCredits {
             self.first.get_or_insert(tick as f64 / 10.);
         }
         if drop > 0 {
+            self.ratio.drop_at(tick);
             self.drops.push_back((tick, drop));
         }
     }
@@ -1530,10 +1606,13 @@ fn next_daemon_gen() -> u64 {
 }
 
 pub struct NodeState {
+    pub(crate) events: crate::diagnostics::EventRing,
+    live_events_enabled: bool,
     pub daemon_gen: u64,
     pub shutting_down: bool,
+    pub last_compaction_attempt: Option<tokio::time::Instant>,
     pub compactions: Arc<crate::storage::CompactionTracker>,
-    pub config_generation: u64,
+    pub probe_generation: u64,
     // All config edits invalidate a pending ping, without restarting file watchers.
     pub(crate) config_revision: u64,
     pub(crate) claude_ping: ClaudePingState,
@@ -1552,9 +1631,12 @@ pub struct NodeState {
     pub(crate) ws_anchors: [Option<MeshEnvelope>; 3],
     pub(crate) published_curves: BTreeMap<String, MeshEnvelope>,
     pub(crate) published_flights: Option<MeshEnvelope>,
+    pub reset_radar: Arc<crate::reset_radar::ResetRadarService>,
     pub config: NodeConfig,
     pub interner: StringInterner,
     pub fitter: ConsensusFitter,
+    calibration_revision: u64,
+    projected: Mutex<Option<Box<ProjectedCalibration>>>,
     pub store: AppendOnlyStore,
     pub incarnation: u32,
     pub seq_counter: u64,
@@ -1634,13 +1716,18 @@ impl NodeState {
             );
         }
         Self {
+            events: Default::default(),
+            live_events_enabled: false,
+            reset_radar: Arc::new(crate::reset_radar::ResetRadarService::new(&config)),
             config,
             interner,
             fitter: ConsensusFitter::default(),
+            calibration_revision: 0,
+            projected: Mutex::default(),
             compactions: store.compactions.clone(),
             store,
             shutting_down: false,
-            config_generation: 1,
+            probe_generation: 1,
             config_revision: 0,
             claude_ping: ClaudePingState::default(),
             ping_phase: PingPhase::Idle,
@@ -1681,6 +1768,7 @@ impl NodeState {
             last_flight_snapshot: 0.0,
             remote_flights: HashMap::new(),
             debits: VecDeque::with_capacity(8192),
+            last_compaction_attempt: None,
             uncompacted_debits: Vec::with_capacity(1024),
             persisted_anchors: Vec::with_capacity(256),
             official_steps_cache: Default::default(),
@@ -1974,6 +2062,7 @@ impl NodeState {
         {
             return false;
         }
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
         // A late replacement must not resurrect evidence from before a peer update.
         for last in self.last_same_tick_cal.iter_mut().flatten() {
             last.fit.forget_evidence(model);
@@ -1984,7 +2073,45 @@ impl NodeState {
         true
     }
 
+    pub(crate) fn event(
+        &self,
+        kind: &'static str,
+        pool: Option<&'static str>,
+        origin: &str,
+        summary: &str,
+        detail: Value,
+    ) {
+        if self.live_events_enabled {
+            self.events.push(kind, pool, origin, summary, detail);
+        }
+    }
+
+    pub(crate) fn ratio_rebuild(&self, now: f64) -> Option<crate::credits_ratio::Rebuild> {
+        let ratio = &self.codex_credits.ratio;
+        if !ratio.has_drop() && !self.has_deferred_calibration(now) {
+            return None;
+        }
+        ratio.capture(self, &self.projected_calibration(now).0, now)
+    }
+
+    pub(crate) fn publish_ratio(&self, now: f64, mut output: crate::credits_ratio::Rebuilt) {
+        if let Some(view) = output.calibration.take() {
+            if !view.matches(self, now) {
+                return;
+            }
+            *self.projected.lock().unwrap() = Some(view);
+        }
+        self.codex_credits
+            .ratio
+            .publish(self, &self.projected_calibration(now).0, now, output);
+    }
+
+    pub(crate) fn cached_credit_summary(&self) -> Value {
+        self.codex_credits.ratio.cached_summary()
+    }
+
     pub fn recover(&mut self) -> std::io::Result<()> {
+        self.live_events_enabled = false;
         match std::fs::read(self.ping_path()) {
             Ok(data) => {
                 self.claude_ping = match serde_json::from_slice::<ClaudePingState>(&data) {
@@ -2032,9 +2159,15 @@ impl NodeState {
         // it if an earlier, non-tombstoned observation follows it in the WAL.
         let mut earliest = [f64::INFINITY; 3];
         let mut inversion = [None; 3];
+        let mut index = RecoveryIndex::default();
+        let mut earliest_vote = i64::MAX;
+        let mut limits = Vec::new();
         for ev in ordered_events.iter().rev() {
             if let WalEvent::Anchor(a) = ev {
-                if a.pool != PoolCode::Codex && a.eligible() {
+                if a.is_codex_vote() {
+                    earliest_vote = earliest_vote.min(deciseconds(a.ts_sec));
+                    limits.push(earliest_vote);
+                } else if a.pool != PoolCode::Codex && a.eligible() {
                     let idx = a.pool as usize;
                     if a.ts_sec > earliest[idx] {
                         inversion[idx] = Some(a.event_ordinal);
@@ -2086,7 +2219,24 @@ impl NodeState {
                     } else {
                         self.boot_unix
                     };
-                    self.record_anchor_at(a, false, false, now);
+                    if a.pool == PoolCode::Codex {
+                        let tick = deciseconds(a.ts_sec);
+                        let limit = limits.pop().expect("indexed Codex vote");
+                        if self.max_codex_vote_ds.is_some_and(|t| tick <= t) {
+                            // Keep the provisional calibration and the current tip
+                            // replayable even if all later votes were dormant.
+                            let tip = self.pending_balance[idx]
+                                .codex_floor
+                                .map_or(tick, |f| f.latest_ds);
+                            let cal = self.last_same_tick_cal[idx]
+                                .as_ref()
+                                .map_or(tick, |l| l.anchor_ts_ds);
+                            index.seal_before(&self.persisted_anchors, limit.min(tip).min(cal));
+                        }
+                        self.record_anchor_indexed(a, false, false, now, Some(&index));
+                    } else {
+                        self.record_anchor_at(a, false, false, now);
+                    }
                 }
                 WalEvent::Debit(d) | WalEvent::Archived(d) => {
                     if let Some(version) = d.source_version {
@@ -2100,6 +2250,11 @@ impl NodeState {
                         }
                     }
                     self.observe_debit(&d);
+                    // replay_all_ordered already deduplicated archive/WAL overlap.
+                    // Index only admitted rows, never the future WAL suffix.
+                    if d.pool == PoolCode::Codex {
+                        index.debits.insert((d.ts_ds, d.event_ordinal), d.clone());
+                    }
                     if !archived {
                         self.uncompacted_debits.push(d);
                     }
@@ -2107,6 +2262,7 @@ impl NodeState {
             }
         }
         self.prune_rates(self.boot_unix);
+        self.live_events_enabled = true;
         Ok(())
     }
 
@@ -2158,6 +2314,8 @@ impl NodeState {
 
     // Live observations and recovery must train and display the same persisted values.
     fn observe_debit(&mut self, d: &ColumnarDebitRecord) {
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
+        self.codex_credits.ratio.observe_debit(d);
         self.max_debit_ds = self.max_debit_ds.max(Some(d.ts_ds));
         let Some(model) = self.interner.model_name(d.model_id).map(str::to_owned) else {
             return;
@@ -2279,6 +2437,15 @@ impl NodeState {
         let pool = debit.pool;
         let actual_ubp = debit.actual_ubp;
         let is_local = origin == self.config.node_id;
+        if self.live_events_enabled {
+            self.event(
+                "debit",
+                Some(pool.as_str()),
+                if is_local { "local" } else { "peer" },
+                "Recorded debit",
+                json!({"actual_ubp": actual_ubp}),
+            );
+        }
         let idx = pool as usize;
         let bucket = self.rolling[idx]
             .entry(ts.div_euclid(MINUTE_DS))
@@ -2340,11 +2507,96 @@ impl NodeState {
 
     fn record_anchor_at(
         &mut self,
-        mut anchor: AnchorRecord,
+        anchor: AnchorRecord,
         broadcast: bool,
         persist: bool,
         now_u: f64,
     ) -> bool {
+        let pool = anchor.pool;
+        let source = if anchor.origin_node == self.config.node_id {
+            "local"
+        } else {
+            "peer"
+        };
+        let before = self.codex_credits.floor;
+        let rem = anchor.rem_pct;
+        let ts = if pool == PoolCode::Codex {
+            deciseconds(anchor.ts_sec) as f64 / 10.
+        } else {
+            anchor.ts_sec
+        };
+        let prior = &self.pools[pool as usize];
+        let previous = (
+            prior.last_anchor_ts,
+            prior.last_rank_rem_pct,
+            prior.reset_ts_sec,
+        );
+        let accepted = self.record_anchor_indexed(anchor, broadcast, persist, now_u, None);
+        if accepted && self.live_events_enabled {
+            // Replayed, deferred and losing peer votes must never verify a forecast.
+            let current = &self.pools[pool as usize];
+            if persist
+                && pool != PoolCode::Claude
+                && ts > previous.0
+                && ts == current.last_anchor_ts
+                && ts <= now_u + MAX_FUTURE_SKEW_SEC
+                && previous
+                    .1
+                    .zip(current.last_rank_rem_pct)
+                    .is_some_and(|(old, new)| {
+                        new - old >= 5.0
+                            || (previous.2 > 0
+                                && current.reset_ts_sec.saturating_sub(previous.2) >= 1800)
+                    })
+            {
+                self.reset_radar
+                    .on_pool_reset_observed(pool.as_str(), ts as i64);
+            }
+            self.event(
+                "anchor",
+                Some(pool.as_str()),
+                source,
+                "Accepted quota anchor",
+                json!({"remaining_pct": rem}),
+            );
+            if let Some(burst) = self.cloud_bursts[pool as usize]
+                .back()
+                .filter(|b| b.t == ts)
+            {
+                self.event(
+                    "cloud_burst",
+                    Some(pool.as_str()),
+                    source,
+                    "Detected unlinked usage",
+                    json!({"delta_pct":burst.delta_pct}),
+                );
+            }
+            if pool == PoolCode::Codex {
+                if let (Some(old), Some(new)) = (before, self.codex_credits.floor) {
+                    if new.balance_x100 < old.balance_x100 {
+                        self.event(
+                            "credits_drop",
+                            Some(pool.as_str()),
+                            source,
+                            "Codex credits decreased",
+                            json!({"drop_x100":old.balance_x100 - new.balance_x100}),
+                        );
+                    }
+                }
+            }
+        }
+        accepted
+    }
+
+    fn record_anchor_indexed(
+        &mut self,
+        mut anchor: AnchorRecord,
+        broadcast: bool,
+        persist: bool,
+        now_u: f64,
+        recovery: Option<&RecoveryIndex>,
+    ) -> bool {
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
         if anchor.reset_ts_sec < 0 {
             anchor.reset_time = None;
         }
@@ -2409,16 +2661,13 @@ impl NodeState {
         // For an append the live floor already represents the whole prefix.
         // For a correction, recover both the prefix and the old winner.
         if codex && !dominated && current.is_some_and(|a| anchor_ds <= a.tick) {
-            let timeline = resolve_codex_timeline(
-                self.persisted_anchors
-                    .iter()
-                    .filter(|a| deciseconds(a.ts_sec) <= anchor_ds),
-            );
+            let timeline = resolve_replay(recovery, &self.persisted_anchors, anchor_ds);
             previous_floor = timeline
                 .iter()
                 .rev()
                 .find(|(f, _)| f.latest_ds < anchor_ds)
-                .map(|(f, _)| *f);
+                .map(|(f, _)| *f)
+                .or_else(|| recovery.and_then(|r| r.floor));
             incumbent = timeline
                 .last()
                 .filter(|(f, _)| f.latest_ds == anchor_ds)
@@ -2570,7 +2819,7 @@ impl NodeState {
             self.persist_anchor(&mut anchor);
         }
         if rebuild || loses {
-            let changed = rebuild && self.rebuild_codex_floor(&anchor, persist, now_u);
+            let changed = rebuild && self.rebuild_codex_floor(&anchor, persist, now_u, recovery);
             // A peer may never see our winner. Publish each admitted local
             // vote once, independently of the resolved gauge and its cache.
             if persist && local_poll && codex {
@@ -2870,7 +3119,13 @@ impl NodeState {
 
     // A correction can change every later winner, including the latest
     // snapshot. Replay calibration only from the first affected tick.
-    fn rebuild_codex_floor(&mut self, late: &AnchorRecord, persist: bool, now_u: f64) -> bool {
+    fn rebuild_codex_floor(
+        &mut self,
+        late: &AnchorRecord,
+        persist: bool,
+        now_u: f64,
+        recovery: Option<&RecoveryIndex>,
+    ) -> bool {
         let idx = PoolCode::Codex as usize;
         let late_ds = deciseconds(late.ts_sec);
         // Rebuilding also undoes the provisional calibration. When an append
@@ -2884,15 +3139,20 @@ impl NodeState {
         // The triggering record was just appended. Compare winners by durable
         // identity, independent of relay cache retention and quota rank.
         let prior = &self.persisted_anchors[..self.persisted_anchors.len() - 1];
-        let mut old_winners: HashMap<_, _> = resolve_codex_timeline(prior.iter())
+        let mut old_winners: HashMap<_, _> = resolve_replay(recovery, prior, i64::MAX)
             .into_iter()
             .map(|(f, a)| (f.latest_ds, a.event_ordinal))
             .collect();
         let mut stale_ticks: HashSet<_> = old_winners.keys().copied().collect();
         let mut credits = CodexCredits::default();
         let mut suffix = Vec::new();
-        let timeline = resolve_codex_timeline(self.persisted_anchors.iter());
+        let timeline = resolve_replay(recovery, &self.persisted_anchors, i64::MAX);
         let Some(&(floor, latest)) = timeline.last() else {
+            // A restart can withdraw the entire tail. In that rare case
+            // the new gauge and its predecessor are in the sealed prefix.
+            if recovery.is_some_and(|r| r.floor.is_some()) {
+                return self.rebuild_codex_floor(late, persist, now_u, None);
+            }
             // Clear derived state if no eligible reading remains.
             self.codex_cal_cutoff.clear();
             self.codex_skipped_from = None;
@@ -2908,8 +3168,11 @@ impl NodeState {
             return false;
         };
         let latest = latest.clone();
-        let previous = timeline.iter().rev().nth(1).map(|(f, _)| *f);
-        let mut before = None;
+        let mut before = recovery.and_then(|r| r.floor);
+        let previous = timeline.iter().rev().nth(1).map(|(f, _)| *f).or(before);
+        if let Some(index) = recovery {
+            credits = index.credits.checkpoint();
+        }
         let mut changed = false;
         for (next, a) in timeline {
             let tick = next.latest_ds;
@@ -2962,7 +3225,7 @@ impl NodeState {
         let mut restore = |d: &ColumnarDebitRecord| {
             if d.pool != PoolCode::Codex
                 || d.event_ordinal >= late.event_ordinal
-                || !seen.insert(d.event_ordinal)
+                || (recovery.is_none() && !seen.insert(d.event_ordinal))
             {
                 return;
             }
@@ -2978,27 +3241,36 @@ impl NodeState {
         } else {
             start
         };
-        if let Err(err) = AppendOnlyStore::read_archived_debits_in_range(
-            &self.store.archive_dir,
-            &self.store.metrics.archive_blocks,
-            from..=i64::MAX,
-            |d| {
+        if let Some(index) = recovery {
+            for (_, d) in index.debits.range((from, 0)..) {
                 restore(d);
-                Ok(())
-            },
-        ) {
-            self.store.fail(&std::io::Error::other(err));
-            return false;
+            }
+        } else {
+            if let Err(err) = AppendOnlyStore::read_archived_debits_in_range(
+                &self.store.archive_dir,
+                &self.store.metrics.archive_blocks,
+                from..=i64::MAX,
+                |d| {
+                    restore(d);
+                    Ok(())
+                },
+            ) {
+                self.store.fail(&std::io::Error::other(err));
+                return false;
+            }
+            self.uncompacted_debits.iter().for_each(restore);
         }
-        self.uncompacted_debits.iter().for_each(restore);
-        pending.by_time.append(&mut restored);
-        pending.prune_before(needed);
-        pending.total = pending.by_time.values().sum();
-        pending.before_confirmed = pending
-            .by_time
-            .range(..floor.confirmed_ds)
-            .map(|(_, v)| v)
-            .sum();
+        // Late polls on the same plateau usually leave both bounds intact.
+        if needed != retained || floor.confirmed_ds != old.confirmed_ds {
+            pending.by_time.append(&mut restored);
+            pending.prune_before(needed);
+            pending.total = pending.by_time.values().sum();
+            pending.before_confirmed = pending
+                .by_time
+                .range(..floor.confirmed_ds)
+                .map(|(_, v)| v)
+                .sum();
+        }
         pending.prev_codex_floor = previous;
         pending.codex_floor = Some(floor);
         // Replaying old corrections must not resurrect expired rate entries.
@@ -3042,12 +3314,14 @@ impl NodeState {
                 self.broadcast_curve(&model, deciseconds(latest.ts_sec).max(old.latest_ds));
             }
         }
-        self.series.retain(|point| {
-            point["kind"] != "server_step"
-                || !point["t"]
-                    .as_f64()
-                    .is_some_and(|t| stale_ticks.contains(&deciseconds(t)))
-        });
+        if !stale_ticks.is_empty() {
+            self.series.retain(|point| {
+                point["kind"] != "server_step"
+                    || !point["t"]
+                        .as_f64()
+                        .is_some_and(|t| stale_ticks.contains(&deciseconds(t)))
+            });
+        }
         if superseded {
             self.push_series_point(latest.ts_sec, "server_step");
         }
@@ -3197,6 +3471,7 @@ impl NodeState {
                 return;
             }
         };
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
         let mut models = BTreeSet::new();
         self.calibration_run().replay_calibration(
             &batch.anchors,
@@ -3227,6 +3502,7 @@ impl NodeState {
                 return;
             }
         };
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
         self.codex_skipped_from = None;
         let mut models = BTreeSet::new();
         self.calibration_run().replay_calibration(
@@ -3253,34 +3529,35 @@ impl NodeState {
                 .any(|&t| t <= now + MAX_FUTURE_SKEW_SEC)
     }
 
+    pub(crate) fn needs_projection(&self, now: f64) -> bool {
+        self.has_deferred_calibration(now)
+            && !self
+                .projected
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.matches(self, now))
+    }
+
     fn projected_calibration(
         &self,
         now: f64,
     ) -> (Cow<'_, ConsensusFitter>, Cow<'_, [VecDeque<CloudBurst>; 3]>) {
-        let fitter = self.effective_fitter_at(now);
-        if !self.has_deferred_calibration(now) {
-            return (fitter, Cow::Borrowed(&self.cloud_bursts));
-        }
-        let mut view = CalibrationProjection::capture(self, fitter.into_owned());
-        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
-            let batch = if pool == PoolCode::Codex {
-                self.deferred_batch(now)
-            } else {
-                self.agy_batch(pool, now).map(|b| b.map(|(batch, _)| batch))
-            };
-            match batch {
-                Ok(Some(mut batch)) => view.replay(
-                    &mut batch,
-                    &self.config.node_id,
-                    &self.interner,
-                    &self.codex_cal_cutoff,
-                    now,
-                ),
-                Ok(None) => (),
-                Err(err) => eprintln!("Cannot restore deferred calibration: {err}"),
+        // Reads never replay archives. Until a matching worker publishes, use
+        // the committed calibration with any future Codex fits rolled back.
+        if self.has_deferred_calibration(now) {
+            let cache = self.projected.lock().unwrap();
+            if let Some(p) = cache.as_ref().filter(|p| p.matches(self, now)) {
+                return (
+                    Cow::Owned(p.view.fitter.clone()),
+                    Cow::Owned(p.view.cloud_bursts.clone()),
+                );
             }
         }
-        (Cow::Owned(view.fitter), Cow::Owned(view.cloud_bursts))
+        (
+            self.effective_fitter_at(now),
+            Cow::Borrowed(&self.cloud_bursts),
+        )
     }
 
     fn calibration_run(&mut self) -> CalibrationRun<'_> {
@@ -3847,6 +4124,7 @@ impl NodeState {
     }
 
     pub(crate) fn replace_persisted_anchors(&mut self, anchors: Vec<AnchorRecord>) {
+        self.calibration_revision = self.calibration_revision.wrapping_add(1);
         self.anchor_version_index = anchors
             .iter()
             .enumerate()
@@ -4905,6 +5183,11 @@ impl NodeState {
         .into_iter()
     }
 
+    pub(crate) fn credit_winners(&self, end: i64) -> impl Iterator<Item = (i64, &AnchorRecord)> {
+        self.visible_codex_anchors(end)
+            .map(|(f, a)| (f.latest_ds, a))
+    }
+
     // When a future poll has displaced the gauge, replay both balances
     // and their metadata from the same visible winners.
     fn codex_view_before(&self, now: f64) -> (PoolGauge, CodexCredits, PendingBalance) {
@@ -5087,6 +5370,8 @@ impl NodeState {
             );
             let (r_live, r_peer, r_cloud, r1, r6, r24, sustained_r, c1, c6, c24, loc_inf, peer_inf) =
                 self.compute_pool_rates(pool, now_u, balance, &fitter, &bursts[pool as usize]);
+            // Apply the reporting floor once so ETA, pace and forecast share a rate.
+            let sustained_r = if sustained_r >= 0.05 { sustained_r } else { 0.0 };
             let (credits_mode, eff_credits, cr) = if pool == PoolCode::Codex {
                 (
                     endpoint.credits_mode,
@@ -5121,7 +5406,7 @@ impl NodeState {
                 Some((pending * relative.clamp(0.05, 1.0) * 1000.0).round() / 1000.0)
             });
             let eta = match rem {
-                Some(v) if sustained_r >= 0.05 => Some(v / sustained_r),
+                Some(v) if sustained_r > 0.0 => Some(v / sustained_r),
                 _ => None,
             };
             let pace = match (rem, h_reset) {
@@ -5146,7 +5431,7 @@ impl NodeState {
                 "rate_peer": (r_peer * 100.0).round() / 100.0,
                 "rate_cloud": (r_cloud * 100.0).round() / 100.0,
                 "rate_remote": ((r_peer + r_cloud) * 100.0).round() / 100.0,
-                "rate_sustained": if sustained_r >= 0.05 { sustained_r } else { 0.0 },
+                "rate_sustained": sustained_r,
                 "rate_1h": r1,
                 "rate_6h": r6,
                 "rate_24h": r24,
@@ -5195,6 +5480,14 @@ impl NodeState {
             .collect();
 
         let mut codex = build_pool_obj(PoolCode::Codex);
+        let ratio = self
+            .codex_credits
+            .ratio
+            .snapshot(self, &fitter, now_u, endpoint.credits);
+        codex["credits_per_1pct"] = json!(ratio.cr_per_1pct);
+        codex["credits_per_1m_equiv_out"] = json!(ratio.cr_per_1m_equiv_out);
+        codex["credits_equiv_pct"] = json!(ratio.equivalent_pct_remaining);
+        codex["credits_ratio_status"] = json!(ratio.status);
         codex["state_rev"] = json!(self.codex_state_rev);
         json!({
             "t": now_u,
@@ -5331,12 +5624,7 @@ impl NodeState {
             pending: visible.then(|| balance.effective_pending()),
             deferred: self
                 .has_deferred_calibration(now_u)
-                .then(|| DeferredHistory {
-                    codex_from: self.codex_skipped_from.filter(|&t| t <= end),
-                    agy_from: self.agy_deferred_from,
-                    view: CalibrationProjection::capture(self, fitter.as_ref().clone()),
-                    cutoff: self.codex_cal_cutoff.clone(),
-                }),
+                .then(|| DeferredHistory::capture(self, &fitter, now_u)),
             hours,
             now_u,
             node_id: self.config.node_id.clone(),
@@ -5360,39 +5648,18 @@ impl HistorySnapshot {
     fn prepare(self) -> Result<PreparedHistory, String> {
         let (hours, now_u) = (self.hours, self.now_u);
         let mut kappa = self.kappa_ubp_per_ktok;
-        if let Some(DeferredHistory {
-            codex_from,
-            agy_from,
-            mut view,
-            cutoff,
-        }) = self.deferred
-        {
-            if let Some(from) = codex_from {
-                let mut batch = DeferredBatch::load(
-                    from,
-                    view.calibration[PoolCode::Codex as usize],
-                    now_u,
-                    &self.persisted_anchors,
-                    &self.uncompacted_debits,
-                    &self.archive_dir,
-                    &self.blocks,
-                )?;
-                view.replay(&mut batch, &self.node_id, &self.interner, &cutoff, now_u);
-            }
-            let source = CalibrationSource {
-                anchors: &self.persisted_anchors,
-                wal: &self.uncompacted_debits,
-                archive_dir: &self.archive_dir,
-                blocks: &self.blocks,
-            };
-            for pool in [PoolCode::Gemini, PoolCode::Claude] {
-                let idx = pool as usize;
-                if let Some((mut batch, _)) =
-                    source.agy_batch(pool, now_u, agy_from[idx], view.calibration[idx])?
-                {
-                    view.replay(&mut batch, &self.node_id, &self.interner, &cutoff, now_u);
-                }
-            }
+        if let Some(deferred) = self.deferred {
+            let view = deferred.resolve(
+                CalibrationSource {
+                    anchors: &self.persisted_anchors,
+                    wal: &self.uncompacted_debits,
+                    archive_dir: &self.archive_dir,
+                    blocks: &self.blocks,
+                },
+                &self.node_id,
+                &self.interner,
+                now_u,
+            )?;
             kappa = view
                 .fitter
                 .profiles
@@ -5669,6 +5936,185 @@ impl DiscardedCodex {
             });
         interval.through = interval.through.max(tick);
         interval.sum_ubp += i128::from(amount);
+    }
+}
+
+pub(crate) struct ProjectedCalibration {
+    revision: u64,
+    sampled_at: f64,
+    next: f64,
+    view: CalibrationProjection,
+}
+
+impl ProjectedCalibration {
+    fn matches(&self, node: &NodeState, now: f64) -> bool {
+        self.revision == node.calibration_revision
+            && self.sampled_at <= now
+            && now + MAX_FUTURE_SKEW_SEC < self.next
+    }
+
+    pub(crate) fn rates(&self, interner: &StringInterner) -> HashMap<u16, i64> {
+        interner
+            .all_models()
+            .into_iter()
+            .filter_map(|(id, name)| {
+                self.view
+                    .fitter
+                    .profiles
+                    .get(&name)
+                    .map(|p| (id, p.kappa_ubp_per_ktok))
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct CalibrationRebuild {
+    revision: u64,
+    now: f64,
+    node_id: String,
+    interner: StringInterner,
+    deferred: DeferredHistory,
+    anchors: Vec<AnchorRecord>,
+    wal: Vec<ColumnarDebitRecord>,
+    blocks: Vec<ArchiveBlockInfo>,
+}
+
+impl CalibrationRebuild {
+    pub(crate) fn capture(node: &NodeState, fit: &ConsensusFitter, now: f64) -> Self {
+        let deferred = DeferredHistory::capture(node, fit, now);
+        let mut starts = [None; 3];
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let i = pool as usize;
+            let from = if pool == PoolCode::Codex {
+                deferred.codex_from
+            } else {
+                deferred.agy_from[i]
+                    .filter(|&t| t <= now + MAX_FUTURE_SKEW_SEC)
+                    .map(deciseconds)
+            };
+            starts[i] =
+                from.map(|t| node.calibration[i].map_or(t, |(opening, ..)| deciseconds(opening)));
+        }
+        let first = starts.iter().flatten().min().copied().unwrap_or(i64::MAX);
+        Self {
+            revision: node.calibration_revision,
+            now,
+            node_id: node.config.node_id.clone(),
+            interner: node.interner.clone(),
+            // Codex resolution needs the preceding floor. AGY only needs its deferred suffix.
+            anchors: node
+                .persisted_anchors
+                .iter()
+                .filter(|a| {
+                    if a.pool == PoolCode::Codex {
+                        deferred.codex_from.is_some() || deciseconds(a.ts_sec) > skew_end_ds(now)
+                    } else {
+                        deferred.agy_from[a.pool as usize].is_some_and(|from| a.ts_sec >= from)
+                    }
+                })
+                .cloned()
+                .collect(),
+            deferred,
+            wal: node
+                .uncompacted_debits
+                .iter()
+                .filter(|d| starts[d.pool as usize].is_some_and(|start| d.ts_ds >= start))
+                .cloned()
+                .collect(),
+            blocks: node
+                .store
+                .metrics
+                .archive_blocks
+                .iter()
+                .filter(|b| b.max_ts_ds >= first)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub(crate) fn run(
+        self,
+        archive_dir: &std::path::Path,
+    ) -> Result<(Box<ProjectedCalibration>, StringInterner), String> {
+        let next = self
+            .anchors
+            .iter()
+            .map(|a| {
+                if a.pool == PoolCode::Codex {
+                    deciseconds(a.ts_sec) as f64 / 10.
+                } else {
+                    a.ts_sec
+                }
+            })
+            .filter(|&t| t > self.now + MAX_FUTURE_SKEW_SEC)
+            .fold(f64::INFINITY, f64::min);
+        let view = self.deferred.resolve(
+            CalibrationSource {
+                anchors: &self.anchors,
+                wal: &self.wal,
+                archive_dir,
+                blocks: &self.blocks,
+            },
+            &self.node_id,
+            &self.interner,
+            self.now,
+        )?;
+        Ok((
+            Box::new(ProjectedCalibration {
+                revision: self.revision,
+                sampled_at: self.now,
+                next,
+                view,
+            }),
+            self.interner,
+        ))
+    }
+}
+
+impl DeferredHistory {
+    fn capture(node: &NodeState, fitter: &ConsensusFitter, now: f64) -> Self {
+        Self {
+            codex_from: node.codex_skipped_from.filter(|&t| t <= skew_end_ds(now)),
+            agy_from: node.agy_deferred_from,
+            view: CalibrationProjection::capture(node, fitter.clone()),
+            cutoff: node.codex_cal_cutoff.clone(),
+        }
+    }
+
+    fn resolve(
+        self,
+        source: CalibrationSource<'_>,
+        node_id: &str,
+        interner: &StringInterner,
+        now: f64,
+    ) -> Result<CalibrationProjection, String> {
+        let Self {
+            codex_from,
+            agy_from,
+            mut view,
+            cutoff,
+        } = self;
+        if let Some(from) = codex_from {
+            let mut batch = DeferredBatch::load(
+                from,
+                view.calibration[PoolCode::Codex as usize],
+                now,
+                source.anchors,
+                source.wal,
+                source.archive_dir,
+                source.blocks,
+            )?;
+            view.replay(&mut batch, node_id, interner, &cutoff, now);
+        }
+        for pool in [PoolCode::Gemini, PoolCode::Claude] {
+            let idx = pool as usize;
+            if let Some((mut batch, _)) =
+                source.agy_batch(pool, now, agy_from[idx], view.calibration[idx])?
+            {
+                view.replay(&mut batch, node_id, interner, &cutoff, now);
+            }
+        }
+        Ok(view)
     }
 }
 
@@ -6585,6 +7031,32 @@ impl PreparedHistory {
 
 impl NodeState {
     /// Rich telemetry payload for the Geometric Geek Multi-Tab Dashboard UI!
+    pub(crate) fn validation_summary(fitter: &ConsensusFitter) -> Value {
+        let mean_pct =
+            |sum: f64, count: u64| (count > 0).then(|| sum / count as f64 / UBP_PER_PCT as f64);
+        let relative_pct =
+            |error: u64, server: u64| (server > 0).then(|| 100.0 * error as f64 / server as f64);
+        let mut validation = serde_json::Map::new();
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let v = &fitter.anchor_validation[pool as usize];
+            validation.insert(
+                pool.as_str().to_owned(),
+                json!({
+                    "windows": v.windows,
+                    "total_drop_windows": v.total_drop_windows,
+                    "rejected_windows": v.rejected_windows,
+                    "explained_coverage_pct": relative_pct(v.explained_server_drop_ubp, v.total_server_drop_ubp)
+                        .map(|pct| (pct * 10.0).round() / 10.0),
+                    "mae_pct": mean_pct(v.abs_err_sum_ubp as f64, v.windows),
+                    "bias_pct": mean_pct(v.signed_err_sum_ubp as f64, v.windows),
+                    "rel_err_pct": relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp),
+                }),
+            );
+        }
+
+        Value::Object(validation)
+    }
+
     pub fn build_node_telemetry_json(&self, now_u: f64) -> Value {
         let (fitter, bursts) = self.projected_calibration(now_u);
         let uptime_sec = (now_u - self.boot_unix).max(1.0);
@@ -6642,24 +7114,7 @@ impl NodeState {
             |sum: f64, count: u64| (count > 0).then(|| sum / count as f64 / UBP_PER_PCT as f64);
         let relative_pct =
             |error: u64, server: u64| (server > 0).then(|| 100.0 * error as f64 / server as f64);
-        let mut validation = serde_json::Map::new();
-        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
-            let v = &fitter.anchor_validation[pool as usize];
-            validation.insert(
-                pool.as_str().to_owned(),
-                json!({
-                    "windows": v.windows,
-                    "total_drop_windows": v.total_drop_windows,
-                    "rejected_windows": v.rejected_windows,
-                    "explained_coverage_pct": relative_pct(v.explained_server_drop_ubp, v.total_server_drop_ubp)
-                        .map(|pct| (pct * 10.0).round() / 10.0),
-                    "mae_pct": mean_pct(v.abs_err_sum_ubp as f64, v.windows),
-                    "bias_pct": mean_pct(v.signed_err_sum_ubp as f64, v.windows),
-                    "rel_err_pct": relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp),
-                }),
-            );
-        }
-
+        let validation = Self::validation_summary(&fitter);
         let mut models_vec: Vec<Value> = fitter
             .profiles
             .values()
@@ -6885,7 +7340,24 @@ impl NodeState {
         cloud_bursts.sort_by(|a, b| a.t.total_cmp(&b.t));
         let mut probe = json!(self.probe_metrics);
         probe["claude_cycle_ping"] = self.ping_status();
+        // Future credit observations need only the visible anchor prefix.
+        // Avoid restoring archived pending quota just to read the balance.
+        let end = skew_end_ds(now_u);
+        let mut floor = self.codex_credits.floor;
+        if floor.is_some_and(|f| f.low_ts_ds > end) {
+            floor = None;
+            for (tick, a) in self.credit_winners(end) {
+                CodexCreditsFloor::observe(&mut floor, tick, a.credits);
+            }
+        }
+        let ratio = self.codex_credits.ratio.snapshot(
+            self,
+            &fitter,
+            now_u,
+            floor.map(CodexCreditsFloor::rounded),
+        );
         json!({
+            "credits_ratio": ratio,
             "t": now_u,
             "uptime_sec": uptime_sec.round(),
             "node": {
@@ -6900,6 +7372,7 @@ impl NodeState {
                 "anchor_lease_sec": self.config.anchor_lease_sec,
                 "pace_window_sec": self.config.effective_pace_window_sec(),
                 "claude_auto_start_cycle": self.config.claude_auto_start_cycle,
+                "eco_qos": self.config.eco_qos,
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -6967,6 +7440,18 @@ mod attribution_tests {
 
     const OLD_RESET: i64 = 1_798_843_781;
     const NEW_RESET: i64 = 1_798_928_623;
+
+    // Direct builder tests use the same capture / publish sequence as the API.
+    async fn refresh_projection(s: &NodeState, now: f64) {
+        if let Some(job) = s.ratio_rebuild(now) {
+            let output = tokio::task::spawn_blocking(move || job.run())
+                .await
+                .unwrap()
+                .unwrap();
+            s.publish_ratio(now, output);
+        }
+        assert!(!s.needs_projection(now));
+    }
 
     fn r31_agy_wire(pool: PoolCode, seq: u64, t: i64, pct: i64) -> MeshEnvelope {
         MeshEnvelope {
@@ -7084,19 +7569,34 @@ mod attribution_tests {
             for (seq, t) in [(3, 1180), (2, 1060)] {
                 assert!(st.ingest_remote_envelope(&r31_agy_wire(pool, seq, t, 79), 1100.));
             }
-            let check = |s: &NodeState| {
+            async fn check(s: &NodeState, prior: i64) {
                 for now in [1100., 1180.] {
+                    refresh_projection(s, now).await;
                     let (fit, _) = s.projected_calibration(now);
                     let price = fit.profiles["test"].kappa_ubp_per_ktok;
                     assert_eq!(price == prior, now == 1100.);
                     let history = s.history_snapshot(1., now).prepare().unwrap();
                     assert_eq!(history.kappa_ubp_per_ktok["test"], price);
                 }
-            };
-            check(&st);
+            }
+            check(&st, prior).await;
             compact(st).await;
             let mut cold = dir.boot_at("local", 1100.);
-            check(&cold);
+            assert!(!cold.store.metrics.archive_blocks.is_empty());
+            let job = cold.ratio_rebuild(1180.).unwrap();
+            // Until publication, read-only builders must retain the committed price.
+            assert_eq!(
+                cold.projected_calibration(1180.).0.profiles["test"].kappa_ubp_per_ktok,
+                prior
+            );
+            let output = tokio::task::spawn_blocking(move || job.run())
+                .await
+                .unwrap()
+                .unwrap();
+            cold.record_local_debit(1101., pool, "test", 1, 0., 1);
+            cold.publish_ratio(1180., output);
+            assert!(cold.needs_projection(1180.));
+            check(&cold, prior).await;
             let projected = cold.projected_calibration(1180.).0.into_owned();
             cold.record_local_debit(1180., pool, "test", 50_000, 5., 700);
             let d = cold.uncompacted_debits.last().unwrap();
@@ -9546,11 +10046,13 @@ mod attribution_tests {
             assert_eq!(s.build_live_json(31777.)["codex"]["rate_cloud"], 0.);
         };
         before(&st);
+        refresh_projection(&st, 31780.).await;
         let expected = check(&st);
         before(&st);
         compact(st).await;
         let mut compacted = dir.boot_at("local", 31777.);
         before(&compacted);
+        refresh_projection(&compacted, 31780.).await;
         assert_eq!(check(&compacted), expected);
         compacted.prune_rates(31780.);
         assert_eq!(compacted.codex_skipped_from, None);
@@ -9584,11 +10086,23 @@ mod attribution_tests {
             // Arrived after the poll. Offset its burst without training it.
             st.record_local_debit(31730., PoolCode::Codex, "gpt-5", 100_000, 5., 700);
         }
+        refresh_projection(&st, 31780.).await;
         let first = st.build_live_json(31780.)["codex"].clone();
+        refresh_projection(&st, 31840.).await;
         let both = st.build_live_json(31840.)["codex"].clone();
         compact(st).await;
         let mut st = dir.boot_at("local", 31777.);
+        // A second deferred tick became visible while the first job ran.
+        let job = st.ratio_rebuild(31780.).unwrap();
+        let stale = tokio::task::spawn_blocking(move || job.run())
+            .await
+            .unwrap()
+            .unwrap();
+        st.publish_ratio(31840., stale);
+        assert!(st.needs_projection(31840.));
+        refresh_projection(&st, 31780.).await;
         assert_eq!(st.build_live_json(31780.)["codex"], first);
+        refresh_projection(&st, 31840.).await;
         assert_eq!(st.build_live_json(31840.)["codex"], both);
         st.prune_rates(31780.);
         assert_eq!(st.codex_skipped_from, Some(318400));
@@ -10265,11 +10779,19 @@ mod attribution_tests {
         crate::regression::codex_debit(&mut st, 1100., 4999);
         let below = &st.build_live_json(1200.)["codex"];
         assert_eq!(below["rate_sustained"], 0.);
+        assert_eq!(below["pace_ratio"], 0.);
         assert!(below["eta_exhaust_hours"].is_null());
         crate::regression::codex_debit(&mut st, 1110., 1);
         let at = &st.build_live_json(1200.)["codex"];
         assert_eq!(at["rate_sustained"], 0.05);
         assert_eq!(at["eta_exhaust_hours"], 79.95 / 0.05);
+        assert_eq!(at["pace_ratio"], 0.05 / (79.95 / (57400. / 3600.)));
+        crate::regression::codex_debit(&mut st, 1120., 1);
+        let above = &st.build_live_json(1200.)["codex"];
+        let rem = above["rem_pct"].as_f64().unwrap();
+        assert_eq!(above["rate_sustained"], 0.05001);
+        assert_eq!(above["eta_exhaust_hours"], rem / 0.05001);
+        assert_eq!(above["pace_ratio"], 0.05001 / (rem / (57400. / 3600.)));
     }
 
     #[test]

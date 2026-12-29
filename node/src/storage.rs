@@ -1130,6 +1130,10 @@ impl CompactionTracker {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
     pub fn start(self: &Arc<Self>) -> CompactionGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
         CompactionGuard(self.clone())

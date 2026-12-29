@@ -57,7 +57,7 @@ impl SyncTopic {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LinkConfig {
     pub id: String,
@@ -114,9 +114,66 @@ impl Default for LinkConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetRadarMode {
+    #[default]
+    Off,
+    Builtin,
+    LocalFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResetRadarConfig {
+    pub mode: ResetRadarMode,
+    pub poll_interval_sec: u64,
+    pub local_state_path: String,
+    pub source_nextreset_codex_rss: bool,
+    pub source_nextreset_gemini: bool,
+    pub source_geminiradar: bool,
+    pub source_codexradar: bool,
+    pub custom_feed_url: String,
+    pub auto_expire_hours: u32,
+}
+
+impl Default for ResetRadarConfig {
+    fn default() -> Self {
+        Self {
+            mode: ResetRadarMode::Off,
+            poll_interval_sec: 600,
+            local_state_path: String::new(),
+            source_nextreset_codex_rss: true,
+            source_nextreset_gemini: true,
+            source_geminiradar: true,
+            source_codexradar: true,
+            custom_feed_url: String::new(),
+            auto_expire_hours: 24,
+        }
+    }
+}
+
+pub fn valid_web_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.contains(['\\', ' ', '\r', '\n', '\t'])
+        && reqwest::Url::parse(url).is_ok_and(|u| u.has_host())
+}
+
+impl ResetRadarConfig {
+    pub fn normalize(&mut self) -> Result<(), String> {
+        self.poll_interval_sec = self.poll_interval_sec.clamp(60, 86400);
+        self.auto_expire_hours = self.auto_expire_hours.clamp(1, 168);
+        if !self.custom_feed_url.is_empty() && !valid_web_url(&self.custom_feed_url) {
+            return Err("custom_feed_url must be empty or an HTTP(S) URL".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    pub reset_radar: ResetRadarConfig,
     pub node_id: String,
     pub display_name: String,
     pub roles: Vec<NodeRole>,
@@ -138,6 +195,8 @@ pub struct NodeConfig {
     pub pace_window_sec: u64,
     #[serde(default)]
     pub claude_auto_start_cycle: bool,
+    #[serde(default)]
+    pub eco_qos: bool,
     /// Data directory for append-only WAL & daily columnar Zstd blocks
     pub data_dir: String,
     /// Global default outbound proxy ("system" | "direct" | "socks5://..." | "http://...")
@@ -175,7 +234,9 @@ impl Default for NodeConfig {
             anchor_lease_sec: 135.0,
             pace_window_sec: DEFAULT_PACE_WINDOW_SEC,
             claude_auto_start_cycle: false,
+            eco_qos: false,
             data_dir,
+            reset_radar: Default::default(),
             default_proxy: "system".to_string(),
             peer_sync_mode: "low_bw".to_string(),
             links: Vec::new(),
@@ -259,12 +320,17 @@ pub fn default_config_path() -> PathBuf {
 /// Malformed TOML or unreadable files are NEVER overwritten!
 pub fn load_or_create_config(path: &Path) -> Result<NodeConfig, String> {
     match fs::read_to_string(path) {
-        Ok(raw) => toml::from_str::<NodeConfig>(&raw).map_err(|e| {
-            format!(
-                "Invalid TOML in '{}' ({e}). Original file was preserved untouched.",
-                path.display()
-            )
-        }),
+        Ok(raw) => toml::from_str::<NodeConfig>(&raw)
+            .map_err(|e| {
+                format!(
+                    "Invalid TOML in '{}' ({e}). Original file was preserved untouched.",
+                    path.display()
+                )
+            })
+            .and_then(|mut cfg| {
+                cfg.reset_radar.normalize()?;
+                Ok(cfg)
+            }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = NodeConfig::default();
             save_config(path, &cfg).map_err(|se| {

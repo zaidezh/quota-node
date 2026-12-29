@@ -608,13 +608,13 @@ fn make_watcher(tx: mpsc::Sender<PathBuf>, rescan: Arc<Rescan>) -> Option<Recomm
 pub async fn run_probe_loop(
     state: Arc<RwLock<NodeState>>,
     force_rx: mpsc::Receiver<()>,
-    config_rx: tokio::sync::watch::Receiver<u64>,
+    probe_rx: tokio::sync::watch::Receiver<u64>,
     ready: tokio::sync::watch::Sender<u64>,
 ) {
     probe_worker(
         state,
         force_rx,
-        config_rx,
+        probe_rx,
         ready,
         discover_roots,
         make_watcher,
@@ -890,7 +890,7 @@ impl ProbeSchedule {
 async fn probe_worker(
     state: Arc<RwLock<NodeState>>,
     mut force_rx: mpsc::Receiver<()>,
-    mut config_rx: tokio::sync::watch::Receiver<u64>,
+    mut probe_rx: tokio::sync::watch::Receiver<u64>,
     ready: tokio::sync::watch::Sender<u64>,
     discover_roots: impl Fn() -> Vec<PathBuf>,
     make_watcher: impl Fn(mpsc::Sender<PathBuf>, Arc<Rescan>) -> Option<RecommendedWatcher>,
@@ -913,7 +913,7 @@ async fn probe_worker(
     let mut reconcile = tokio::time::interval(Duration::from_secs(2));
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let generation = *config_rx.borrow_and_update();
+        let generation = *probe_rx.borrow_and_update();
         let enabled = state.read().await.config.has_role(NodeRole::Probe);
         let initial_scan_done = applied == Some(generation);
         if !initial_scan_done {
@@ -1038,7 +1038,7 @@ async fn probe_worker(
             if dirty_paths.is_empty() {
                 let next_probe = schedule.next_agy.min(schedule.next_codex);
                 tokio::select! {
-                    result = config_rx.changed() => {
+                    result = probe_rx.changed() => {
                         if result.is_err() { return; }
                         break;
                     }
@@ -1106,7 +1106,7 @@ async fn probe_worker(
             let mut opened = Vec::new();
             let mut bytes_read_batch = 0u64;
             while let Some(item) = rx.recv().await {
-                if *config_rx.borrow() != generation {
+                if *probe_rx.borrow() != generation {
                     break;
                 }
                 let bytes = match item {
@@ -1133,7 +1133,7 @@ async fn probe_worker(
                 let dropped = std::mem::take(&mut cur.lines.dropped);
                 if !lines.is_empty() || dropped > 0 {
                     let mut st = state.write().await;
-                    if !st.config.has_role(NodeRole::Probe) || *config_rx.borrow() != generation {
+                    if !st.config.has_role(NodeRole::Probe) || *probe_rx.borrow() != generation {
                         break;
                     }
                     st.probe_metrics.oversized_lines_dropped += dropped;
@@ -1147,7 +1147,7 @@ async fn probe_worker(
             }
             drop(rx);
             tails = reader.await.unwrap_or_default();
-            if *config_rx.borrow() != generation {
+            if *probe_rx.borrow() != generation {
                 break;
             }
             let now_u = now_unix();
@@ -1234,7 +1234,7 @@ async fn probe_worker(
                 st.probe_metrics.kernel_fs_events += notification_count;
                 st.probe_metrics.bytes_tailed += bytes_read_batch;
                 let now = now_unix();
-                if st.config.has_role(NodeRole::Probe) && *config_rx.borrow() == generation {
+                if st.config.has_role(NodeRole::Probe) && *probe_rx.borrow() == generation {
                     st.update_local_flights(now, new_flights);
                 }
                 schedule.take_due(&st, Instant::now(), now, has_active_agy, forced_refresh)
@@ -1631,7 +1631,7 @@ fn parse_agy_lines(
 }
 
 fn probe_enabled(st: &NodeState, generation: u64) -> bool {
-    !st.shutting_down && st.config_generation == generation && st.config.has_role(NodeRole::Probe)
+    !st.shutting_down && st.probe_generation == generation && st.config.has_role(NodeRole::Probe)
 }
 
 /// Count one saved command when all pools served by that command have a lease.
@@ -3011,13 +3011,13 @@ mod tests {
             let home = dir.0.clone();
             let state = Arc::new(RwLock::new(dir.boot()));
             let (_force, rx) = mpsc::channel(1);
-            let (_config, config_rx) = tokio::sync::watch::channel(1);
+            let (_config, probe_rx) = tokio::sync::watch::channel(1);
             let (ready, mut wait) = tokio::sync::watch::channel(0);
             let (send, mut receive) = mpsc::channel(1);
             let task = tokio::spawn(probe_worker(
                 state.clone(),
                 rx,
-                config_rx,
+                probe_rx,
                 ready,
                 move || discover_roots_in(&home),
                 move |tx, _| {
@@ -3644,13 +3644,13 @@ mod tests {
         // A separate baseline must remain unread even though its row is fresh.
         fs::write(root.join("rollout-unchanged.jsonl"), &fresh).unwrap();
         let (_force, rx) = mpsc::channel(1);
-        let (_config, config_rx) = tokio::sync::watch::channel(1);
+        let (_config, probe_rx) = tokio::sync::watch::channel(1);
         let (ready, mut wait) = tokio::sync::watch::channel(0);
         let watched = root.clone();
         let task = tokio::spawn(probe_worker(
             state.clone(),
             rx,
-            config_rx,
+            probe_rx,
             ready,
             move || vec![watched.clone()],
             |_, _| Some(notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap()),
@@ -3696,20 +3696,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_updates_preserve_probe_tail_and_each_debit() {
+        use std::io::Write;
+        let dir = crate::regression::TestDir::new();
+        let mut ctx = crate::regression::test_api(dir.boot());
+        ctx.config_path = dir.0.join("node.toml");
+        let root = dir.0.join("sessions");
+        fs::create_dir(&root).unwrap();
+        let mut file = fs::File::create(root.join("rollout-live.jsonl")).unwrap();
+        writeln!(file, "{}", " ".repeat(300)).unwrap();
+        let (_force, rx) = mpsc::channel(1);
+        let (ready, mut wait) = tokio::sync::watch::channel(0);
+        ctx.probe_ready = wait.clone();
+        let task = tokio::spawn(probe_worker(
+            ctx.state.clone(),
+            rx,
+            ctx.probe_generation.subscribe(),
+            ready,
+            move || vec![root.clone()],
+            |_, _| None,
+            Duration::from_millis(10),
+            now_unix,
+        ));
+        wait.changed().await.unwrap();
+        let patches = [
+            serde_json::json!({"eco_qos":true}),
+            serde_json::json!({"pace_window_sec":600}),
+            serde_json::json!({"anchor_lease_sec":90}),
+            serde_json::json!({"claude_auto_start_cycle":true}),
+            serde_json::json!({"default_proxy":"http://localhost:8080"}),
+            serde_json::json!({"cluster_psk":"test-cluster-key"}),
+            serde_json::json!({"roles":["probe","backup","relay"]}),
+            serde_json::json!({"roles":["probe","relay"]}),
+            serde_json::json!({"roles":["probe"]}),
+            serde_json::json!({"reset_radar":{"auto_expire_hours":12}}),
+            serde_json::json!({"reset_radar":{"auto_expire_hours":13}}),
+            serde_json::json!({"reset_radar":{"auto_expire_hours":13}}),
+            serde_json::json!({"reset_radar":{"auto_expire_hours":14}}),
+        ];
+        let count = patches.len();
+        for (i, patch) in patches.into_iter().enumerate() {
+            let stamp = format!("1970-01-01T00:16:{}Z", 40 + i);
+            let row = serde_json::json!({"timestamp":stamp,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":42}}}});
+            writeln!(file, "{row}").unwrap();
+            let result = crate::api::test_put_config(&ctx, patch).await;
+            assert!(result["node"].is_object(), "{result}");
+            assert_eq!(*ctx.probe_generation.borrow(), 1);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while ctx.state.read().await.debits.len() <= i {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(*ctx.radar_config_generation.borrow(), 5);
+        assert_eq!(*ctx.mesh_generation.borrow(), 6);
+        for (roles, generation) in [(vec!["ui"], 2), (vec!["ui", "probe"], 3)] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::api::test_put_config(&ctx, serde_json::json!({"roles":roles})),
+            )
+            .await
+            .unwrap();
+            assert!(result["node"].is_object(), "{result}");
+            assert_eq!(*ctx.probe_generation.borrow(), generation);
+            assert_eq!(*ctx.probe_ready.borrow(), generation);
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let st = ctx.state.read().await;
+        assert_eq!(st.probe_generation, 3);
+        assert_eq!(
+            st.debits.iter().map(|d| d.t).collect::<Vec<_>>(),
+            (0..count).map(|i| 1000. + i as f64).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
     async fn later_file_uses_clock_at_parse_time() {
         let dir = crate::regression::TestDir::new();
         let state = Arc::new(RwLock::new(dir.boot()));
         let root = dir.0.join("sessions");
         fs::create_dir(&root).unwrap();
         let (_force, rx) = mpsc::channel(1);
-        let (_config, config_rx) = tokio::sync::watch::channel(1);
+        let (_config, probe_rx) = tokio::sync::watch::channel(1);
         let (ready, mut wait) = tokio::sync::watch::channel(0);
         let watched = root.clone();
         let mut times = [1000.0, 1003.0].into_iter();
         let task = tokio::spawn(probe_worker(
             state.clone(),
             rx,
-            config_rx,
+            probe_rx,
             ready,
             move || vec![watched.clone()],
             |_, _| None,
@@ -4198,10 +4276,10 @@ mod tests {
             "primary":{"usedPercent":20,"windowDurationMins":10080}
         }}});
         let mut st = state.write().await;
-        let pending = apply_codex_official_result(&state, st.config_generation, now_unix(), &reply);
+        let pending = apply_codex_official_result(&state, st.probe_generation, now_unix(), &reply);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
-        st.config_generation += 1;
+        st.probe_generation += 1;
         drop(st);
         pending.await;
         let st = state.read().await;
@@ -4434,13 +4512,13 @@ mod tests {
         let state = RwLock::new(dir.boot());
         let output = serde_json::json!({"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5}]}]}}});
         let mut st = state.write().await;
-        let pending = apply_official_result(&state, st.config_generation, now_unix(), &output);
+        let pending = apply_official_result(&state, st.probe_generation, now_unix(), &output);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         st.config.roles.clear();
-        st.config_generation += 1;
+        st.probe_generation += 1;
         st.config.roles.push(NodeRole::Probe);
-        st.config_generation += 1;
+        st.probe_generation += 1;
         drop(st);
         pending.await;
         assert!(state.read().await.persisted_anchors.is_empty());

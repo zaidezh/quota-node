@@ -3,9 +3,9 @@
 [![CI](https://github.com/zaidezh/quota-node/actions/workflows/ci.yml/badge.svg)](https://github.com/zaidezh/quota-node/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-**Continuous AI quota telemetry, three-way burn reconciliation, and task endurance monitoring — built in pure Rust + Tauri v2.**
+**Continuous AI quota telemetry, three-way burn reconciliation, and task endurance monitoring — a Rust daemon with a native GPUI console and a legacy Tauri v2 client.**
 
-> 面向重度多智能体 / 多设备开发者的 **实时连续 AI 配额遥测、未知消耗三方对账、任务续航建议与 Windows 11 原生任务栏监控套件**（纯 Rust 引擎 + Tauri v2 桌面端）。
+> 面向重度多智能体 / 多设备开发者的 **实时连续 AI 配额遥测、未知消耗三方对账、任务续航建议与 Windows 11 原生任务栏监控套件**（Rust 引擎 + GPUI 原生桌面端，保留 Tauri v2 兼容客户端）。
 
 ---
 
@@ -13,7 +13,7 @@
 
 Official AI subscription dashboards typically report coarse integer percentages (`80% → 79% → 78%`), hide concurrent multi-device usage, and never warn you when an unmonitored background agent or cloud job is silently draining your weekly pool.
 
-`quota-node` combines **three independent signals** into one continuous, verifiable ledger:
+`quota-node` uses three independent signals to estimate consumption and project remaining runtime.
 
 1. **Event-Driven Local Token Telemetry** — Zero-polling filesystem watchers (`notify`) tail local Codex / Antigravity session logs in real time with `0` default open ports.
 2. **Official Anchor Calibration & Out-of-Sample Validation** — Turns coarse official balance steps into continuous `0.01%`-resolution estimates and validates every prediction *strictly out-of-sample* before updating per-model burn coefficients ($\kappa$).
@@ -26,7 +26,7 @@ flowchart LR
   B["Linked Peer Nodes<br/>(LAN UDP / SSH stdio / WSS)"] --> D
   C["Official Balance Anchors<br/>(Lease-Deduplicated)"] --> D
   D --> E["Three-Way Reconciliation<br/>Local + Peer vs. Official"]
-  E --> F["Windows 11 Taskbar &<br/>3-Tab Cockpit UI"]
+  E --> F["Windows 11 Taskbar &<br/>GPUI console or legacy Tauri UI"]
   E --> G["WAL + Columnar Zstd-15<br/>Archive History"]
 ```
 
@@ -43,23 +43,48 @@ flowchart LR
 
 ---
 
-## Download Ready-to-Run Binaries (`v0.8.1`)
+## What's new in v0.9.0
 
-Prebuilt binaries are published on **[GitHub Releases](https://github.com/zaidezh/quota-node/releases)**:
+- **Native Windows console.** GPUI follows the display refresh rate in Fluid mode, targeting 200 Hz on suitable hardware. A custom 36 px titlebar and collapsible sidebar leave space for reorderable quota lanes, aligned vertical KPIs and a 64 px dual knurled fader for selecting exact start and end times. Dimensions are logical pixels.
+- **Pointer and taskbar.** The GPU cursor follows chart and fader interactions with native cursor fallback. The pure-Rust Win32 layered taskbar checks occupied space through UI Automation before placing a liquid card or the T3 text-only eco display. The tray and optional floating bar provide additional controls.
+- **Reset Forecast Radar is off by default.** Enable public feeds explicitly or select a local JSON file. Forecasts are estimates. The daemon makes no radar requests in Off mode.
+- **Analysis and controls.** Inspect Codex cr ↔ % calibration, manage columnar Zstd archive compaction, search ten Settings groups and inspect runtime telemetry in Developer Diagnostics.
 
-- **Windows 11 Desktop Bundle (`quota-node-v0.8.1-windows-x86_64.zip`)**
-  Includes `quota-node.exe`, `quota-bar.exe`, and `deskband11lib.dll` (keep `deskband11lib.dll` in the same folder as `quota-bar.exe`).
-  1. Unzip to any directory.
-  2. Start `quota-node.exe` (creates default `node.toml` on first launch; opens **zero** TCP/UDP ports by default, communicating over local Named Pipe `\\.\pipe\quota-node-v1`).
-  3. Start `quota-bar.exe` to dock the adaptive 6-tier quota strip (`Detailed` / `Compact` / `Stacked` / `Mini` / `Icon` / `Tray Only`) on the Windows 11 taskbar, hover or click the system tray for live status & quick settings, and open the 3-tab cockpit dashboard (`Quota` / `Mesh & Transfer` / `Engine & Storage`).
-- **Linux Static Headless Daemon (`quota-node-v0.8.1-linux-x86_64-musl`)**
-  Single `~4.3 MB` static `x86_64-unknown-linux-musl` binary with zero runtime dependencies — ideal for VPS relays, headless servers, or SSH stdio bridge peers.
+See the [changelog](CHANGELOG.md) for compatibility and rollback instructions.
+
+## Install v0.9.0
+
+Download the appropriate asset from [GitHub Releases](https://github.com/zaidezh/quota-node/releases). Before upgrading, stop the clients and daemon and back up the data and configuration directories.
+
+### Windows 11 x64
+
+Extract `quota-node-v0.9.0-windows-x86_64.zip`. Keep the installer and executables together. The bundle uses `quota-node.exe` for telemetry, `quota-gpui.exe` for the native console and `quota-bar.exe` with its adjacent `deskband11lib.dll` for the legacy client.
+
+From PowerShell in the extracted folder, preview and install the default GPUI client with the [Windows installer](scripts/install-windows.ps1).
+
+```powershell
+.\install-windows.ps1 -NonInteractive -DryRun
+.\install-windows.ps1 -NonInteractive
+```
+
+Use `-Client legacy` or `-Client both` to select the compatibility client. The installer copies local files and leaves programs stopped. Add `-AutoStart` to register logon startup. A fresh installation leaves Radar off. Upgrades preserve the existing radar configuration unless you select `-EnableResetRadar` or `-ResetRadarLocalFile` with an absolute path.
+
+Start `quota-node.exe` from `%LOCALAPPDATA%\QuotaNode\bin`, then start your chosen client from the same directory. For portable use, run the daemon and client directly from the extracted directory. The daemon uses the local named pipe `\\.\pipe\quota-node-v1` by default.
+
+### Linux x86_64 musl
+
+Download the standalone headless daemon, make it executable and run it.
+
+```sh
+chmod +x quota-node-v0.9.0-linux-x86_64-musl
+./quota-node-v0.9.0-linux-x86_64-musl
+```
 
 ---
 
 ## Live Fleet Footprint & Measured Telemetry
 
-Measured on an active 3-node deployment (Windows workstation + Windows laptop + Linux VPS relay):
+Historical measurements from the legacy client on a 3-node deployment (Windows workstation + Windows laptop + Linux VPS relay):
 
 | Metric | Measured Value | Notes |
 | --- | --- | --- |
@@ -67,7 +92,6 @@ Measured on an active 3-node deployment (Windows workstation + Windows laptop + 
 | **Taskbar UI RAM (`quota-bar`)** | `~40 MB` RSS | Tauri v2 + direct zero-flash `deskband11lib` host & system tray |
 | **Linux Static Binary** | `4.3 MB` | Stripped LTO `x86_64-unknown-linux-musl` (`static-pie`) |
 | **Default Listening Ports** | `0` | OS Named Pipe / `0600` Unix Domain Socket only |
-| **Automated Test Suite** | `615` / `549` tests | Windows (`553` node + `30` Tauri + `32` UI) + Linux (`549` node), incl. `256`-seed Reference Oracle & Win32 DeskBand guard tests |
 | **Gemini OOS Validation (188 windows)** | `MAE 0.099%` (`bias +0.039%`) | Honest `drifted` badge when upstream `-1.00%` reservation holds/refunds oscillate |
 | **Unlinked Background CLI Detection** | `2.754%` exact match | Caught 4 unmonitored CLI Opus calls (`34.71% → 31.96%`) to the exact second via official reconciliation |
 
@@ -86,7 +110,17 @@ cargo build --release
 ./target/release/quota-node
 ```
 
-### 2. Windows 11 Desktop App (`desktop/`)
+### 2. Native Windows console (`desktop-gpui/`)
+
+Use the x64 MSVC toolchain with Rust 1.101.0. See the [GPUI build guide](desktop-gpui/README.md) for prerequisites and verification.
+
+```powershell
+cd desktop-gpui
+cargo test --locked
+cargo build --release --locked
+```
+
+### 3. Legacy Windows 11 desktop app (`desktop/`)
 
 Requires Rust toolchain, Node.js 20+, and Microsoft Edge WebView2 Runtime.
 
@@ -153,7 +187,9 @@ CLI flags:
 ```text
 quota-node/
 ├── node/      # Pure Rust headless telemetry daemon, mesh router & columnar archiver
-└── desktop/   # Tauri v2 desktop app (Win32 Deskband + Named Pipe IPC + React/TS UI)
+├── desktop-gpui/  # GPUI console, Win32 shell integration and renderer patches
+├── scripts/       # Windows bundle installer
+└── desktop/       # Tauri v2 desktop app (Win32 Deskband + Named Pipe IPC + React/TS UI)
 ```
 
 ### Session Probes, Rolling Usage & Archive-Backed History
@@ -193,7 +229,7 @@ Stop the old daemon and back up the entire data directory before upgrading:
 
 ## Security & Privacy
 
-- All telemetry, WALs, archives, and keys remain **100% local** unless you explicitly configure mesh links in `node.toml`.
+- By default the daemon uses local IPC. Configuring mesh links or network listeners changes which systems can exchange data. Enabling built-in Reset Forecast Radar makes outbound requests to the selected sources.
 - Credential files (`auth.json`, `.credentials.json`, browser cookies) are **never read or stored**.
 - Every mesh link encrypts frames end-to-end with `ChaCha20-Poly1305` keyed via `BLAKE3` from your own `cluster_psk`.
 
@@ -201,9 +237,11 @@ Stop the old daemon and back up the entire data directory before upgrading:
 
 ## License
 
-Dual-licensed under either of:
+Original quota-node code is dual-licensed under either of the following licenses.
 
 - **MIT License** ([LICENSE-MIT](LICENSE-MIT))
 - **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 
-at your option.
+Choose either license for the original code. Third-party components retain their own licenses.
+
+The vendored GPUI 0.3.0 patches from Zed Industries in [gpui_platform_windows](desktop-gpui/patches/gpui_platform_windows/LICENSE-APACHE) and [gpui_renderer_d3d11](desktop-gpui/patches/gpui_renderer_d3d11/LICENSE-APACHE) are Apache-2.0. Local changes cover cursor ownership, frame scheduling, presentation and graphics recovery. Preserve the upstream licenses, modification notices and embedded MIT shader attributions when redistributing. See [third-party notices](THIRD_PARTY_NOTICES.md).

@@ -125,3 +125,34 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+
+@media (min-width: 1100px) and (min-height: 720px) {
+  .quota-view { display: flex; flex-direction: column; overflow: hidden; padding-block: 6px; }
+  .quota-stack, .quota-chart { flex: 1; min-height: 0; }
+  .quota-stack { gap: 6px; }
+  .quota-kpi { padding: 6px 12px; gap: 4px; }
+  .quota-activity { flex: none; max-height: clamp(84px, 13vh, 180px); overflow-y: auto; }
+  .quota-chart .quota-plot { min-height: 0; }
+  .quota-kpi .quota-hero { font-size: 26px; }
+  .quota-kpi > :last-child { white-space: nowrap; overflow-x: auto; }
+  .quota-kpi > :last-child > div { flex-wrap: nowrap; }
+}
+@media (min-width: 1100px) and (min-height: 720px) and (max-height: 790px) {
+  .quota-activity { max-height: 68px; }
+  .quota-kpi { gap: 2px; }
+}
+
+.eco-strip { font-size: 14px; }
+.eco-value { margin-left: 0.25em; }
+@media (max-width: 239px) {
+  .eco-strip { flex-direction: column; font-size: 11px; }
+}
+@media (max-width: 67px) {
+  .eco-strip { font-size: min(9px, 18vw); }
+  .eco-value { margin-left: 0; }
+}
+
+/* Leave label space only for the individual unread chamber. */
+div:has(> .radar-frame) > .z-10 { padding-left: 12px; }
+div:has(> .radar-frame) > .flex:first-of-type { padding-left: 7px; }
+.icon-meter > .radar-frame > span { top: -3px; line-height: 8px; font-size: 7px; }

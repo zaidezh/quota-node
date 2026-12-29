@@ -6,6 +6,15 @@ export function resolveLang(lang?: string): AppLang {
 
 export interface I18nDict {
   // Common / Status
+  classicCard: string;
+  ecoText: string;
+  forecast: string;
+  reset_confirmed: string;
+  banked_credit: string;
+  notice: string;
+  verified: string;
+  markRead: string;
+  openSource: string;
   brand: string;
   offline: string;
   idle: string;
@@ -218,6 +227,15 @@ export interface I18nDict {
 
 const ZH: I18nDict = {
   brand: "QUOTA·NODE",
+  classicCard: "经典卡片",
+  ecoText: "纯文字省电风 (T3)",
+  forecast: "⚡预告",
+  reset_confirmed: "↻已重置",
+  banked_credit: "🎁已存额度",
+  notice: "ⓘ通知",
+  verified: "✅已实测到账",
+  markRead: "标记已读",
+  openSource: "打开原文",
   offline: "离线",
   idle: "空闲",
   syncing: "同步中",
@@ -440,6 +458,15 @@ const ZH: I18nDict = {
 
 const EN: I18nDict = {
   brand: "QUOTA·NODE",
+  classicCard: "Classic Card",
+  ecoText: "Pure-Text Eco (T3)",
+  forecast: "⚡Forecast",
+  reset_confirmed: "↻Reset",
+  banked_credit: "🎁Banked credit",
+  notice: "ⓘNotice",
+  verified: "✅Verified",
+  markRead: "Mark Read",
+  openSource: "Open Source",
   offline: "OFFLINE",
   idle: "IDLE",
   syncing: "SYNC",

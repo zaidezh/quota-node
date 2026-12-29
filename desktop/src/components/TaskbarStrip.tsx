@@ -1,3 +1,4 @@
+import { poolIndicator, radarPool, radarSummary, visualStyle } from "../telemetryState";
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronUp } from "lucide-react";
 import type {
@@ -162,6 +163,21 @@ function fmtPct0(v: number | null | undefined): string {
   return `${Math.round(v)}%`;
 }
 
+const RadarContext = React.createContext<TelemetrySnapshot["resetRadar"]>(undefined);
+
+function PoolBadge({ pool }: { pool: QuotaPoolData }) {
+  const mark = poolIndicator(React.useContext(RadarContext), pool.id);
+  if (!mark) return null;
+  return (
+    <span className={`radar-frame absolute inset-0 z-[15] pointer-events-none rounded-[inherit] border ${
+      mark === "⚡" ? "border-amber-300 text-amber-200" :
+      mark === "✓" ? "border-emerald-300 text-emerald-200" : "border-cyan-300 text-cyan-200"
+    }`}>
+      <span className="absolute -left-px -top-px rounded-sm bg-slate-950 text-[9px] font-bold leading-[10px]">{mark}</span>
+    </span>
+  );
+}
+
 interface FlatPoolEntry {
   key: string;
   displayTitle: string;
@@ -214,6 +230,7 @@ const StackedBarsCard: React.FC<{
             key={key}
             className="relative flex-1 min-h-0 rounded-[3px] overflow-hidden"
           >
+            <PoolBadge pool={pool} />
             <div className="absolute inset-0 pointer-events-none">
               <FeatheredLiquidLayer pool={pool} />
             </div>
@@ -288,6 +305,7 @@ const MiniSlimBarsCard: React.FC<{
             key={key}
             className="relative flex-1 min-h-0 rounded-[2.5px] overflow-hidden"
           >
+            <PoolBadge pool={pool} />
             <div className="absolute inset-0 pointer-events-none">
               <FeatheredLiquidLayer pool={pool} />
             </div>
@@ -357,8 +375,9 @@ const MiniIconButton: React.FC<{
             return (
               <div
                 key={key}
-                className="w-full h-[4px] rounded-full bg-black/45 overflow-hidden"
+                className="icon-meter relative w-full h-[4px] rounded-full bg-black/45"
               >
+                <PoolBadge pool={pool} />
                 <div
                   className="h-full rounded-full transition-[width] duration-150"
                   style={{
@@ -416,7 +435,8 @@ const PoolCompactTwoRowCell: React.FC<{
   const showRemote = !creditsMode && (remoteVal >= 0.005 || Boolean(pool.peerInFlight));
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[5px] py-[4px] leading-none">
+    <div className="relative rounded-[6px] flex-1 min-w-0 h-full flex flex-col justify-center gap-[3px] px-[5px] py-[4px] leading-none">
+      <PoolBadge pool={pool} />
       {/* Row 1: Short Name + Live Dot + Reset */}
       <div className="flex items-center justify-between gap-1 min-w-0">
         <span className="inline-flex items-center gap-[3px] text-[10px] leading-[1.15] font-semibold text-[#E6EEFC] truncate text-crisp">
@@ -568,7 +588,8 @@ const PoolThreeRowCell: React.FC<{
   }
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col justify-between px-[6px] py-[2px] leading-none">
+    <div className="relative rounded-[6px] flex-1 min-w-0 h-full flex flex-col justify-between px-[6px] py-[2px] leading-none">
+      <PoolBadge pool={pool} />
       {/* Row 1: Full Account Name + Calls/Urgent Alert + Reset Countdown */}
       <div className="flex items-center justify-between gap-1 min-w-0">
         <span className="text-[10.5px] leading-[1.18] font-semibold text-[#E6EEFC] truncate text-crisp">
@@ -745,6 +766,9 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
   const onlinePeers = (snapshot.peers ?? []).filter((p) => p.online).length;
   const hasData = snapshot.accounts.length > 0;
   const flatPools = flattenPools(snapshot.accounts);
+  const radar = radarSummary(snapshot.resetRadar);
+  const eco = visualStyle(config.visualStyle) === "text";
+  const degraded = radar.mode !== "off" && (!radar.healthy || radar.stale);
 
   const isNarrow = effectiveTier === "mini" || effectiveTier === "icon";
   const rightPillWidth =
@@ -771,10 +795,10 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
       className={`relative w-full h-full flex items-stretch ${
         isNarrow ? "gap-[3px]" : "gap-[4px]"
       } p-0 border-0 cursor-pointer select-none transition-colors duration-100 ${
-        flyoutOpen ? "bg-[#121826]/92" : "bg-transparent"
+        !eco && flyoutOpen ? "bg-[#121826]/92" : "bg-transparent"
       }`}
     >
-      {flyoutOpen && (
+      {!eco && flyoutOpen && (
         <div
           className="absolute inset-0 pointer-events-none z-20"
           style={{
@@ -784,86 +808,111 @@ export const TaskbarStrip: React.FC<TaskbarStripProps> = ({
         />
       )}
 
-      {effectiveTier === "icon" ? (
-        <MiniIconButton
-          pools={flatPools}
-          totalFlights={totalFlights}
-          onlinePeers={onlinePeers}
-          flyoutOpen={flyoutOpen}
-          hasData={hasData}
-        />
-      ) : (
-        <>
-          {!hasData ? (
-            <div
-              className="flex-1 min-w-0 h-full rounded-[7px] flex items-center justify-center gap-1.5 px-1.5 text-[10.5px] text-[#C6D3EA] border border-[#BFD4FA]/[0.20]"
-              style={{
-                background:
-                  "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(30, 40, 60, 0.92) 100%)",
-              }}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-live-dot shrink-0" />
-              {effectiveTier !== "mini" && (
-                <span className="truncate">{t.connectingBus}</span>
-              )}
-            </div>
-          ) : effectiveTier === "mini" ? (
-            <MiniSlimBarsCard pools={flatPools} showTag={(measuredWidth ?? 96) >= 98} />
-          ) : effectiveTier === "stacked" ? (
-            <StackedBarsCard pools={flatPools} showRate={(measuredWidth ?? 184) >= 194} />
-          ) : (
-            snapshot.accounts.map((acc) => (
-              <AccountBigCard
-                key={acc.id}
-                account={acc}
-                detailed={effectiveTier === "detailed"}
-                modelAliases={config.modelAliases}
-                t={t}
-              />
-            ))
-          )}
-
-          {/* Rightmost Independent Narrow Rounded Big Card */}
-          <div
-            className={`${rightPillWidth} shrink-0 h-full rounded-[7px] flex flex-col items-center justify-between py-[4px] border transition-colors ${
-              flyoutOpen
-                ? "border-[#60A5FA]/65"
-                : "border-[#BFD4FA]/[0.20] hover:border-[#BFD4FA]/[0.34]"
-            }`}
-            style={{
-              background: flyoutOpen
-                ? "linear-gradient(180deg, rgba(45, 68, 108, 0.94) 0%, rgba(30, 46, 78, 0.95) 100%)"
-                : "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
-              boxShadow:
-                "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
-            }}
-          >
-            <div className="flex flex-col items-center leading-none">
-              <span
-                className={`${
-                  effectiveTier === "mini" ? "text-[9.5px]" : "text-[11px]"
-                } font-bold tabular-nums leading-none text-crisp ${
-                  totalFlights > 0 ? "text-emerald-400" : "text-[#8B95AA]"
-                }`}
-              >
-                {totalFlights}
+      {degraded && <span className="absolute right-px top-px size-[5px] z-20 rounded-full bg-amber-400" />}
+      {eco ? (
+        <div className="eco-strip w-full flex items-center justify-evenly tabular-nums whitespace-nowrap font-semibold text-white leading-none">
+          {!hasData && "···"}
+          {flatPools.map(({ key, displayTitle, pool }) => {
+            const mark = poolIndicator(radar, pool.id);
+            const id = radarPool(pool.id);
+            const fallback = id === "codex" ? "龙" : id === "gemini" ? "哈" : "大";
+            const tag = ["OpenAI Pro", "Google Ultra", "Claude"].includes(displayTitle)
+              ? config.lang === "en" ? shortMiniTag(displayTitle) : fallback
+              : Array.from(displayTitle)[0] || fallback;
+            const value = isPoolCreditsMode(pool) ? fmtCreditsHero(pool.credits) : fmtPct0(pool.remPct);
+            return (
+              <span key={key} className="inline-flex items-center" title={displayTitle}>
+                {mark && <span className={mark === "⚡" ? "text-amber-300" :
+                  mark === "✓" ? "text-emerald-200" : "text-cyan-200"}>{mark}</span>}
+                {tag}<span className="eco-value">{value}</span>
               </span>
-              {onlinePeers > 0 && (
-                <span
-                  className="w-[4px] h-[4px] rounded-full bg-violet-400 mt-[2px]"
-                  title={`${onlinePeers} 台联动节点在线`}
-                />
-              )}
-            </div>
-            <ChevronUp
-              className={`${
-                effectiveTier === "mini" ? "w-2.5 h-2.5" : "w-3.5 h-3.5"
-              } leading-none transition-transform duration-150 ${
-                flyoutOpen ? "rotate-180 text-[#60A5FA]" : "text-[#9CA6BC]"
-              }`}
+            );
+          })}
+        </div>
+      ) : (
+        <RadarContext.Provider value={radar}>
+          {effectiveTier === "icon" ? (
+            <MiniIconButton
+              pools={flatPools}
+              totalFlights={totalFlights}
+              onlinePeers={onlinePeers}
+              flyoutOpen={flyoutOpen}
+              hasData={hasData}
             />
-          </div>
-        </>
+          ) : (
+            <>
+              {!hasData ? (
+                <div
+                  className="flex-1 min-w-0 h-full rounded-[7px] flex items-center justify-center gap-1.5 px-1.5 text-[10.5px] text-[#C6D3EA] border border-[#BFD4FA]/[0.20]"
+                  style={{
+                    background:
+                      "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(30, 40, 60, 0.92) 100%)",
+                  }}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-live-dot shrink-0" />
+                  {effectiveTier !== "mini" && (
+                    <span className="truncate">{t.connectingBus}</span>
+                  )}
+                </div>
+              ) : effectiveTier === "mini" ? (
+                <MiniSlimBarsCard pools={flatPools} showTag={(measuredWidth ?? 96) >= 98} />
+              ) : effectiveTier === "stacked" ? (
+                <StackedBarsCard pools={flatPools} showRate={(measuredWidth ?? 184) >= 194} />
+              ) : (
+                snapshot.accounts.map((acc) => (
+                  <AccountBigCard
+                    key={acc.id}
+                    account={acc}
+                    detailed={effectiveTier === "detailed"}
+                    modelAliases={config.modelAliases}
+                    t={t}
+                  />
+                ))
+              )}
+
+              {/* Rightmost Independent Narrow Rounded Big Card */}
+              <div
+                className={`${rightPillWidth} shrink-0 h-full rounded-[7px] flex flex-col items-center justify-between py-[4px] border transition-colors ${
+                  flyoutOpen
+                    ? "border-[#60A5FA]/65"
+                    : "border-[#BFD4FA]/[0.20] hover:border-[#BFD4FA]/[0.34]"
+                }`}
+                style={{
+                  background: flyoutOpen
+                    ? "linear-gradient(180deg, rgba(45, 68, 108, 0.94) 0%, rgba(30, 46, 78, 0.95) 100%)"
+                    : "linear-gradient(180deg, rgba(48, 62, 88, 0.90) 0%, rgba(34, 44, 66, 0.92) 55%, rgba(26, 35, 54, 0.94) 100%)",
+                  boxShadow:
+                    "inset 0 1px 0 rgba(226, 238, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.28)",
+                }}
+              >
+                <div className="flex flex-col items-center leading-none">
+                  <span
+                    className={`${
+                      effectiveTier === "mini" ? "text-[9.5px]" : "text-[11px]"
+                    } font-bold tabular-nums leading-none text-crisp ${
+                      totalFlights > 0 ? "text-emerald-400" : "text-[#8B95AA]"
+                    }`}
+                  >
+                    {totalFlights}
+                  </span>
+                  {onlinePeers > 0 && (
+                    <span
+                      className="w-[4px] h-[4px] rounded-full bg-violet-400 mt-[2px]"
+                      title={`${onlinePeers} 台联动节点在线`}
+                    />
+                  )}
+                </div>
+                <ChevronUp
+                  className={`${
+                    effectiveTier === "mini" ? "w-2.5 h-2.5" : "w-3.5 h-3.5"
+                  } leading-none transition-transform duration-150 ${
+                    flyoutOpen ? "rotate-180 text-[#60A5FA]" : "text-[#9CA6BC]"
+                  }`}
+                />
+              </div>
+            </>
+          )}
+        </RadarContext.Provider>
       )}
     </div>
   );

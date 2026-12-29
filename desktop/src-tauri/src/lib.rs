@@ -1092,6 +1092,12 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
 /// Compact, Windows-127-UTF16-safe dynamic tray hover summary.
 fn format_tray_tooltip(snapshot: &TelemetrySnapshot, cfg: &UserConfig) -> String {
     let is_en = cfg.lang == "en";
+    let mut prefix = String::new();
+    if snapshot.reset_radar.unread_count > 0 {
+        if let Some(n) = snapshot.reset_radar.active_notices.first() {
+            prefix = format!("⚡ {}\n", truncate_utf16(&n.title, 48));
+        }
+    }
     if snapshot.accounts.is_empty() {
         let text = if snapshot.source == "none" {
             if is_en {
@@ -1104,7 +1110,7 @@ fn format_tray_tooltip(snapshot: &TelemetrySnapshot, cfg: &UserConfig) -> String
         } else {
             "Quota Bar · 暂无额度数据"
         };
-        return truncate_utf16(text, WIN_TOOLTIP_MAX_UTF16);
+        return truncate_utf16(&(prefix + text), WIN_TOOLTIP_MAX_UTF16);
     }
 
     let flights = snapshot.active_flights.len();
@@ -1188,7 +1194,7 @@ fn format_tray_tooltip(snapshot: &TelemetrySnapshot, cfg: &UserConfig) -> String
         }
     }
 
-    truncate_utf16(&lines.join("\n"), WIN_TOOLTIP_MAX_UTF16)
+    truncate_utf16(&(prefix + &lines.join("\n")), WIN_TOOLTIP_MAX_UTF16)
 }
 
 fn patch_snapshot_account_names(snap: &mut TelemetrySnapshot, cfg: &UserConfig) {
@@ -1986,6 +1992,76 @@ async fn open_dashboard(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn ack_reset_radar(
+    state: State<'_, AppState>,
+    keys: Vec<String>,
+    all: bool,
+) -> Result<serde_json::Value, String> {
+    ipc_client::post_radar(
+        &state.client,
+        "/api/node/reset-radar/ack",
+        serde_json::json!({"keys":keys,"all":all}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn refresh_reset_radar(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    ipc_client::post_radar(
+        &state.client,
+        "/api/node/reset-radar/refresh",
+        serde_json::json!({}),
+    )
+    .await
+}
+
+fn external_url(raw: &str) -> Result<reqwest::Url, String> {
+    let invalid = "Invalid external URL";
+    if raw.chars().count() > 4096
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+        || !matches!(raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")),
+            Some(rest) if !rest.starts_with('/'))
+    {
+        return Err(invalid.into());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid)?;
+    if !url.has_host() {
+        return Err(invalid.into());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = external_url(&url)?;
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                verb: *const u16,
+                file: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+        let target: Vec<u16> = parsed.as_str().encode_utf16().chain(Some(0)).collect();
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let null = std::ptr::null();
+        if unsafe { ShellExecuteW(0, verb.as_ptr(), target.as_ptr(), null, null, 1) } > 32 {
+            return Ok(());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = parsed;
+    Err("Cannot open URL".into())
+}
+
+#[tauri::command]
 async fn node_api_request(
     state: State<'_, AppState>,
     method: String,
@@ -2075,6 +2151,9 @@ pub fn run() {
             open_dashboard,
             force_refresh,
             node_api_request,
+            ack_reset_radar,
+            refresh_reset_radar,
+            open_external_url,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -2493,6 +2572,7 @@ mod tests {
     fn tray_tooltip_formats_live_summary_within_windows_utf16_limit() {
         let cfg = UserConfig::default();
         let snap = TelemetrySnapshot {
+            reset_radar: TelemetrySnapshot::empty(None).reset_radar,
             daemon_gen: None,
             pace_window_sec: None,
             source: "live_mem".to_string(),
@@ -2658,6 +2738,46 @@ mod tests {
         pool.peer_in_flight = true;
         pool.credits_rate_live = Some(0.04);
         assert!(format_tray_tooltip(&snap, &cfg).contains("42.5cr ···"));
+    }
+
+    #[test]
+    fn unread_title_precedes_quota_in_tray() {
+        let mut snap = tray_credits_snapshot();
+        snap.reset_radar
+            .active_notices
+            .push(telemetry::ResetNoticeItem {
+                key: "k".into(),
+                pool: "codex".into(),
+                kind: "forecast".into(),
+                title: "Tomorrow".into(),
+                source_url: None,
+                verified_landed_at: None,
+                verified_codex_at: None,
+                verified_gemini_at: None,
+            });
+        let cfg = UserConfig::default();
+        assert!(!format_tray_tooltip(&snap, &cfg).contains("Tomorrow"));
+        snap.reset_radar.unread_count = 1;
+        let tip = format_tray_tooltip(&snap, &cfg);
+        assert!(tip.starts_with("⚡ Tomorrow"));
+        assert!(tip.encode_utf16().count() <= WIN_TOOLTIP_MAX_UTF16);
+    }
+
+    #[test]
+    fn validates_external_urls_without_launching() {
+        assert!(external_url("https://example.org/?a=1&b=2").is_ok());
+        for raw in [
+            "file:///foo",
+            "https://",
+            "http:///x",
+            "http://x a",
+            "http://x\n",
+            "https://x/'",
+            "http://x/\"",
+        ] {
+            assert!(external_url(raw).is_err());
+        }
+        assert!(external_url(&format!("http://x/{}", "a".repeat(4096))).is_err());
     }
 
     #[test]

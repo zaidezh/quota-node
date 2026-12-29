@@ -2,6 +2,7 @@
 target/
 **/target/
 **/*.rs.bk
+**/.cargo-ok
 
 # Frontend / Node build artifacts
 node_modules/

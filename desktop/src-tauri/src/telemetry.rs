@@ -135,7 +135,61 @@ pub struct PeerNodeSummary {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResetNoticeItem {
+    pub key: String,
+    pub pool: String,
+    pub kind: String,
+    pub title: String,
+    pub source_url: Option<String>,
+    pub verified_landed_at: Option<i64>,
+    pub verified_codex_at: Option<i64>,
+    pub verified_gemini_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetRadarSummary {
+    pub mode: String,
+    pub healthy: bool,
+    pub stale: bool,
+    pub unread_count: u64,
+    pub unread_codex: u64,
+    pub unread_gemini: u64,
+    pub active_notices: Vec<ResetNoticeItem>,
+}
+
+fn parse_reset_radar(r: &Value) -> ResetRadarSummary {
+    let active_notices = r["active_notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["unread"] != false && n["acked"] != true)
+        .map(|n| ResetNoticeItem {
+            key: as_str(n.get("key").or_else(|| n.get("notice_key"))).unwrap_or_default(),
+            pool: as_str(n.get("pool").or_else(|| n.get("provider"))).unwrap_or_default(),
+            kind: as_str(n.get("kind")).unwrap_or_default(),
+            title: as_str(n.get("title")).unwrap_or_default(),
+            source_url: as_str(n.get("source_url").or_else(|| n.get("url"))),
+            verified_landed_at: n["verified_landed_at"].as_i64(),
+            verified_codex_at: n["verified_codex_at"].as_i64(),
+            verified_gemini_at: n["verified_gemini_at"].as_i64(),
+        })
+        .collect();
+    ResetRadarSummary {
+        mode: as_str(r.get("mode")).unwrap_or_else(|| "off".into()),
+        healthy: r["healthy"].as_bool().unwrap_or(true),
+        stale: as_bool(r.get("stale")),
+        unread_count: as_u64(r.get("unread_count")),
+        unread_codex: as_u64(r.get("unread_codex")),
+        unread_gemini: as_u64(r.get("unread_gemini")),
+        active_notices,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
+    pub reset_radar: ResetRadarSummary,
     #[serde(rename = "daemonGen")]
     pub daemon_gen: Option<u64>,
     #[serde(rename = "paceWindowSec")]
@@ -219,6 +273,7 @@ pub struct CachedExtras {
 impl TelemetrySnapshot {
     pub fn empty(err: Option<String>) -> Self {
         Self {
+            reset_radar: parse_reset_radar(&Value::Null),
             daemon_gen: None,
             pace_window_sec: None,
             source: "none".to_string(),
@@ -768,6 +823,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     };
 
     TelemetrySnapshot {
+        reset_radar: parse_reset_radar(&root["reset_radar"]),
         daemon_gen: root.get("daemon_gen").and_then(Value::as_u64),
         pace_window_sec: root.get("pace_window_sec").and_then(Value::as_u64),
         source: "live_mem".to_string(),
@@ -972,6 +1028,40 @@ pub async fn trigger_force_refresh(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn radar_bridge_defaults_and_maps_unread() {
+        let bridge = |live| {
+            serde_json::to_value(parse_live_fast(
+                &live,
+                &UserConfig::default(),
+                &CachedExtras::default(),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            bridge(json!({}))["resetRadar"],
+            json!({
+                "mode":"off","healthy":true,"stale":false,"unreadCount":0,
+                "unreadCodex":0,"unreadGemini":0,"activeNotices":[]
+            })
+        );
+        let live = bridge(json!({"reset_radar":{"mode":"builtin","unread_count":1,
+            "unread_gemini":1,"active_notices":[{"key":"k","pool":"gemini",
+            "kind":"forecast","title":"Soon","source_url":"https://example.org",
+            "verified_landed_at":123,"verified_codex_at":0,"verified_gemini_at":456}]}}));
+        let radar = &live["resetRadar"];
+        let notice = &radar["activeNotices"][0];
+        assert_eq!(notice["verifiedLandedAt"], 123);
+        assert_eq!(notice["verifiedCodexAt"], 0);
+        assert_eq!(notice["verifiedGeminiAt"], 456);
+        assert_eq!(radar["unreadGemini"], 1);
+        assert_eq!(radar["unreadCodex"], 0);
+        assert_eq!(
+            radar["activeNotices"][0]["sourceUrl"],
+            "https://example.org"
+        );
+    }
 
     #[test]
     fn live_bridges_pace_window_and_sustained_rates_for_all_pools() {

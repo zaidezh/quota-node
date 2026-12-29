@@ -1,3 +1,5 @@
+import { ResetBanner } from "./ResetBanner";
+import { visualStyle } from "../telemetryState";
 import React, { useEffect, useState } from "react";
 import {
   Activity,
@@ -397,7 +399,16 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
 
         {/* Collapsible Inline Settings Drawer */}
         {showSettings && (
-          <div className="px-3 py-2.5 border-b border-white/[0.10] bg-[#141925] space-y-2 text-[11px] shrink-0">
+          <div className="px-3 py-2.5 border-b border-white/[0.10] bg-[#141925] space-y-2 text-[11px] shrink-0 max-h-[60vh] overflow-y-auto">
+            <div className="flex gap-1">
+              {(["card", "text"] as const).map(style => (
+                <button key={style} aria-pressed={visualStyle(config.visualStyle) === style}
+                  onClick={() => patchConfig({ visualStyle: style })}
+                  className="flex-1 rounded border border-white/10 py-1 cursor-pointer text-slate-300 aria-pressed:bg-blue-600 aria-pressed:text-white">
+                  {style === "text" ? t.ecoText : t.classicCard}
+                </button>
+              ))}
+            </div>
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[#9AA5BC] shrink-0">{t.maxBarState}</span>
@@ -597,6 +608,7 @@ export const FlyoutPanel: React.FC<FlyoutPanelProps> = ({
 
         {/* Account Cards Body */}
         <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+          <ResetBanner snapshot={snapshot} lang={lang} />
           {snapshot.accounts.map((acc) => (
             <div
               key={acc.id}

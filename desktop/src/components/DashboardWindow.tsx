@@ -1,3 +1,4 @@
+import { ResetBanner } from "./ResetBanner";
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -200,7 +201,7 @@ const KpiPoolCard: React.FC<{
   return (
     <ArchPanel
       glowColor={isBurning ? accent : undefined}
-      bodyClassName="p-4 flex flex-col justify-between gap-3"
+      bodyClassName="quota-kpi p-4 flex flex-col justify-between gap-3"
     >
       {/* Top row: identity + pace badge */}
       <div className="flex items-center justify-between gap-2">
@@ -245,7 +246,7 @@ const KpiPoolCard: React.FC<{
       {/* Hero Readout + Burn Rate */}
       <div className="flex items-end justify-between gap-2 font-mono">
         <div className="flex items-baseline gap-1.5">
-          <span className={`text-[34px] font-bold tracking-[-0.03em] tabular-nums leading-none ${creditsMode ? "text-[#FDE68A]" : "text-[#EDF0F5]"}`}>
+          <span className={`quota-hero text-[34px] font-bold tracking-[-0.03em] tabular-nums leading-none ${creditsMode ? "text-[#FDE68A]" : "text-[#EDF0F5]"}`}>
             {creditsMode
               ? fmtCreditsHeroNumber(pool.credits)
               : pool.remPct !== null && pool.remPct !== undefined
@@ -1132,7 +1133,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const totalLinksCount = nodeTelemetry ? nodeTelemetry.links.length : 0;
 
   return (
-    <div className="w-full h-full flex flex-col arch-canvas text-[#EDF0F5] overflow-hidden">
+    <div className="w-full h-screen flex flex-col arch-canvas text-[#EDF0F5] overflow-hidden">
       {/* Calm Architectural Header */}
       <header className="shrink-0 flex items-center justify-between gap-3 px-5 h-[48px] border-b border-white/[0.07] bg-[#12151B]/95">
         <div className="flex items-center gap-6 min-w-0 h-full">
@@ -1457,7 +1458,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         className={`flex-1 min-h-0 ${
           activeTab === "quota" && chartExpanded
             ? "p-0 overflow-hidden flex flex-col"
-            : "overflow-y-auto px-3.5 py-3"
+            : activeTab === "quota" ? "quota-view overflow-y-auto px-3.5 py-3" : "overflow-y-auto px-3.5 py-3"
         }`}
       >
         {activeTab === "quota" && (() => {
@@ -1749,6 +1750,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           if (chartExpanded) {
             return (
               <div className="flex-1 min-h-0 flex flex-col bg-[#12151B]">
+                <ResetBanner snapshot={snapshot} lang={lang} />
                 {unifiedToolbar}
                 {trajectoryContent}
               </div>
@@ -1756,20 +1758,21 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
           }
 
           return (
-          <div className="space-y-3">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <div className="quota-stack flex flex-col gap-3">
+            <ResetBanner snapshot={snapshot} lang={lang} />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 shrink-0">
               {allPools.map(({ account, pool }) => (
                 <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
               ))}
             </div>
 
-            <div className="arch-panel overflow-hidden h-[calc(100vh-268px)] min-h-[450px] flex flex-col">
+            <div className="quota-chart arch-panel overflow-hidden h-[calc(100vh-268px)] min-h-[450px] flex flex-col">
               {unifiedToolbar}
               {trajectoryContent}
             </div>
 
             {!chartExpanded && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              <div className="quota-activity grid grid-cols-1 lg:grid-cols-12 gap-3">
                 <ArchPanel
                   title={t.flights}
                   className="lg:col-span-4"

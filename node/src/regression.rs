@@ -64,11 +64,18 @@ pub(crate) fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord
 pub(crate) fn test_api(state: NodeState) -> ApiCtx {
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     ApiCtx {
+        reset_radar: state.reset_radar.clone(),
+        radar_refresh_tx: mpsc::channel(1).0,
+        config_writer: Default::default(),
+        process: Default::default(),
+        latency: Default::default(),
         history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown,
         state: Arc::new(RwLock::new(state)),
         config_path: PathBuf::new(),
-        config_generation: tokio::sync::watch::channel(1).0,
+        mesh_generation: tokio::sync::watch::channel(1).0,
+        probe_generation: tokio::sync::watch::channel(1).0,
+        radar_config_generation: tokio::sync::watch::channel(1).0,
         probe_ready: tokio::sync::watch::channel(1).1,
         force_tx: mpsc::channel(1).0,
         relay_tx: broadcast::channel(1).0,
@@ -3518,7 +3525,11 @@ fn stale_positive_drop_advances_even_below_the_gate_without_training() {
     assert_eq!(st.cloud_bursts[pool as usize][0].delta_pct, 0.25);
 }
 
-fn synthetic_debit(t: f64, pool: PoolCode, actual_ubp: i64) -> crate::codec::ColumnarDebitRecord {
+pub(crate) fn synthetic_debit(
+    t: f64,
+    pool: PoolCode,
+    actual_ubp: i64,
+) -> crate::codec::ColumnarDebitRecord {
     crate::codec::ColumnarDebitRecord {
         relay_ttl: None,
         source_version: None,
@@ -5197,12 +5208,19 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     let state = Arc::new(RwLock::new(node));
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        reset_radar: state.read().await.reset_radar.clone(),
+        radar_refresh_tx: mpsc::channel(1).0,
+        config_writer: Default::default(),
+        process: Default::default(),
+        latency: Default::default(),
         history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown,
         state: state.clone(),
         config_path: PathBuf::new(),
         force_tx: mpsc::channel(1).0,
-        config_generation: tokio::sync::watch::channel(1).0,
+        mesh_generation: tokio::sync::watch::channel(1).0,
+        probe_generation: tokio::sync::watch::channel(1).0,
+        radar_config_generation: tokio::sync::watch::channel(1).0,
         probe_ready: tokio::sync::watch::channel(1).1,
         relay_tx: broadcast::channel(16).0,
     };
@@ -5858,11 +5876,18 @@ async fn shutdown_waits_for_archive_cleanup_even_after_request_cancellation() {
         let state = Arc::new(RwLock::new(st));
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let ctx = ApiCtx {
+            reset_radar: state.read().await.reset_radar.clone(),
+            radar_refresh_tx: mpsc::channel(1).0,
+            config_writer: Default::default(),
+            process: Default::default(),
+            latency: Default::default(),
             history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
             state: state.clone(),
             shutdown,
             config_path: PathBuf::new(),
-            config_generation: tokio::sync::watch::channel(1).0,
+            mesh_generation: tokio::sync::watch::channel(1).0,
+            probe_generation: tokio::sync::watch::channel(1).0,
+            radar_config_generation: tokio::sync::watch::channel(1).0,
             probe_ready: tokio::sync::watch::channel(1).1,
             force_tx: mpsc::channel(1).0,
             relay_tx: broadcast::channel(1).0,
@@ -5911,11 +5936,18 @@ async fn shutdown_drains_active_http_and_persists_every_admitted_debit() {
     let state = Arc::new(RwLock::new(dir.boot()));
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        reset_radar: state.read().await.reset_radar.clone(),
+        radar_refresh_tx: mpsc::channel(1).0,
+        config_writer: Default::default(),
+        process: Default::default(),
+        latency: Default::default(),
         history_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         shutdown: shutdown.clone(),
         state: state.clone(),
         config_path: PathBuf::new(),
-        config_generation: tokio::sync::watch::channel(1).0,
+        mesh_generation: tokio::sync::watch::channel(1).0,
+        probe_generation: tokio::sync::watch::channel(1).0,
+        radar_config_generation: tokio::sync::watch::channel(1).0,
         probe_ready: tokio::sync::watch::channel(1).1,
         force_tx: mpsc::channel(1).0,
         relay_tx: broadcast::channel(8).0,
@@ -6662,4 +6694,231 @@ fn same_tick_replacement_keeps_an_intervening_authoritative_curve() {
     assert_eq!((p.step_count, p.residual_samples), (1, 1));
     assert_eq!((p.oos_windows, st.fitter.consensus_updates), (0, 0));
     assert_eq!(st.fitter.anchor_validation[0], Default::default());
+}
+
+fn ratio_poll(st: &mut NodeState, t: f64, rem: f64, balance: f64) {
+    let mut a = reading(PoolCode::Codex, t, rem);
+    a.credits = Some(balance);
+    a.reset_ts_sec = 50_000;
+    st.record_anchor(a, false, true);
+}
+
+fn ratio_json(st: &NodeState, now: f64) -> serde_json::Value {
+    if let Some(job) = st.ratio_rebuild(now) {
+        st.publish_ratio(now, job.run().unwrap());
+    }
+    let mut telemetry = st.build_node_telemetry_json(now);
+    let r = telemetry["credits_ratio"].take();
+    let live = &st.build_live_json(now)["codex"];
+    for (field, key) in [
+        ("credits_ratio_status", "status"),
+        ("credits_per_1pct", "cr_per_1pct"),
+        ("credits_per_1m_equiv_out", "cr_per_1m_equiv_out"),
+        ("credits_equiv_pct", "equivalent_pct_remaining"),
+    ] {
+        assert_eq!(live.get(field), r.get(key));
+    }
+    r
+}
+
+#[tokio::test]
+async fn credits_ratio_rejects_rebuild_superseded_by_late_debit() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    ratio_poll(&mut st, 1000., 0., 500.);
+    ratio_poll(&mut st, 1010., 0., 450.);
+    let ctx = test_api(st);
+    let job = ctx.state.read().await.ratio_rebuild(1020.).unwrap();
+    let mut debit = synthetic_debit(1005., PoolCode::Codex, 1);
+    debit.equiv_out_tokens = 100_000;
+    ctx.state
+        .write()
+        .await
+        .record_debit("local", "gpt-5", debit)
+        .unwrap();
+    let output = tokio::task::spawn_blocking(move || job.run())
+        .await
+        .unwrap()
+        .unwrap();
+    let st = ctx.state.read().await;
+    st.publish_ratio(1020., output);
+    assert_eq!(
+        st.build_live_json(1020.)["codex"]["credits_ratio_status"],
+        "uncached"
+    );
+    assert_eq!(ratio_json(&st, 1020.)["clean_windows"], 1);
+}
+
+#[tokio::test]
+async fn credits_ratio_replays_shuffled_windows_late_debits_and_archive_overlap() {
+    let mut baseline = None;
+    for order in [
+        [0, 4, 1, 5, 2, 6, 3],
+        [3, 1, 0, 2, 6, 5, 4],
+        [6, 4, 5, 0, 3, 2, 1],
+    ] {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for i in order {
+            if i < 4 {
+                ratio_poll(&mut st, 1000. + 10. * i as f64, 0., 1000. - 54.5 * i as f64);
+            } else {
+                let mut d = synthetic_debit(1000. + 10. * (i - 4) as f64, PoolCode::Codex, 7);
+                d.equiv_out_tokens = 100_000;
+                st.record_debit(if i == 5 { "peer" } else { "local" }, "gpt-5", d)
+                    .unwrap();
+            }
+            // Prime the cache between corrections, including unlinked drops.
+            ratio_json(&st, 1040.);
+        }
+        for (t, pool) in [
+            (999.9, PoolCode::Codex),
+            (1030., PoolCode::Codex),
+            (1011., PoolCode::Gemini),
+        ] {
+            let mut d = synthetic_debit(t, pool, 10_000);
+            d.equiv_out_tokens = 1_000_000;
+            st.record_debit("local", "other", d).unwrap();
+        }
+        let expected = ratio_json(&st, 1040.);
+        assert_eq!(expected["status"], "calibrating", "{expected}");
+        assert_eq!(expected["cr_per_1pct"], 573.68);
+        assert_eq!(expected["cr_per_1m_equiv_out"], 545.);
+        assert_eq!(expected["equivalent_pct_remaining"], 1.46);
+        assert_eq!(expected["total_clean_equiv_out_tokens"], 300_000);
+        let window = &expected["recent_windows"][0];
+        assert_eq!(window["est_ubp"], 28500);
+        assert_eq!(window["start_ts"], 1000.);
+        assert_eq!(window["end_ts"], 1030.);
+        assert_eq!(window["delta_cr"], 163.5);
+        assert_eq!(window["est_pct"], 0.285);
+        assert_eq!(window["accepted"], true);
+        assert_eq!(ratio_json(&st, 1000.)["status"], "unobserved");
+        assert_eq!(ratio_json(&st, 1010.)["clean_windows"], 1);
+        assert_eq!(&expected, baseline.get_or_insert_with(|| expected.clone()));
+        let duplicate = st.uncompacted_debits[0].clone();
+        compact(st).await;
+        let mut cold = dir.boot();
+        assert!(cold.uncompacted_debits.is_empty());
+        cold.uncompacted_debits.push(duplicate);
+        assert_eq!(ratio_json(&cold, 1040.), expected);
+        cold.prune_rates(100_000.);
+        assert_eq!(ratio_json(&cold, 100_000.), expected);
+        cold.fitter
+            .profiles
+            .get_mut("gpt-5")
+            .unwrap()
+            .kappa_ubp_per_ktok = 100;
+        assert_eq!(ratio_json(&cold, 1040.)["cr_per_1pct"], 545.);
+    }
+}
+
+#[test]
+fn credits_ratio_rollover_unlinked_rebound_and_confirmed_topup() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    for (t, rem, balance) in [
+        (1000., 1., 600.),
+        (1010., 0., 524.17),
+        (1020., 0., 600.),
+        (1030., 0., 524.17),
+        (1040., 0., 500.),
+        (1050., 0., 800.),
+        (1110., 0., 790.),
+        (1120., 0., 740.),
+    ] {
+        ratio_poll(&mut st, t, rem, balance);
+    }
+    let r = ratio_json(&st, 1120.);
+    assert_eq!(r["status"], "unobserved");
+    assert_eq!(r["rejected_windows"], 3);
+    let windows = &r["recent_windows"];
+    assert_eq!(windows[0]["reject_reason"], "rollover_overlap");
+    assert_eq!(windows[0]["delta_cr_x100"], 7583);
+    assert_eq!(windows[1]["reject_reason"], "unlinked_only");
+    assert_eq!(windows[1]["delta_cr_x100"], 2417);
+    assert_eq!(windows[2]["delta_cr_x100"], 5000);
+    assert_eq!(windows[2]["start_ds"], 11100);
+}
+
+#[tokio::test]
+async fn credits_ratio_archived_window_is_retracted_by_late_winner() {
+    let dir = TestDir::new();
+    let mut st = dir.boot();
+    ratio_poll(&mut st, 1000., 0., 1000.);
+    let mut d = synthetic_debit(1001., PoolCode::Codex, 1);
+    d.equiv_out_tokens = 100_000;
+    st.record_debit("local", "gpt-5", d).unwrap();
+    ratio_poll(&mut st, 1020., 0., 950.);
+    compact(st).await;
+    let mut st = dir.boot();
+    assert_eq!(ratio_json(&st, 1030.)["status"], "calibrating");
+    ratio_poll(&mut st, 1010., 0., 1000.);
+    let corrected = ratio_json(&st, 1030.);
+    assert_eq!(corrected["status"], "unobserved");
+    assert_eq!(
+        corrected["recent_windows"][0]["reject_reason"],
+        "unlinked_only"
+    );
+    let mut replacement = reading(PoolCode::Codex, 1020., 0.);
+    replacement.reset_ts_sec = 50_000;
+    replacement.origin_node = "z-peer".into();
+    replacement.credits = Some(1000.);
+    st.record_anchor(replacement, false, true);
+    let retracted = ratio_json(&st, 1030.);
+    assert_eq!(retracted["recent_windows"], serde_json::json!([]));
+    compact(st).await;
+    assert_eq!(ratio_json(&dir.boot(), 1030.), retracted);
+}
+
+#[test]
+fn uncompacted_recovery_matches_incremental_mixed_peer_order() {
+    let dir = TestDir::new();
+    let now = 6100.;
+    let mut live = dir.boot_at("local", now);
+    for batch in 0..200 {
+        let start = 1000 + batch * 25;
+        for offset in 0..25 {
+            let d = synthetic_debit((start + offset) as f64, PoolCode::Codex, 95);
+            live.record_debit("local", "gpt-5", d).unwrap();
+        }
+        for offset in [12, 0] {
+            let mut a = reading(
+                PoolCode::Codex,
+                (start + offset) as f64,
+                (100 - batch / 2) as f64,
+            );
+            a.reset_ts_sec = 50_000;
+            a.origin_node = if offset == 0 { "peer-a" } else { "peer-b" }.into();
+            a.source_version = Some((1, batch as u64 + 1));
+            a.credits = Some(1000.);
+            live.record_anchor(a, false, true);
+        }
+    }
+    live.store.flush_wal().unwrap();
+    assert_eq!(live.persisted_anchors.len(), 400);
+    let pools = serde_json::to_vec(&live.pools).unwrap();
+    let codex = live.build_live_json(now)["codex"].clone();
+    let NodeState {
+        fitter,
+        cloud_bursts,
+        series,
+        uncompacted_debits,
+        persisted_anchors,
+        store,
+        ..
+    } = live;
+    drop(store);
+    let start = std::time::Instant::now();
+    let cold = dir.boot_at("local", now);
+    let elapsed = start.elapsed();
+    eprintln!("5000 debits and 400 interleaved peer polls recovered in {elapsed:?}");
+    assert!(elapsed.as_secs_f64() < if cfg!(debug_assertions) { 10. } else { 3. });
+    assert_eq!(cold.persisted_anchors, persisted_anchors);
+    assert_eq!(cold.uncompacted_debits, uncompacted_debits);
+    assert_eq!(cold.series, series);
+    assert_eq!(cold.fitter, fitter);
+    assert_eq!(cold.cloud_bursts, cloud_bursts);
+    assert_eq!(serde_json::to_vec(&cold.pools).unwrap(), pools);
+    assert_eq!(cold.build_live_json(now)["codex"], codex);
 }
