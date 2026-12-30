@@ -2520,6 +2520,7 @@ mod tests {
         hours_until_reset: Option<f64>,
     ) -> QuotaPoolData {
         QuotaPoolData {
+            forecast_fields: Default::default(),
             id: id.to_string(),
             label: label.to_string(),
             short_tag: id.to_string(),
@@ -2572,6 +2573,8 @@ mod tests {
     fn tray_tooltip_formats_live_summary_within_windows_utf16_limit() {
         let cfg = UserConfig::default();
         let snap = TelemetrySnapshot {
+            t: None,
+            forecast_schema_version: None,
             reset_radar: TelemetrySnapshot::empty(None).reset_radar,
             daemon_gen: None,
             pace_window_sec: None,

@@ -52,6 +52,8 @@ export interface I18nDict {
   refreshTick: string;
   paceWindowLabel: string;
   paceWindowHint: string;
+  trendLabel: string;
+  windowLabel: string;
   peerProtocol: string;
   modeLowBw: string;
   modeRealtime: string;
@@ -269,8 +271,10 @@ const ZH: I18nDict = {
   placeLeftEdge: "最左端",
   placeAuto: "自动",
   refreshTick: "周期",
-  paceWindowLabel: "续航/参考线窗(s)",
-  paceWindowHint: "影响卡片配速、续航与图表走势预测线 (30–86400s)",
+  paceWindowLabel: "消耗预测窗口 (秒)",
+  trendLabel: "长期趋势",
+  windowLabel: "窗口预测",
+  paceWindowHint: "影响全部泳道实线、续航和配速。长期虚线独立计算 (30–86400s)",
   peerProtocol: "联动协议",
   modeLowBw: "低流量",
   modeRealtime: "极速",
@@ -500,8 +504,10 @@ const EN: I18nDict = {
   placeLeftEdge: "EDGE",
   placeAuto: "AUTO",
   refreshTick: "TICK",
-  paceWindowLabel: "ETA/FORECAST (s)",
-  paceWindowHint: "Controls pace badge, ETA endurance & chart forecast line (30–86400s)",
+  paceWindowLabel: "Forecast window (s)",
+  trendLabel: "Long-term trend",
+  windowLabel: "Window",
+  paceWindowHint: "Controls pace, ETA and solid forecasts for all pools. Dashed trends are independent (30–86400s)",
   peerProtocol: "SYNC",
   modeLowBw: "LOW-BW",
   modeRealtime: "TURBO",

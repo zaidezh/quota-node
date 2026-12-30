@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppLang, BucketDebitEvent, HistorySeriesPoint } from "../types";
+import { windowLabel, type Predictions } from "../forecast";
 import { useI18n } from "../i18n";
 import { createModelAliasResolver } from "../modelAliases";
 import {
@@ -21,7 +22,6 @@ import {
 } from "../chartSeries";
 import {
   fmtCreditsAxis,
-  fmtCreditsHero,
   fmtCreditsNumber,
   isCodexRemExhausted,
 } from "../creditsFormat";
@@ -31,6 +31,9 @@ export type ViewMode = "buckets" | "overlay";
 export type BucketDensity = "ultra" | "fine" | "std";
 
 export interface PoolMeta {
+  prediction?: Predictions;
+  creditPrediction?: Predictions;
+  windowSec?: number;
   name: string;
   remPct: number | null;
   serverRemInt?: number | null;
@@ -830,36 +833,49 @@ export function sliceCreditsForWindow(
   return out;
 }
 
-function buildForecastPath(
-  nowUnix: number,
-  tEnd: number,
-  curVal: number | null,
-  ratePerH: number,
-  rateThreshold: number,
-  toX: (t: number) => number,
-  toY: (v: number) => number
-): string {
-  if (
-    curVal === null ||
-    !Number.isFinite(curVal) ||
-    ratePerH <= rateThreshold ||
-    tEnd <= nowUnix
-  ) {
-    return "";
-  }
-  const xNow = toX(nowUnix);
-  const xEnd = toX(tEnd);
-  if (curVal <= 0) {
-    const y0 = toY(0);
-    return `M${xNow.toFixed(1)},${y0.toFixed(1)} L${xEnd.toFixed(1)},${y0.toFixed(1)}`;
-  }
-  const tZero = nowUnix + (curVal / ratePerH) * 3600;
-  if (tZero < tEnd) {
-    const y0 = toY(0);
-    return `M${xNow.toFixed(1)},${toY(curVal).toFixed(1)} L${toX(tZero).toFixed(1)},${y0.toFixed(1)} L${xEnd.toFixed(1)},${y0.toFixed(1)}`;
-  }
-  const endVal = Math.max(0, curVal - ratePerH * ((tEnd - nowUnix) / 3600));
-  return `M${xNow.toFixed(1)},${toY(curVal).toFixed(1)} L${xEnd.toFixed(1)},${toY(endVal).toFixed(1)}`;
+type ForecastLane = {
+  meta: PoolMeta;
+  isCredits: boolean;
+  domain: { to: number };
+  toX: (t: number) => number;
+};
+
+function laneRates(lane: ForecastLane) {
+  const p = lane.isCredits ? lane.meta.creditPrediction : lane.meta.prediction;
+  const old = lane.isCredits ? lane.meta.creditsRatePerH : lane.meta.ratePctPerH;
+  return { ...p, rate: p ? p.rate : old ?? null, trend: p?.trend ?? null };
+}
+
+function creditExtent(lane: ForecastLane, now: number, current: number | null) {
+  if (current === null) return [];
+  const hours = Math.max(0, Math.min(lane.domain.to, lane.meta.resetUnix ?? Infinity) - now) / 3600;
+  const { rate, trend } = laneRates(lane);
+  return [current, ...[rate, trend].flatMap(r => r && r > 0 ? [Math.max(0, current - r * hours)] : [])];
+}
+
+function forecastPaths(
+  lane: ForecastLane, now: number, current: number | null,
+  dom: { minY: number; maxY: number }, toY: (v: number) => number
+) {
+  const end = Math.min(lane.domain.to, lane.meta.resetUnix ?? Infinity);
+  const { rate, trend } = laneRates(lane);
+  return [rate, trend].map((r) => {
+    if (current == null || !Number.isFinite(current) || !r || r <= 0 || !Number.isFinite(r)) return "";
+    const start = now + Math.max(0, (current - dom.maxY) * 3600 / r);
+    const stop = Math.min(end, now + (current - Math.max(0, dom.minY)) * 3600 / r);
+    if (stop <= start) return "";
+    const point = (t: number) =>
+      lane.toX(t).toFixed(1) + "," + toY(current - r * (t - now) / 3600).toFixed(1);
+    return "M" + point(start) + " L" + point(stop);
+  });
+}
+
+function forecastLines(paths: string[], color: string) {
+  return paths.map((d, i) => d && (
+    <path key={i} d={d} fill="none" stroke={color} strokeOpacity={i ? 0.64 : 0.75}
+      strokeWidth={1.5} strokeDasharray={i ? "7 4" : undefined}
+      data-forecast={i ? "trend" : "window"} />
+  ));
 }
 
 function isolatedPoints(
@@ -2027,22 +2043,10 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
   }, [codexCreditsAxis, codexPts, codexStepPts, geminiPts, claudePts, autoZoom]);
   const overlayCreditsDomain = useMemo(() => {
     if (!codexCreditsAxis) return null;
-    const curCr = effectiveLiveCredits;
-    const crRate = pools.codex.creditsRatePerH ?? 0;
-    const extras: number[] = [];
-    if (curCr !== null && nowUnix >= domains.codex.from && nowUnix <= domains.codex.to) {
-      extras.push(curCr);
-    }
-    if (
-      curCr !== null &&
-      crRate > 0.05 &&
-      nowUnix >= domains.codex.from &&
-      nowUnix < domains.codex.to - 60
-    ) {
-      extras.push(Math.max(0, curCr - crRate * ((domains.codex.to - nowUnix) / 3600)));
-    }
+    const extras = nowUnix >= domains.codex.from && nowUnix <= domains.codex.to
+      ? creditExtent(lanes[0], nowUnix, effectiveLiveCredits) : [];
     return computeCreditsYDomain(codexCreditsPts, autoZoom, extras);
-  }, [codexCreditsAxis, codexCreditsPts, autoZoom, effectiveLiveCredits, pools.codex.creditsRatePerH, domains.codex, nowUnix]);
+  }, [codexCreditsAxis, codexCreditsPts, autoZoom, effectiveLiveCredits, lanes, domains.codex, nowUnix]);
 
   const tooltipData = useMemo(() => {
     if (!hoverInfo) return null;
@@ -2055,24 +2059,12 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
         lane.isCredits &&
         hasDisconnectedCreditsEndpoint(lane.pts, nowUnix, lane.domain, effectiveLiveCredits) &&
         Math.abs(lane.toX(tAt) - lane.toX(nowUnix)) <= 8;
-      let isFuture = tAt > nowUnix + 30;
+      const rates = laneRates(lane);
+      const current = lane.isCredits ? effectiveLiveCredits
+        : lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
+      const isFuture = tAt > nowUnix && !(nearDisconnectedCr && !rates.rate && !rates.trend);
       let val: number | null = null;
-      if (isFuture && lane.isCredits) {
-        const curCr = effectiveLiveCredits;
-        const crRate = lane.meta.creditsRatePerH ?? 0;
-        if (curCr !== null && crRate > 0.05) {
-          val = Math.max(0, curCr - crRate * ((tAt - nowUnix) / 3600));
-        } else if (nearDisconnectedCr) {
-          // Honor 8px pixel-radius hit testing even slightly right of `nowUnix` on wide domains (R31-11).
-          val = effectiveLiveCredits;
-          isFuture = false;
-        }
-      } else if (isFuture && lane.meta.ratePctPerH > 0) {
-        const curPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
-        if (curPct !== null) {
-          val = Math.max(0, curPct - lane.meta.ratePctPerH * ((tAt - nowUnix) / 3600));
-        }
-      } else if (!isFuture) {
+      if (!isFuture) {
         const isBreak = lane.isCredits
           ? isCreditsSeriesBreak
           : (dt: number, dv: number) => isSeriesBreak(dt, dv, lane.id === "codex");
@@ -2084,16 +2076,17 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       const bk = tAt > nowUnix ? null : lane.bk.buckets.find(
         (b) => tAt >= b.t0 && (tAt < b.t1 || (tAt === Math.min(nowUnix, lane.domain.to) && tAt === b.t1))
       ) ?? null;
-      return { lane, tAt, isFuture, val, bk };
+      return { lane, tAt, isFuture, val, bk, rates, current };
     };
-    const items = lanes.map(evalLane);
     const activeLane = lanes[hoverInfo.laneIdx] || lanes[0];
+    const active = evalLane(activeLane);
+    const items = viewMode === "buckets" && active.isFuture ? [active] : lanes.map(evalLane);
     const anchorX =
       axisMode === "reset_align" && hoverInfo.relSecLeft !== undefined
         ? padL + (1 - hoverInfo.relSecLeft / SEVEN_DAYS) * plotW
         : activeLane.toX(hoverInfo.t);
     return { items, anchorX, primaryT: hoverInfo.t, relSecLeft: hoverInfo.relSecLeft };
-  }, [hoverInfo, lanes, axisMode, nowUnix, padL, plotW, effectiveLiveCredits, effectiveLiveCodexRemPct]);
+  }, [hoverInfo, lanes, axisMode, viewMode, nowUnix, padL, plotW, effectiveLiveCredits, effectiveLiveCodexRemPct]);
 
   // Precompute expensive per-lane SVG curve geometry decoupled from `hoverInfo` & `dragState` (H6)
   // so 120Hz mouse hover / drag-to-zoom never re-runs curve coloring or SVG path formatting.
@@ -2106,21 +2099,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
         const hasFuture = nowUnix < lane.domain.to - 60;
 
         const curCredits = lane.isCredits ? effectiveLiveCredits : null;
-        const creditsRate = lane.isCredits ? (lane.meta.creditsRatePerH ?? 0) : 0;
-        const forecastCreditsEnd =
-          lane.isCredits && hasFuture && nowInLane && curCredits !== null && creditsRate > 0.05
-            ? Math.max(0, curCredits - creditsRate * ((lane.domain.to - nowUnix) / 3600))
-            : null;
-
         const dom = lane.isCredits
-          ? computeCreditsYDomain(
-              lane.pts,
-              autoZoom,
-              [
-                ...(curCredits !== null && nowInLane ? [curCredits] : []),
-                ...(forecastCreditsEnd !== null ? [forecastCreditsEnd] : []),
-              ]
-            )
+          ? computeCreditsYDomain(lane.pts, autoZoom, nowInLane ? creditExtent(lane, nowUnix, curCredits) : [])
           : computeYDomain(
               lane.stepPts.length ? lane.pts.concat(lane.stepPts) : lane.pts,
               autoZoom
@@ -2165,20 +2145,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
             : "";
 
         const curRemPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
-        const forecastD =
-          hasFuture && nowInLane
-            ? lane.isCredits
-              ? buildForecastPath(nowUnix, lane.domain.to, curCredits, creditsRate, 0.05, lane.toX, toY)
-              : buildForecastPath(
-                  nowUnix,
-                  lane.domain.to,
-                  curRemPct,
-                  lane.meta.ratePctPerH,
-                  0.005,
-                  lane.toX,
-                  toY
-                )
-            : "";
+        const forecastD = hasFuture && nowInLane
+          ? forecastPaths(lane, nowUnix, lane.isCredits ? curCredits : curRemPct, dom, toY) : [];
         return {
           nowInLane,
           xNow,
@@ -2237,30 +2205,22 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       ? isolatedPoints(codexPts, (dt, dv, curV) => isSeriesBreak(dt, dv, true, curV))
       : [];
     // Sustained-rate percentage forecasts for all applicable percentage pools in Overlay mode (R31-08).
-    const pctForecasts: Array<{ id: string; color: string; d: string }> = [];
+    const pctForecasts: Array<{ id: string; color: string; d: string[] }> = [];
     for (const lane of lanes) {
       if (lane.isCredits) continue;
       const nowInLane = nowUnix >= lane.domain.from && nowUnix <= lane.domain.to;
       const hasFuture = nowUnix < lane.domain.to - 60;
       if (!nowInLane || !hasFuture) continue;
       const curRemPct = lane.id === "codex" ? effectiveLiveCodexRemPct : lane.meta.remPct;
-      const d = buildForecastPath(
-        nowUnix,
-        lane.domain.to,
-        curRemPct,
-        lane.meta.ratePctPerH,
-        0.005,
-        lane.toX,
-        toY
-      );
-      if (d) pctForecasts.push({ id: lane.id, color: lane.color, d });
+      const d = forecastPaths(lane, nowUnix, curRemPct, overlayDomain, toY);
+      pctForecasts.push({ id: lane.id, color: lane.color, d });
     }
     let creditsOverlay: {
       toCrY: (v: number) => number;
       crTicks: number[];
       crPath: string;
       crDots: Array<{ t: number; v: number }>;
-      crForecast: string;
+      crForecast: string[];
       hasDisconnectedEndpoint: boolean;
     } | null = null;
     if (codexCreditsAxis && overlayCreditsDomain) {
@@ -2286,11 +2246,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
       if (curCr !== null && hasDisconnectedEndpoint) {
         crDots.push({ t: nowUnix, v: curCr });
       }
-      const crRate = pools.codex.creditsRatePerH ?? 0;
-      const crForecast =
-        nowUnix >= lanes[0].domain.from && nowUnix < lanes[0].domain.to - 60
-          ? buildForecastPath(nowUnix, lanes[0].domain.to, curCr, crRate, 0.05, lanes[0].toX, toCrY)
-          : "";
+      const crForecast = nowUnix >= lanes[0].domain.from && nowUnix < lanes[0].domain.to - 60
+        ? forecastPaths(lanes[0], nowUnix, curCr, overlayCreditsDomain, toCrY) : [];
       creditsOverlay = {
         toCrY,
         crTicks,
@@ -2352,9 +2309,8 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
     const hasForecast =
       nowUnix >= lane.domain.from &&
       nowUnix < lane.domain.to - 60 &&
-      (lane.isCredits
-        ? effectiveLiveCredits !== null && (lane.meta.creditsRatePerH ?? 0) > 0.05
-        : curRemPct !== null && lane.meta.ratePctPerH > 0.005);
+      (lane.isCredits ? effectiveLiveCredits : curRemPct) != null &&
+      Boolean(laneRates(lane).rate || laneRates(lane).trend);
     return (
       hasSeg ||
       hasIsolatedCredits ||
@@ -2674,16 +2630,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                           strokeDasharray="3.5 2.5"
                         />
                       )}
-                      {forecastD && (
-                        <path
-                          d={forecastD}
-                          fill="none"
-                          stroke={lane.color}
-                          strokeOpacity={0.55}
-                          strokeWidth={1.5}
-                          strokeDasharray="5 3.5"
-                        />
-                      )}
+                      {forecastLines(forecastD, lane.color)}
 
                       {/* Smooth Concurrency-Colored Curve */}
                       {coloredPaths.map((run, rIdx) => (
@@ -2898,15 +2845,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                       />
                     )}
                     {pctForecasts.map((fc) => (
-                      <path
-                        key={`ov-fc-${fc.id}`}
-                        d={fc.d}
-                        fill="none"
-                        stroke={fc.color}
-                        strokeOpacity={0.55}
-                        strokeWidth={1.5}
-                        strokeDasharray="5 3.5"
-                      />
+                      <g key={fc.id}>{forecastLines(fc.d, fc.color)}</g>
                     ))}
                     {claudeD && (
                       <path
@@ -2952,16 +2891,7 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                             {fmtCreditsAxis(val, overlayCreditsDomain.maxY - overlayCreditsDomain.minY)}
                           </text>
                         ))}
-                        {creditsOverlay.crForecast && (
-                          <path
-                            d={creditsOverlay.crForecast}
-                            fill="none"
-                            stroke="#F59E0B"
-                            strokeOpacity={0.55}
-                            strokeWidth={1.5}
-                            strokeDasharray="5 3.5"
-                          />
-                        )}
+                        {forecastLines(creditsOverlay.crForecast, "#F59E0B")}
                         {creditsOverlay.crPath.includes("L") && (
                           <path
                             d={creditsOverlay.crPath}
@@ -3075,24 +3005,45 @@ export const QuotaChart: React.FC<QuotaChartProps> = ({
                 ? `${isEn ? "To reset" : "距重置"} ${fmtRemainingCountdown(tooltipData.relSecLeft)}`
                 : fmtTimeFull(tooltipData.primaryT)}
             </div>
-            {tooltipData.items.map(({ lane, val, isFuture }) =>
-              val !== null ? (
+            {tooltipData.items.map(({ lane, val, isFuture, tAt, rates, current }) => {
+              if (!isFuture) return val === null ? null : (
                 <div key={lane.id} className="flex items-center justify-between gap-3">
-                  <span style={{ color: lane.color }} className="truncate max-w-[100px]">
-                    {lane.meta.name}
-                  </span>
-                  <span className="font-bold font-mono text-white">
-                    {lane.isCredits
-                      ? isFuture
-                        ? `≈${fmtCreditsHero(val)}`
-                        : `${fmtCreditsNumber(val)}cr`
-                      : isFuture
-                        ? `≈${val.toFixed(1)}%`
-                        : `${val.toFixed(2)}%`}
-                  </span>
+                  <span style={{ color: lane.color }}>{lane.meta.name}</span>
+                  <strong>{lane.isCredits ? fmtCreditsNumber(val) + "cr" : val.toFixed(2) + "%"}</strong>
                 </div>
-              ) : null
-            )}
+              );
+              const reset = lane.meta.resetUnix ?? Infinity;
+              return (
+                <div key={lane.id} className="font-mono">
+                  <strong style={{ color: lane.color }}>{lane.meta.name}</strong>
+                  {[rates.rate, rates.trend].map((rate, i) => {
+                    const title = i ? "┄┄ " + (rates.reference ? rates.reference + (isEn ? " ref" : " 参考") : t.trendLabel)
+                      : "━━ " + windowLabel(lane.meta.windowSec ?? 300) + " " + t.windowLabel;
+                    if (current == null || rate == null || tAt >= reset)
+                      return <div key={i}>{title} · {tAt >= reset ? (isEn ? "After reset" : "已跨重置") : "—"}</div>;
+                    const v = Math.max(0, current - rate * (tAt - nowUnix) / 3600);
+                    const provided = i ? rates.trendEta : rates.eta;
+                    const raw = lane.isCredits ? lane.meta.credits : lane.meta.remPct;
+                    const corrected = raw != null && current !== raw;
+                    const eta = !rate ? null : provided === undefined || (corrected && provided !== null)
+                      ? current / rate : provided;
+                    const finish = eta == null ? null : nowUnix + eta * 3600;
+                    const hint = !rate ? (isEn ? "No burn" : "暂无消耗") : finish === null ? "—"
+                      : finish >= reset ? (isEn ? "Lasts to reset" : "重置前不耗尽")
+                      : "ETA " + fmtTimeFull(finish);
+                    return (
+                      <div key={i}>
+                        {title} · {v.toFixed(2)}{lane.isCredits ? "cr" : "%"}
+                        {v === 0 && (isEn ? " · Empty" : " · 已耗尽")}
+                        <div className="text-[#A8B4C8]">{hint}
+                          {(i ? rates.trendLow : rates.low) && (isEn ? " · Low confidence" : " · 低置信度")}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
             {tooltipData.items.some((x) => x.bk !== null) && (
               <div className="pt-1 border-t border-white/[0.08] space-y-0.5 text-[10px] font-mono text-[#A8B4C8]">
                 {tooltipData.items

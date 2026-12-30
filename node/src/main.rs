@@ -6,11 +6,13 @@ mod credits_ratio;
 mod diagnostics;
 mod fitting;
 mod mesh;
+mod pace;
 mod probe;
 mod process_telemetry;
 #[cfg(test)]
 mod regression;
 mod reset_radar;
+mod robust_fit;
 mod state;
 mod storage;
 

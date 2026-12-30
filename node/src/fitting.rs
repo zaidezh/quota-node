@@ -254,7 +254,7 @@ pub struct ModelFitProfile {
 }
 
 impl ModelFitProfile {
-    pub fn from_prior(model: &str, pool: PoolCode) -> Self {
+    fn prior(model: &str, pool: PoolCode) -> (f64, f64, f64, f64) {
         let low = model.to_lowercase();
         let (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok) =
             if pool == PoolCode::Claude || low.contains("claude") {
@@ -265,7 +265,12 @@ impl ModelFitProfile {
                 } else {
                     (2.0, 0.10, 25.0, 0.85)
                 }
-            } else if low.contains("flash") || low.contains("mini") || low.contains("haiku") {
+            } else if low.contains("flash")
+                || low
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| part == "mini")
+                || low.contains("haiku")
+            {
                 (0.150, 0.0053, 10.0, 0.045)
             } else if low.contains("opus") || low.contains("ultra") {
                 (1.100, 0.0180, 20.0, 0.175)
@@ -278,6 +283,13 @@ impl ModelFitProfile {
                 (0.450, 0.0090, 15.0, 0.095)
             };
 
+        (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok)
+    }
+    pub(crate) fn prior_price(model: &str, pool: PoolCode) -> i64 {
+        (Self::prior(model, pool).3 * UBP_PER_BP as f64).round() as i64
+    }
+    pub fn from_prior(model: &str, pool: PoolCode) -> Self {
+        let (prefill_bp, decode_bps, mean_dt, kappa_bp_per_ktok) = Self::prior(model, pool);
         let pre_u = (prefill_bp * UBP_PER_BP as f64).round() as i64;
         let dec_u = (decode_bps * UBP_PER_BP as f64).round() as i64;
         let dt_ds = (mean_dt * 10.0_f64).round() as u64;
@@ -638,6 +650,7 @@ impl ModelCalibration {
 
 #[derive(Clone, Default)]
 pub(crate) struct WindowRollback {
+    robust: Option<Box<crate::robust_fit::RobustFit>>,
     models: Vec<(String, ModelCalibration)>,
     validation: Option<AnchorValidationStats>,
     rejected: bool,
@@ -662,6 +675,9 @@ impl WindowRollback {
     }
 
     pub fn restore(self, fitter: &mut ConsensusFitter, pool: PoolCode, origin: &str, tick: i64) {
+        if let Some(previous) = self.robust {
+            fitter.robust[pool as usize] = *previous;
+        }
         if let Some(previous) = self.validation {
             fitter.anchor_validation[pool as usize] = previous;
         }
@@ -683,6 +699,7 @@ impl WindowRollback {
 /// Multi-machine Causal-Complete Window Consensus Fitter
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConsensusFitter {
+    pub(crate) robust: [crate::robust_fit::RobustFit; 3],
     pub profiles: HashMap<String, ModelFitProfile>,
     pub anchor_validation: [AnchorValidationStats; 3],
     /// Residual histogram buckets (absolute residual in bp: [<0.02, 0.02-0.05, 0.05-0.1, 0.1-0.25, 0.25-0.5, >0.5])
@@ -707,6 +724,7 @@ impl Default for ConsensusFitter {
         }
         Self {
             profiles,
+            robust: Default::default(),
             anchor_validation: Default::default(),
             residual_hist: [0; 6],
             dirty_windows_rejected: 0,
@@ -797,7 +815,7 @@ impl ConsensusFitter {
         models.sort_by_key(|(name, _)| *name);
         let mut pending = Vec::new();
         let mut contaminated_for_oos = false;
-        for (m, &ktok) in models {
+        for &(m, &ktok) in &models {
             if !ktok.is_finite() || ktok <= 0.0 {
                 continue;
             }
@@ -900,6 +918,27 @@ impl ConsensusFitter {
             return (err_ubp.round() as i64, rollback);
         }
 
+        // Only settled, linked windows passing the cloud gate train the local
+        // estimator. Roll it back with the matching raw calibration on a tie.
+        if pool != PoolCode::Codex && !contaminated_for_oos {
+            let trusted = models
+                .into_iter()
+                .filter(|(_, x)| x.is_finite() && **x > 0.)
+                .filter_map(|(m, x)| {
+                    let p = self.profiles.get(m)?;
+                    Some(self.price(p, local_origin).kappa as f64 * x)
+                })
+                .sum::<f64>();
+            let fit = &mut self.robust[pool as usize];
+            rollback.robust = Some(Box::new(fit.clone()));
+            let err = trusted - delta_server_ubp as f64;
+            fit.validation.record(
+                err.round() as i64,
+                drop,
+                (err.abs() * 1000. / drop as f64).round() as u32,
+            );
+            fit.observe(pool, model_ktok, delta_server_ubp, &self.profiles);
+        }
         // Score the frozen prediction against the official drop before any projection.
         let error = oos_err.round() as i64;
         let permille = (oos_err.abs() * 1000.0 / delta_server_ubp as f64).round() as u32;
@@ -1192,6 +1231,18 @@ mod tests {
         assert_eq!(f.profiles, expected);
         rollback.restore(&mut f, pool, "local", 4);
         assert_eq!(f, before);
+    }
+
+    #[test]
+    fn gemini_brand_is_not_the_mini_model_tier() {
+        for (model, k) in [
+            ("gemini-4-neon-high", 115),
+            ("gemini-2.5-pro", 115),
+            ("gemini-2.5-flash", 45),
+            ("gemini-mini", 45),
+        ] {
+            assert_eq!(ModelFitProfile::prior_price(model, PoolCode::Gemini), k);
+        }
     }
 
     #[test]

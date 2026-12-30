@@ -39,6 +39,27 @@ export interface LivePool {
 }
 
 export interface QuotaPoolData {
+  forecast?: {
+    unit: "pct_per_hour" | "credits_per_hour";
+    window?: { window_sec?: number; covered_sec?: number; burn_pct?: number; source?: string;
+      confidence?: string | number; anchor_count?: number; anchor_age_sec?: number | null;
+      pending_pct?: number; exhausts_before_reset?: boolean | null };
+    trend?: { method?: string; confidence?: string | number; exhausts_before_reset?: boolean | null };
+    gemini_conversion?: { ratio_5h_to_7d: number | null; consistent: boolean; used: boolean } | null;
+  } | null;
+  rateWindow?: number | null;
+  etaWindowHours?: number | null;
+  paceWindowRatio?: number | null;
+  rateTrend?: number | null;
+  etaTrendHours?: number | null;
+  paceTrendRatio?: number | null;
+  creditsRateWindow?: number | null;
+  creditsEtaWindowHours?: number | null;
+  creditsPaceWindowRatio?: number | null;
+  creditsRateTrend?: number | null;
+  creditsEtaTrendHours?: number | null;
+  creditsPaceTrendRatio?: number | null;
+
   id: string;
   label: string;
   shortTag: string;
@@ -151,6 +172,8 @@ export interface TelemetrySnapshot {
   transport?: "IPC" | "HTTP" | null;
   source: "live_mem" | "local_file" | "none";
   daemonGen?: number | null;
+  t?: number | null;
+  forecastSchemaVersion?: number | null;
   paceWindowSec?: number | null;
   fetchedAtMs: number;
   updatedAt?: string | null;

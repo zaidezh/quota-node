@@ -24,19 +24,6 @@ pub fn credits_mode(p: &Pool) -> bool {
     p.credits_mode
         .unwrap_or_else(|| p.rem_pct.is_some_and(exhausted) && p.credits.is_some_and(|v| v > 0.))
 }
-pub fn credit_rate(p: &Pool) -> f64 {
-    p.credits_rate_sustained
-        .or_else(|| {
-            p.credits
-                .filter(|c| *c > 0.)
-                .zip(p.credits_eta_hours.filter(|h| *h > 0.))
-                .map(|(v, h)| v / h)
-        })
-        .or(p.credits_rate_6h.filter(|r| *r >= 0.1))
-        .or(p.credits_rate_1h.filter(|r| *r >= 0.1))
-        .or(p.credits_rate_live)
-        .unwrap_or_default()
-}
 fn duration(h: Option<f64>) -> String {
     let Some(h) = h.filter(|h| h.is_finite() && *h > 0.) else {
         return "未激活".into();
@@ -148,14 +135,6 @@ fn line(height: f32) -> Div {
         .h(px(height))
         .line_height(px(height))
 }
-pub fn pace(pool: &crate::ipc::Pool, credit: bool) -> Option<f64> {
-    if credit {
-        pool.credits_pace_ratio
-    } else {
-        pool.pace_ratio
-    }
-    .filter(|v| v.is_finite() && *v >= 0.)
-}
 pub struct CardLayout {
     pub height: f32,
     pub horizontal: bool,
@@ -213,6 +192,7 @@ pub fn strip(
     lanes: &crate::lanes::LaneWindow,
     scope: Option<(&crate::ipc::History, crate::chart_canvas::Viewport)>,
     reorder: impl Fn(usize) -> Div,
+    pace_button: impl Fn(usize, bool) -> Div,
     online: bool,
     alerts: &crate::settings_store::QuotaAlerts,
     forecast: [Option<&str>; 3],
@@ -252,59 +232,29 @@ pub fn strip(
         let p = pools[i];
         let cr = i == 0 && credits_mode(p);
         let accent = if cr { 0xf59e0b } else { COLORS[i] };
-        let (remaining, rate, r1, r6, eta, unit) = if cr {
+        let (remaining, rate, r1, r6, unit) = if cr {
             (
                 p.credits,
                 p.credits_rate_live,
                 p.credits_rate_1h,
                 p.credits_rate_6h,
-                p.credits_eta_hours,
                 "cr",
             )
         } else {
-            (
-                p.rem_pct,
-                p.rate_live,
-                p.rate_1h,
-                p.rate_6h,
-                p.eta_exhaust_hours,
-                "%",
-            )
+            (p.rem_pct, p.rate_live, p.rate_1h, p.rate_6h, "%")
         };
         let empty = if cr {
             remaining.unwrap_or_default() <= 0.005
         } else {
             remaining.is_some_and(exhausted) && p.credits.unwrap_or_default() <= 0.005
         };
-        let sustained = if cr {
-            p.credits_rate_sustained.unwrap_or_else(|| {
-                [
-                    p.credits.zip(eta.filter(|h| *h > 0.)).map(|(v, h)| v / h),
-                    r6,
-                    r1,
-                    rate,
-                ]
-                .into_iter()
-                .flatten()
-                .find(|v| *v >= 0.1)
-                .unwrap_or_default()
-            })
-        } else {
-            p.rate_sustained
-                .or(r6.filter(|v| *v >= 0.05))
-                .or(r1.filter(|v| *v >= 0.05))
-                .unwrap_or_default()
-        };
-        let runway = eta.or_else(|| remaining.filter(|_| sustained > 0.).map(|v| v / sustained));
+        let seconds = live.pace_window_sec.unwrap_or(300);
+        let prediction = crate::forecast::Lane::new(p, cr, seconds, live.t.unwrap_or(now));
+        let eta = prediction.and_then(|f| f.window.eta);
+        let runway = eta;
         let reset = p.hours_until_reset;
-        let danger = empty || runway.zip(reset).is_some_and(|(h, r)| h < r);
-        let ratio = pace(p, cr);
-        let effective = ratio.or_else(|| {
-            reset
-                .filter(|h| *h > 0.)
-                .zip(remaining.filter(|v| *v > 0. && sustained > 0.))
-                .map(|(h, v)| sustained * h / v)
-        });
+        let danger = empty || prediction.is_some_and(|f| f.window.before == Some(true));
+        let ratio = prediction.and_then(|f| f.window.ratio);
         let active = p.active_count.unwrap_or_else(|| live.active_count(i))
             + p.peer_active_count.unwrap_or_default();
         let (burn, burning) = burn(
@@ -365,11 +315,15 @@ pub fn strip(
         let runway = if empty {
             "已耗尽".into()
         } else if runway.is_none() {
-            "∞".into()
+            if prediction.is_some_and(|f| f.window.rate == Some(0.)) {
+                "∞".into()
+            } else {
+                "—".into()
+            }
         } else {
             duration(runway)
         };
-        let advice = effective.filter(|_| !empty).and_then(advice);
+        let advice = ratio.filter(|_| !empty).and_then(advice);
         let rates = [("1h", r1), ("6h", r6)]
             .into_iter()
             .filter_map(|(label, v)| {
@@ -474,6 +428,15 @@ pub fn strip(
                 "续航 {runway}  {}",
                 advice.as_ref().map_or("", |v| v.0.as_str())
             ),
+            prediction.map_or(String::new(), |f| {
+                format!(
+                    "{} {}\n{} {}",
+                    f.titles()[0],
+                    f.window.eta_text(live.t.unwrap_or(now)),
+                    f.titles()[1],
+                    f.trend.eta_text(live.t.unwrap_or(now))
+                )
+            }),
             rates.clone(),
             metric.clone(),
             countdown.clone(),
@@ -568,9 +531,13 @@ pub fn strip(
             .child(
                 line(lh)
                     .child("续航")
-                    .child(strong(runway, if danger { WARM } else { GREEN }))
+                    .child(strong(runway.clone(), if danger { WARM } else { GREEN }))
                     .child(div().flex_1())
-                    .when_some(advice, |d, (label, bg, ink)| d.child(pill(label, bg, ink))),
+                    .when_some(
+                        advice.filter(|_| detailed && seconds % 60 == 0 && runway.len() <= 10),
+                        |d, (label, bg, ink)| d.child(pill(label, bg, ink)),
+                    )
+                    .child(pace_button(i, tier == Tier::Mini)),
             )
             .when(tier != Tier::Mini, |d| {
                 d.child(

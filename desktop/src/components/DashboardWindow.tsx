@@ -1,3 +1,4 @@
+import { predictions, windowLabel } from "../forecast";
 import { ResetBanner } from "./ResetBanner";
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -92,8 +93,9 @@ function poolColor(shortTag: string): string {
 const KpiPoolCard: React.FC<{
   account: AccountCardData;
   pool: QuotaPoolData;
+  windowSec: number;
   t: I18nDict;
-}> = ({ account, pool, t }) => {
+}> = ({ account, pool, t, windowSec }) => {
   const creditsMode = isPoolCreditsMode(pool);
   const rem = creditsMode
     ? (pool.credits ?? 0) > 0
@@ -106,53 +108,21 @@ const KpiPoolCard: React.FC<{
   const liveThreshold = creditsMode ? 0.05 : 0.005;
   const peerRate = creditsMode ? 0 : (pool.ratePeer ?? 0);
   const cloudRate = creditsMode ? 0 : (pool.rateCloud ?? 0);
-  const pace = creditsMode ? pool.creditsPaceRatio : pool.paceRatio;
+  const prediction = predictions(pool, creditsMode);
+  const pace = prediction.ratio;
   const accent = creditsMode ? CREDITS_PALETTE.accent : poolColor(pool.shortTag);
   const isActiveFlight = Boolean(pool.inFlight || (creditsMode && pool.peerInFlight));
   const isBurning = live >= liveThreshold || isActiveFlight;
 
   // Match the node's configured sustained pace strictly (`rateSustained` / `creditsRateSustained`).
-  const rate6h = creditsMode ? (pool.creditsRate6h ?? 0) : (pool.rate6h ?? 0);
-  const rate1h = creditsMode ? (pool.creditsRate1h ?? 0) : (pool.rate1h ?? 0);
   const isExhausted = creditsMode
     ? (pool.credits ?? 0) <= 0.005
     : isCodexRemExhausted(pool.remPct) &&
       (pool.credits === null || pool.credits === undefined || pool.credits <= 0.005);
-  const hasExplicitCreditsSustained = pool.creditsRateSustained !== undefined;
-  const backendCreditsSustained: number | null = hasExplicitCreditsSustained
-    ? (pool.creditsRateSustained ?? null)
-    : pool.creditsEtaHours && pool.creditsEtaHours > 0 && (pool.credits ?? 0) > 0
-      ? (pool.credits ?? 0) / pool.creditsEtaHours
-      : null;
-  const hasExplicitPctSustained = pool.rateSustained !== undefined;
-  const effectiveBurn = creditsMode
-    ? hasExplicitCreditsSustained
-      ? (backendCreditsSustained ?? 0)
-      : backendCreditsSustained !== null && backendCreditsSustained >= 0.1
-        ? backendCreditsSustained
-        : rate6h >= 0.1
-          ? rate6h
-          : rate1h >= 0.1
-            ? rate1h
-            : live >= 0.1
-              ? live
-              : 0
-    : hasExplicitPctSustained
-      ? (pool.rateSustained ?? 0)
-      : rate6h >= 0.05
-        ? rate6h
-        : rate1h >= 0.05
-          ? rate1h
-          : 0;
-  const etaHours = isExhausted
-    ? 0
-    : creditsMode
-      ? (pool.creditsEtaHours ??
-        (effectiveBurn > 0 && (pool.credits ?? 0) > 0 ? (pool.credits ?? 0) / effectiveBurn : null))
-      : (pool.etaExhaustHours ??
-        (effectiveBurn > 0 && pool.remPct !== null && pool.remPct !== undefined
-          ? pool.remPct / effectiveBurn
-          : null));
+  const effectiveBurn = prediction.rate ?? 0;
+  const balance = creditsMode ? pool.credits : pool.remPct;
+  const etaHours = isExhausted ? 0 : prediction.eta !== undefined ? prediction.eta
+    : effectiveBurn > 0 && balance != null ? balance / effectiveBurn : null;
   const targetRate = creditsMode
     ? pool.hoursUntilReset && pool.hoursUntilReset > 0 && (pool.credits ?? 0) > 0
       ? (pool.credits ?? 0) / pool.hoursUntilReset
@@ -161,6 +131,7 @@ const KpiPoolCard: React.FC<{
       ? pool.remPct / pool.hoursUntilReset
       : null;
   const effectivePace =
+    (creditsMode ? pool.creditsPaceWindowRatio : pool.paceWindowRatio) === null ? null :
     pace !== null && pace !== undefined && Number.isFinite(pace)
       ? pace
       : targetRate && effectiveBurn > 0
@@ -196,7 +167,7 @@ const KpiPoolCard: React.FC<{
         : pace <= 1.35
           ? "bg-[#E6B84C]/16 text-[#E6B84C]"
           : "bg-[#E58E52]/18 text-[#E58E52]";
-  const etaForBadge = creditsMode ? pool.creditsEtaHours : pool.etaExhaustHours;
+  const etaForBadge = etaHours;
 
   return (
     <ArchPanel
@@ -310,7 +281,7 @@ const KpiPoolCard: React.FC<{
       {/* Endurance & Concurrency Advisor Strip */}
       <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums pt-0.5 border-t border-white/[0.05]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-[#7D8799]">{t.enduranceLabel}</span>
+          <span className="text-[#7D8799]">{t.enduranceLabel} · {windowLabel(windowSec)}</span>
           <span
             className={
               isExhausted ||
@@ -323,7 +294,7 @@ const KpiPoolCard: React.FC<{
               ? t.exhaustedLabel
               : etaHours !== null
                 ? fmtResetFull(etaHours, t)
-                : "∞"}
+                : prediction.rate === 0 ? "∞" : "—"}
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -537,8 +508,23 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   const [aliasMapDraft, setAliasMapDraft] = useState<Record<string, string>>(
     () => ({ ...(config.modelAliases ?? {}) })
   );
-  const effectivePaceWindowSec =
-    nodeTelemetry?.node?.pace_window_sec ?? snapshot.paceWindowSec ?? 300;
+  const effectivePaceWindowSec = snapshot.paceWindowSec ?? 300;
+  const [pendingWindow, setPendingWindow] = useState<number | null>(null);
+  const offline = snapshot.source === "none" || !!snapshot.error || !!pollError;
+  useEffect(() => {
+    if (pendingWindow === null) return;
+    if (snapshot.paceWindowSec === pendingWindow || offline) {
+      setPendingWindow(null);
+      setPaceWindowDraft(String(effectivePaceWindowSec));
+      return;
+    }
+    const timeout = setTimeout(() => {
+      setPendingWindow(null);
+      setPaceWindowDraft(String(effectivePaceWindowSec));
+      setNodeError(lang === "en" ? "Window not confirmed" : "未确认预测窗口，已恢复节点值");
+    }, 15000);
+    return () => clearTimeout(timeout);
+  }, [pendingWindow, offline, effectivePaceWindowSec, snapshot.paceWindowSec, lang]);
   const [paceWindowDraft, setPaceWindowDraft] = useState<string>(() =>
     String(effectivePaceWindowSec)
   );
@@ -623,9 +609,11 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
   }, [nodeTelemetry?.fitting?.models, snapshot.accounts, snapshot.activeFlights, historyDiscoveredModels, aliasMapDraft]);
 
   const commitPaceWindowSec = async (rawSec: number) => {
+    if (offline || pendingWindow !== null || !Number.isFinite(rawSec)) return;
     const clamped = Math.min(86400, Math.max(30, Math.round(rawSec)));
     paceWindowDirtyRef.current = false;
     setPaceWindowDraft(String(clamped));
+    setPendingWindow(clamped);
     await handleUpdateNodeConfig({ pace_window_sec: clamped });
     void onRefresh();
   };
@@ -936,10 +924,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     }
     return null;
   };
-  const pickPoolRate = (p?: QuotaPoolData): number =>
-    p?.rateSustained !== undefined
-      ? (p.rateSustained ?? 0)
-      : (p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0);
+  const pickPoolRate = (p?: QuotaPoolData) => predictions(p, false).rate ?? 0;
 
   const codexNameVal = snapshot.accounts[0]?.name || config.openaiName;
   const codexRemPctVal = codexPoolLive?.remPct ?? null;
@@ -955,18 +940,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
     codexPoolLive && typeof codexPoolLive.creditsMode === "boolean"
       ? codexPoolLive.creditsMode
       : undefined;
-  const codexCreditsRateVal =
-    codexPoolLive?.creditsRateSustained !== undefined
-      ? (codexPoolLive.creditsRateSustained ?? 0)
-      : codexPoolLive?.creditsEtaHours &&
-          codexPoolLive.creditsEtaHours > 0 &&
-          (codexPoolLive.credits ?? 0) > 0
-        ? (codexPoolLive.credits ?? 0) / codexPoolLive.creditsEtaHours
-        : (codexPoolLive?.creditsRate6h ?? 0) >= 0.1
-          ? (codexPoolLive?.creditsRate6h ?? 0)
-          : (codexPoolLive?.creditsRate1h ?? 0) >= 0.1
-            ? (codexPoolLive?.creditsRate1h ?? 0)
-            : (codexPoolLive?.creditsRateLive ?? 0);
+  const codexCreditsRateVal = predictions(codexPoolLive, true).rate ?? 0;
 
   const geminiNameVal = snapshot.accounts[1]?.name || config.googleName;
   const geminiRemPctVal = geminiPoolLive?.remPct ?? null;
@@ -987,6 +961,9 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         lastAnchorTs: codexLastAnchorTsVal,
         stateRev: codexStateRevVal,
         ratePctPerH: codexRateVal,
+        prediction: predictions(codexPoolLive, false),
+        creditPrediction: predictions(codexPoolLive, true),
+        windowSec: effectivePaceWindowSec,
         resetUnix: codexResetUnixVal,
         credits: codexCreditsVal,
         creditsMode: codexCreditsModeVal,
@@ -996,16 +973,21 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         name: geminiNameVal,
         remPct: geminiRemPctVal,
         ratePctPerH: geminiRateVal,
+        prediction: predictions(geminiPoolLive, false),
+        windowSec: effectivePaceWindowSec,
         resetUnix: geminiResetUnixVal,
       },
       claude: {
         name: claudeNameVal,
         remPct: claudeRemPctVal,
         ratePctPerH: claudeRateVal,
+        prediction: predictions(claudePoolLive, false),
+        windowSec: effectivePaceWindowSec,
         resetUnix: claudeResetUnixVal,
       },
     }),
     [
+      effectivePaceWindowSec, codexPoolLive, geminiPoolLive, claudePoolLive,
       codexNameVal,
       codexRemPctVal,
       codexServerRemIntVal,
@@ -1053,11 +1035,18 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
         path: "/api/node/config",
         body: patch,
       });
+      if (patch.pace_window_sec !== undefined && data?.node?.pace_window_sec !== patch.pace_window_sec) {
+        throw new Error(lang === "en" ? "Window update rejected" : "节点未接受窗口更新");
+      }
       if (data && data.node) {
         updateNode({ data });
         setNodeError(null);
       }
     } catch (e) {
+      if (patch.pace_window_sec !== undefined) {
+        setPendingWindow(null);
+        setPaceWindowDraft(String(effectivePaceWindowSec));
+      }
       setNodeError(String(e));
     }
   };
@@ -1293,6 +1282,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   min={30}
                   max={86400}
                   step={10}
+                  disabled={offline || pendingWindow !== null}
                   value={paceWindowDraft}
                   onChange={(e) => {
                     paceWindowDirtyRef.current = true;
@@ -1307,10 +1297,12 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                   title={t.paceWindowHint}
                   className="w-20 px-2 py-1 text-[11.5px] font-mono text-right bg-[#0E1014] border border-white/[0.10] rounded-[4px] text-[#E6B84C] outline-none focus:border-[#E6B84C]/60"
                 />
-                {[60, 300, 900, 3600, 21600].map((sec) => (
+                {pendingWindow !== null && <span>…</span>}
+                {[60, 300, 900, 1800, 3600, 21600].map((sec) => (
                   <button
                     key={sec}
                     type="button"
+                    disabled={offline || pendingWindow !== null}
                     onClick={() => void commitPaceWindowSec(sec)}
                     className={`px-2 py-1 rounded-[4px] border cursor-pointer transition-colors ${
                       effectivePaceWindowSec === sec
@@ -1318,7 +1310,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
                         : "bg-[#1B202A] text-[#9AA3B2] border-white/[0.08] hover:text-[#EDF0F5]"
                     }`}
                   >
-                    {sec}s
+                    {windowLabel(sec)}
                   </button>
                 ))}
               </div>
@@ -1476,8 +1468,6 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
             }
             return null;
           };
-          const pickRate = (p?: QuotaPoolData): number =>
-            p?.rate6h ?? p?.rate1h ?? p?.rateLive ?? 0;
 
           const resetUnix = parseResetU(geminiPool) ?? parseResetU(codexPool) ?? parseResetU(claudePool);
           const cycle = cycleDomain(resetUnix, nowUnix);
@@ -1762,7 +1752,7 @@ export const DashboardWindow: React.FC<DashboardWindowProps> = ({
             <ResetBanner snapshot={snapshot} lang={lang} />
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 shrink-0">
               {allPools.map(({ account, pool }) => (
-                <KpiPoolCard key={pool.id} account={account} pool={pool} t={t} />
+                <KpiPoolCard windowSec={effectivePaceWindowSec} key={pool.id} account={account} pool={pool} t={t} />
               ))}
             </div>
 

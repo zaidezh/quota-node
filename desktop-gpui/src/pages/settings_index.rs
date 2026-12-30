@@ -324,9 +324,9 @@ pub static ITEMS: &[Item] = &[
     item!(
         4,
         "pace",
-        "速率与续航灵敏度窗口",
-        "60s 300s 900s 3600s 21600s",
-        "实时写入后端，较短窗口对变化更敏感",
+        "消耗预测窗口",
+        "预测线 窗口大小 自定义窗口 灵敏度 速率 续航 1分钟 5分钟 15分钟 30分钟 1小时 6小时 1m 5m 15m 30m 1h 6h pace forecast ETA 60s 300s 900s 1800s 3600s 21600s",
+        "全部泳道的实线预测、续航和配速使用此窗口。长期趋势虚线独立计算。",
         Control::Custom
     ),
     item!(
@@ -572,6 +572,9 @@ mod tests {
     #[test]
     fn queries() {
         for (q, id) in [
+            ("消耗预测 窗口大小", "pace"),
+            ("预测线 自定义窗口", "pace"),
+            ("15分钟 30分钟", "pace"),
             ("别名 Claude", "pool_aliases"),
             ("重置预告", "reset_radar"),
             ("雷达", "reset_radar"),

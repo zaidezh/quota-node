@@ -8,6 +8,7 @@ use crate::codec::{
 };
 use crate::config::{NodeConfig, MAX_PACE_WINDOW_SEC, MIN_PACE_WINDOW_SEC};
 use crate::fitting::{ConsensusFitter, OriginFitStats, WindowRollback, UBP_PER_BP, UBP_PER_PCT};
+use crate::pace;
 use crate::probe::MAX_FUTURE_SKEW_SEC;
 use crate::storage::{AnchorRecord, AppendOnlyStore, ArchiveBlockInfo, CurveRecord, WalEvent};
 use chrono::{DateTime, Datelike, Months, Utc};
@@ -1381,6 +1382,8 @@ const AGY_HOLD_MAX_DEFER_DS: i64 = 18_000;
 
 #[derive(Default)]
 struct PoolBucket {
+    // Exact AGY tail inputs; released by the existing 24h bucket eviction.
+    token_rows: Vec<(i64, u16, u64, i64)>,
     total: DebitTotals,
     // Only the boundary minutes and the seven-second checkout tail require
     // decisecond precision. Entire interior minutes use one subtotal each.
@@ -1585,6 +1588,7 @@ struct CachedOfficialStep {
 }
 
 struct CachedOfficialSteps {
+    pace: pace::Series,
     agy_tip: Option<AnchorRecord>,
     steps: Arc<Vec<CachedOfficialStep>>,
     // Bound the input set, including ties and rejected votes. Check both
@@ -2397,7 +2401,15 @@ impl NodeState {
             let fitter = self.effective_fitter_at(now_u);
             let prof = &fitter.profiles[model];
             (
-                prof.estimate_ubp_from_tokens(equiv_out_tokens).max(1),
+                if pool == PoolCode::Codex {
+                    prof.estimate_ubp_from_tokens(equiv_out_tokens)
+                } else {
+                    crate::fitting::ModelFitProfile::estimate_with_kappa(
+                        fitter.price(prof, &self.config.node_id).kappa,
+                        equiv_out_tokens,
+                    )
+                }
+                .max(1),
                 fitter.predict_step_ubp(model, pool, elapsed_ds),
             )
         };
@@ -2450,6 +2462,11 @@ impl NodeState {
         let bucket = self.rolling[idx]
             .entry(ts.div_euclid(MINUTE_DS))
             .or_default();
+        if pool != PoolCode::Codex {
+            bucket
+                .token_rows
+                .push((ts, debit.model_id, debit.equiv_out_tokens, actual_ubp));
+        }
         bucket.total.add(is_local, actual_ubp);
         bucket
             .times
@@ -4812,6 +4829,7 @@ impl NodeState {
             .last()
             .filter(|w| w.floor.is_none())
             .map(|w| w.anchor.clone());
+        let mut readings = Vec::new();
         let mut steps = Vec::with_capacity(winners.len());
         let mut cycle_base = 0;
         let mut low_water = winners.first().map_or(0., |w| w.anchor.rem_pct);
@@ -4822,6 +4840,12 @@ impl NodeState {
                 // Reset jitter is measured from the original cycle deadline.
                 // Resolve that prefix once, before any window resets low_water.
                 let transition = cycle_transition(cycle_base, low_water, false, anchor);
+                readings.push(pace::Reading {
+                    t: anchor.ts_sec,
+                    week: anchor.rem_pct,
+                    short: anchor.window_5h_pct.filter(|_| pool == PoolCode::Gemini),
+                    reset: transition.new_cycle,
+                });
                 cycle_base = transition.base;
                 if transition.new_cycle || anchor.rem_pct < low_water {
                     low_water = anchor.rem_pct;
@@ -4836,6 +4860,7 @@ impl NodeState {
             });
         }
         let entry = Arc::new(CachedOfficialSteps {
+            pace: pace::Series::build(readings.into_iter()),
             agy_tip,
             steps: Arc::new(steps),
             last_included_ts,
@@ -4929,6 +4954,38 @@ impl NodeState {
         };
         let drop_pct = drop_pct.min(100.0);
         Some((drop_pct, drop_pct / covered_hours))
+    }
+
+    fn agy_tail(&self, pool: PoolCode, from: f64, now: f64, fitter: &ConsensusFitter) -> f64 {
+        let start = deciseconds(from);
+        let end = skew_end_ds(now);
+        if start > end {
+            return 0.;
+        }
+        let mut total = 0_i128;
+        let mut prices = HashMap::new();
+        for bucket in self.rolling[pool as usize]
+            .range(start.div_euclid(MINUTE_DS)..=end.div_euclid(MINUTE_DS))
+            .map(|(_, b)| b)
+        {
+            for &(ts, id, tokens, amount) in &bucket.token_rows {
+                if !(start..=end).contains(&ts) {
+                    continue;
+                }
+                let k = prices.entry(id).or_insert_with(|| {
+                    self.interner
+                        .model_name(id)
+                        .and_then(|name| fitter.profiles.get(name))
+                        .map(|p| fitter.price(p, &self.config.node_id).kappa)
+                });
+                // Pre-token peers can only supply a persisted price.
+                let debit = k.filter(|_| tokens > 0).map_or(amount, |price| {
+                    crate::fitting::ModelFitProfile::estimate_with_kappa(price, tokens).max(1)
+                });
+                total = total.saturating_add(debit.max(0) as i128);
+            }
+        }
+        total as f64 / UBP_PER_PCT as f64
     }
 
     /// Evaluate live Predict-Update rate for a pool (local vs linked peer vs unlinked cloud)
@@ -5068,21 +5125,17 @@ impl NodeState {
         // remain inclusive regardless of the split between linked and cloud.
         let r_tok_w = pace_ubp as f64 * 3600.0 / (w_sec * UBP_PER_PCT as f64);
         let live_total = rate_live + rate_peer + cloud_rate;
-        let rate_sustained = if pool == PoolCode::Codex && w_sec >= 21600.0 {
+        // The AGY window uses the sanitized series in build_live_json.
+        let rate_sustained = if pool != PoolCode::Codex {
+            0.
+        } else if w_sec >= 21600. {
             rate(r_tok_w, w_h)
-        } else if pool == PoolCode::Codex && w_sec >= 3600.0 {
+        } else if w_sec >= 3600. {
             codex_rate(r_tok_w, w_h)
+        } else if r_tok_w < 0.05 && (local_inflight || peer_inflight) && live_total >= 0.05 {
+            live_total
         } else {
-            let burn = if pool == PoolCode::Codex {
-                r_tok_w
-            } else {
-                rate(r_tok_w, w_h)
-            };
-            if burn < 0.05 && (local_inflight || peer_inflight) && live_total >= 0.05 {
-                live_total
-            } else {
-                burn
-            }
+            r_tok_w
         };
         (
             rate_live,
@@ -5368,14 +5421,74 @@ impl NodeState {
                 ),
                 |(g, p)| (g, p),
             );
-            let (r_live, r_peer, r_cloud, r1, r6, r24, sustained_r, c1, c6, c24, loc_inf, peer_inf) =
+            let (r_live, r_peer, r_cloud, r1, r6, r24, legacy, c1, c6, c24, loc_inf, peer_inf) =
                 self.compute_pool_rates(pool, now_u, balance, &fitter, &bursts[pool as usize]);
-            // Apply the reporting floor once so ETA, pace and forecast share a rate.
-            let sustained_r = if sustained_r >= 0.05 {
-                sustained_r
-            } else {
-                0.0
+            let width = self.config.effective_pace_window_sec() as f64;
+            let cache = self.cached_steps(pool, now_u);
+            let codex = pool == PoolCode::Codex;
+            let agy_window = |span| {
+                cache.pace.window(now_u, span, |from| {
+                    self.agy_tail(pool, from, now_u, &fitter)
+                })
             };
+            let window = if codex {
+                let steps = &cache.steps;
+                let begin = steps
+                    .partition_point(|s| s.ts_sec <= now_u - width)
+                    .saturating_sub(1);
+                pace::Window {
+                    age: steps.last().map(|s| (now_u - s.ts_sec).max(0.)),
+                    count: if steps.last().is_some_and(|s| s.ts_sec < now_u - width) {
+                        0
+                    } else {
+                        steps.len() - begin
+                    },
+                    covered: steps.get(begin).zip(steps.last()).map_or(0., |(a, b)| {
+                        (b.ts_sec.min(now_u) - a.ts_sec.max(now_u - width)).max(0.)
+                    }),
+                    burn: legacy * width / 3600.,
+                    ..Default::default()
+                }
+            } else {
+                agy_window(width)
+            };
+            let sustained_r = pace::report(if codex {
+                legacy
+            } else {
+                window.burn * 3600. / width
+            });
+            let fixed = |span, legacy| {
+                if codex {
+                    return legacy;
+                }
+                let w = agy_window(span);
+                if w.covered == 0.
+                    || (w.age.is_some_and(|a| a <= 120.)
+                        && (w.count >= 3 || w.covered >= 0.8 * span))
+                {
+                    w.burn * 3600. / span
+                } else {
+                    legacy
+                }
+            };
+            let (r1, r6, r24) = (fixed(3600., r1), fixed(21600., r6), fixed(86400., r24));
+            let available = |r: f64, calls: u64, h: f64| {
+                (r > 0.
+                    || calls > 0
+                    || cache
+                        .steps
+                        .first()
+                        .is_some_and(|a| a.ts_sec <= now_u - h * 1800.))
+                .then_some(r)
+            };
+            let (trend, method) = pace::trend(
+                pool == PoolCode::Gemini,
+                [
+                    available(r1, c1, 1.),
+                    available(r6, c6, 6.),
+                    available(r24, c24, 24.),
+                ],
+            );
             let (credits_mode, eff_credits, cr) = if pool == PoolCode::Codex {
                 (
                     endpoint.credits_mode,
@@ -5409,20 +5522,61 @@ impl NodeState {
                 let pending = (balance.effective_pending() as f64 / UBP_PER_PCT as f64).abs();
                 Some((pending * relative.clamp(0.05, 1.0) * 1000.0).round() / 1000.0)
             });
-            let eta = match rem {
-                Some(v) if sustained_r > 0.0 => Some(v / sustained_r),
-                _ => None,
+            let eta = pace::eta(rem, sustained_r);
+            let pace = pace::ratio(rem, sustained_r, h_reset);
+            let trend_eta = pace::eta(rem, trend);
+            let credit_window = cr.filter(|r| r.sustained >= 0.1).map(|r| r.sustained);
+            let credit_basis = cr.and_then(|r| {
+                [(r.r1, "1h"), (r.r6, "6h"), (r.r24, "24h")]
+                    .into_iter()
+                    .find(|(v, _)| *v >= 0.1)
+            });
+            let credit_trend = credit_basis.map(|(rate, _)| rate);
+            let method = if credits_mode {
+                credit_basis.map_or("unavailable", |(_, method)| method)
+            } else {
+                method
             };
-            let pace = match (rem, h_reset) {
-                (Some(v), Some(hr)) if hr > 0.25 && v > 0.1 => Some(sustained_r / (v / hr)),
-                _ => None,
+            let credit_trend_eta = credit_trend.and_then(|r| pace::eta(eff_credits, r));
+            let credit_trend_pace = credit_trend
+                .zip(eff_credits.filter(|v| *v > 0.))
+                .zip(h_reset.filter(|h| *h > 0.25))
+                .map(|((r, c), h)| r / (c / h))
+                .filter(|v| v.is_finite());
+            let confidence = window.confidence(width);
+            let source = if credits_mode {
+                "credits"
+            } else if codex {
+                "legacy_codex"
+            } else {
+                window.source()
             };
+            let forecast = json!({
+                "unit":if credits_mode {"credits_per_hour"} else {"pct_per_hour"},
+                "window":{
+                    "window_sec":self.config.effective_pace_window_sec(),
+                    "covered_sec":window.covered,
+                    "burn_pct":window.burn,
+                    "source":source,
+                    "confidence":confidence,
+                    "anchor_count":window.count,
+                    "anchor_age_sec":window.age,
+                    "pending_pct":window.pending,
+                    "exhausts_before_reset":pace::before(if credits_mode {credits_eta}else{eta},h_reset),
+                },
+                "trend":{
+                    "method":method,
+                    "confidence":if method=="unavailable" {"unavailable"} else if cache.steps.first().is_some_and(|a|a.ts_sec<=now_u-3600.) && window.age.is_some_and(|a|a<=120.) {"high"} else {"low"},
+                    "exhausts_before_reset":pace::before(if credits_mode {credit_trend_eta}else{trend_eta},h_reset),
+                },
+                "gemini_conversion":(pool==PoolCode::Gemini).then(||window.conversion())
+            });
             let last_anchor_ts = if pool == PoolCode::Codex && g.last_anchor_ts > 0. {
                 deciseconds(g.last_anchor_ts) as f64 / 10.
             } else {
                 g.last_anchor_ts
             };
-            json!({
+            let mut obj = json!({
                 "rem_pct": rem,
                 "last_anchor_ts": last_anchor_ts,
                 "last_anchor_rem_pct": g.last_anchor_rem_pct,
@@ -5445,8 +5599,7 @@ impl NodeState {
                 "credits": eff_credits,
                 "credits_mode": credits_mode,
                 "credits_rate_live": cr.map(|r| r.live),
-                "credits_rate_sustained": cr.filter(|r| r.sustained >= 0.1)
-                    .map(|r| r.sustained),
+                "credits_rate_sustained":credit_window,
                 "credits_rate_1h": cr.map(|r| r.r1),
                 "credits_rate_6h": cr.map(|r| r.r6),
                 "credits_rate_24h": cr.map(|r| r.r24),
@@ -5457,7 +5610,26 @@ impl NodeState {
                 "hours_until_reset": h_reset,
                 "reset_time": g.reset_time,
                 "bp_to_next_step": rem.map(|v| (v - v.floor()) * 100.0),
-            })
+            });
+            let Value::Object(extra) = json!({
+                "rate_window":sustained_r,
+                "eta_window_hours":eta,
+                "pace_window_ratio":pace,
+                "rate_trend":trend,
+                "eta_trend_hours":trend_eta,
+                "pace_trend_ratio":pace::ratio(rem,trend,h_reset),
+                "forecast":forecast,
+                "credits_rate_window":credit_window,
+                "credits_eta_window_hours":credits_eta,
+                "credits_pace_window_ratio":credits_pace,
+                "credits_rate_trend":credit_trend,
+                "credits_eta_trend_hours":credit_trend_eta,
+                "credits_pace_trend_ratio":credit_trend_pace,
+            }) else {
+                unreachable!()
+            };
+            obj.as_object_mut().unwrap().extend(extra);
+            obj
         };
 
         let peers_json: Vec<Value> = self
@@ -5496,6 +5668,7 @@ impl NodeState {
         json!({
             "t": now_u,
             "updated_at": chrono::Utc::now().to_rfc3339(),
+            "forecast_schema_version":1,
             "engine": "quota-node-rust",
             "daemon_gen": self.daemon_gen,
             "pace_window_sec": self.config.effective_pace_window_sec(),
@@ -7056,6 +7229,8 @@ impl NodeState {
                     "mae_pct": mean_pct(v.abs_err_sum_ubp as f64, v.windows),
                     "bias_pct": mean_pct(v.signed_err_sum_ubp as f64, v.windows),
                     "rel_err_pct": relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp),
+                    "overprediction_pct": (v.server_drop_sum_ubp>0).then(||50.*(v.abs_err_sum_ubp as f64+v.signed_err_sum_ubp as f64)/v.server_drop_sum_ubp as f64),
+                    "prediction_to_actual_ratio": (v.server_drop_sum_ubp>0).then(||1.+v.signed_err_sum_ubp as f64/v.server_drop_sum_ubp as f64),
                 }),
             );
         }
@@ -7120,11 +7295,39 @@ impl NodeState {
             |sum: f64, count: u64| (count > 0).then(|| sum / count as f64 / UBP_PER_PCT as f64);
         let relative_pct =
             |error: u64, server: u64| (server > 0).then(|| 100.0 * error as f64 / server as f64);
-        let validation = Self::validation_summary(&fitter);
+        let mut validation = Self::validation_summary(&fitter);
+        for pool in [PoolCode::Gemini, PoolCode::Claude] {
+            let cache = self.cached_steps(pool, now_u);
+            let stats = &mut validation[pool.as_str()];
+            stats["rebound_rejected_windows"] = json!(cache.pace.rejected);
+            stats["dual_pool_consistency_pct"] = json!(cache.pace.consistency());
+            stats["cross_cycle_rejected_windows"] = json!(cache.pace.resets);
+            // Compare the trusted, pre-update token prediction to settled
+            // official intervals. These are independent of the user's width.
+            let v = &fitter.robust[pool as usize].validation;
+            stats["window_estimation_windows"] = json!(v.windows);
+            stats["window_estimation_mae_pct"] =
+                json!(mean_pct(v.abs_err_sum_ubp as f64, v.windows));
+            stats["window_estimation_bias_pct"] =
+                json!(mean_pct(v.signed_err_sum_ubp as f64, v.windows));
+            stats["window_estimation_rel_err_pct"] =
+                json!(relative_pct(v.abs_err_sum_ubp, v.server_drop_sum_ubp));
+            let width = self.config.effective_pace_window_sec() as f64;
+            let w = cache.pace.window(now_u, width, |from| {
+                self.agy_tail(pool, from, now_u, &fitter)
+            });
+            stats["official_coverage_pct"] = json!(100. * w.covered / width);
+            stats["token_tail_coverage_pct"] = json!(if w.pending > 0. {
+                100. * w.age.unwrap_or(width).min(width) / width
+            } else {
+                0.
+            });
+        }
         let mut models_vec: Vec<Value> = fitter
             .profiles
             .values()
             .map(|p| {
+                let price = fitter.price(p, &self.config.node_id);
                 let mae_bp = if p.residual_samples > 0 {
                     (p.abs_residual_sum_ubp as f64 / p.residual_samples as f64) / UBP_PER_BP as f64
                 } else {
@@ -7141,6 +7344,11 @@ impl NodeState {
                     "mean_dt_sec": (p.mean_dt_ds as f64 / 10.0 * 10.0).round() / 10.0,
                     "kappa_bp_per_ktok": (p.kappa_ubp_per_ktok as f64 / UBP_PER_BP as f64 * 1000.0).round() / 1000.0,
                     "kappa_weight": p.kappa_weight,
+                    "raw_kappa_bp_per_ktok":p.kappa_ubp_per_ktok as f64/UBP_PER_BP as f64,
+                    "trusted_kappa_bp_per_ktok":price.kappa as f64/UBP_PER_BP as f64,
+                    "kappa_source":price.source,
+                    "kappa_confidence":price.confidence,
+                    "provisional_curve_quarantined":price.quarantined,
                     "mae_bp": (mae_bp * 1000.0).round() / 1000.0,
                     "residual_samples": p.residual_samples,
                     "clean_solo_windows": p.clean_solo_windows,
@@ -10798,6 +11006,202 @@ mod attribution_tests {
         assert_eq!(above["rate_sustained"], 0.05001);
         assert_eq!(above["eta_exhaust_hours"], rem / 0.05001);
         assert_eq!(above["pace_ratio"], 0.05001 / (rem / (57400. / 3600.)));
+    }
+
+    #[test]
+    fn gemini_incident_remote_prices_and_refunded_holds() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Gemini;
+        let model = "gemini-4-neon-high";
+        for (seq, k) in [(1, 2380), (2, 1733)] {
+            assert!(st.merge_curve(
+                model,
+                pool,
+                "peer",
+                OriginFitStats {
+                    calibration_provisional: true,
+                    kappa_weight: 1416 + seq,
+                    calibrated_until_ts_ds: 9000 + seq as i64,
+                    calibration_version: (1, seq),
+                    kappa_ubp_per_ktok: k,
+                    ..Default::default()
+                }
+            ));
+            let p = &st.fitter.profiles[model];
+            assert_eq!(p.kappa_ubp_per_ktok, k);
+            let price = st.fitter.price(p, &st.config.node_id);
+            assert!(price.quarantined);
+            assert_eq!(price.kappa, 115);
+        }
+        // Recorded paired readings, relative to the opening poll.
+        for (dt, y, x) in [
+            (-100., 62.04552, 92.66295),
+            (-75., 61.54497, 92.60066),
+            (-50., 62.03782, 92.63197),
+            (-25., 61.54497, 92.60066),
+            (0., 62.01111, 92.52531),
+            (25., 62.00479, 92.50003),
+            (50., 61.52603, 92.52490),
+            (75., 61.97828, 92.39398),
+            (100., 61.95971, 92.31970),
+            (125., 61.47726, 91.32982),
+            (150., 61.82439, 91.21746),
+            (175., 61.81884, 91.19524),
+            (200., 61.44472, 91.19962),
+            (225., 61.44472, 91.19962),
+            (250., 61.44472, 91.19962),
+            (275., 61.75113, 90.92438),
+            (300., 61.73267, 90.85054),
+        ] {
+            if dt == 25. {
+                st.record_local_debit(1010., pool, model, 106_767, 10., 700);
+                assert_eq!(st.uncompacted_debits.last().unwrap().actual_ubp, 12278);
+            }
+            let mut a = reading(pool, 1000. + dt, y);
+            a.window_5h_pct = Some(x);
+            a.reset_ts_sec = 100_000;
+            assert!(st.record_anchor(a, false, true));
+        }
+        let live = st.build_live_json(1300.);
+        let g = &live["gemini"];
+        let rate = g["rate_window"].as_f64().unwrap();
+        eprintln!(
+            "incident burn={} rate={rate} eta={}",
+            g["forecast"]["window"]["burn_pct"], g["eta_window_hours"]
+        );
+        assert!((rate - 3.34128).abs() < 1e-8);
+        assert_eq!(g["forecast"]["window"]["source"], "official_confirmed");
+        assert_eq!(g["forecast"]["gemini_conversion"]["consistent"], false);
+        let telemetry = st.build_node_telemetry_json(1300.);
+        let fit = &telemetry["fitting"];
+        assert!(
+            fit["anchor_validation"]["gemini"]["rebound_rejected_windows"]
+                .as_u64()
+                .unwrap()
+                >= 4
+        );
+        let p = fit["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["model"] == model)
+            .unwrap();
+        assert_eq!(p["raw_kappa_bp_per_ktok"], 1.733);
+        assert_eq!(p["trusted_kappa_bp_per_ktok"], 0.115);
+        assert_eq!(p["provisional_curve_quarantined"], true);
+    }
+
+    #[test]
+    fn forecast_reprices_peer_tail_without_rewriting_ledger() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pool = PoolCode::Gemini;
+        let name = "gemini-4-neon-high";
+        st.record_anchor(reading(pool, 1000., 80.), false, true);
+        let mut debit = crate::regression::synthetic_debit(1010., pool, 238000);
+        debit.equiv_out_tokens = 100_000;
+        st.record_debit("peer", name, debit).unwrap();
+        let v = st.build_live_json(1020.);
+        let g = &v["gemini"];
+        assert_eq!(g["forecast"]["window"]["pending_pct"], 0.115);
+        assert_eq!(g["forecast"]["window"]["source"], "calibrated_tokens");
+        assert!((g["rate_window"].as_f64().unwrap() - 1.38).abs() < 1e-10);
+        assert_eq!(st.uncompacted_debits.last().unwrap().actual_ubp, 238000);
+        st.record_anchor(reading(pool, 1025., 79.9), false, true);
+        let v = st.build_live_json(1030.);
+        assert_eq!(v["gemini"]["forecast"]["window"]["pending_pct"], 0.);
+        assert_eq!(v["gemini"]["forecast"]["window"]["burn_pct"], 0.1);
+    }
+
+    #[test]
+    fn forecast_rate_floor_survives_floating_point_balance_subtraction() {
+        for (rem, rate) in [(79.95001, 0.), (79.95, 0.05)] {
+            let dir = TestDir::new();
+            let mut st = dir.boot();
+            st.config.pace_window_sec = 3600;
+            for (t, y) in [(1000., 80.), (4600., rem)] {
+                st.record_anchor(reading(PoolCode::Claude, t, y), false, true);
+            }
+            let v = st.build_live_json(4600.);
+            let lane = &v["claude_agy"];
+            assert_eq!(lane["rate_window"], rate);
+            assert_eq!(lane["eta_window_hours"].is_null(), rate == 0.);
+            assert_eq!(lane["rate_trend"], rate);
+            assert_eq!(lane["eta_trend_hours"].is_null(), rate == 0.);
+        }
+    }
+
+    #[test]
+    fn forecast_aliases_and_independent_trend() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for pool in [PoolCode::Gemini, PoolCode::Claude, PoolCode::Codex] {
+            for (t, y) in [
+                (1000., 90.),
+                (19000., 85.),
+                (22300., 84.),
+                (22420., 83.5),
+                (22540., 83.),
+                (22600., 82.),
+            ] {
+                let mut a = reading(pool, t, y);
+                a.reset_ts_sec = 50_000;
+                a.window_5h_pct = Some(90. - 4. * (90. - y));
+                assert!(st.record_anchor(a, false, true));
+            }
+        }
+        let a = st.build_live_json(22600.);
+        st.config.pace_window_sec = 60;
+        let b = st.build_live_json(22600.);
+        assert_eq!(a["forecast_schema_version"], 1);
+        assert_ne!(a["gemini"]["rate_window"], b["gemini"]["rate_window"]);
+        for key in ["codex", "gemini", "claude_agy"] {
+            for field in ["rate_trend", "eta_trend_hours", "pace_trend_ratio"] {
+                assert_eq!(a[key][field], b[key][field]);
+            }
+            for live in [&a[key], &b[key]] {
+                assert_eq!(live["rate_sustained"], live["rate_window"]);
+                assert_eq!(live["eta_exhaust_hours"], live["eta_window_hours"]);
+                assert_eq!(live["pace_ratio"], live["pace_window_ratio"]);
+                for (r, e) in [
+                    ("rate_window", "eta_window_hours"),
+                    ("rate_trend", "eta_trend_hours"),
+                ] {
+                    let rate = live[r].as_f64().unwrap();
+                    assert!(rate.is_finite());
+                    if rate >= 0.05 {
+                        assert_eq!(live[e], live["rem_pct"].as_f64().unwrap() / rate);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forecast_credits_keep_original_units_and_thresholds() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for (t, c) in [(1000., 100.), (1100., 90.), (1200., 88.)] {
+            assert!(st.record_anchor(codex(t, 0., 40000, c), false, true));
+        }
+        let v = st.build_live_json(1250.);
+        let c = &v["codex"];
+        assert_eq!(c["credits_mode"], true);
+        assert_eq!(c["forecast"]["unit"], "credits_per_hour");
+        assert_eq!(c["forecast"]["window"]["source"], "credits");
+        assert_eq!(c["eta_window_hours"], 0.);
+        for (alias, original) in [
+            ("credits_rate_window", "credits_rate_sustained"),
+            ("credits_eta_window_hours", "credits_eta_hours"),
+            ("credits_pace_window_ratio", "credits_pace_ratio"),
+        ] {
+            assert!(c[alias].is_number());
+            assert_eq!(c[alias], c[original]);
+        }
+        let rate = c["credits_rate_trend"].as_f64().unwrap();
+        assert_eq!(c["credits_eta_trend_hours"], 88. / rate);
+        assert!(c["credits_pace_trend_ratio"].is_number());
     }
 
     #[test]

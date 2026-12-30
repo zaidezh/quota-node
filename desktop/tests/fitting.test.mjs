@@ -9,7 +9,7 @@ test("engine renders confidence states, official errors and legacy telemetry in 
   const server = await createServer({
     root: fileURLToPath(new URL("../", import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true, hmr: false, watch: null },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   });
   t.after(() => server.close());

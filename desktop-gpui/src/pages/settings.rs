@@ -221,6 +221,50 @@ impl QuotaGpuiApp {
             }
         }
     }
+    pub(in crate::app) fn pace_controls(&self, id: usize, cx: &Context<Self>) -> Div {
+        use crate::forecast::{PRESETS, label, readable};
+        let current = self.live.pace_window_sec.unwrap_or(300);
+        if self.rtt.is_none() {
+            return col().child(format!("{} · 节点离线", label(current)));
+        }
+        if let Some(pending) = &self.pending_pace {
+            return col().child(format!(
+                "{} → {} 待生效",
+                label(current),
+                label(pending.seconds)
+            ));
+        }
+        let default = current.to_string();
+        let value = self.inputs.value(Field::Pace, &default);
+        col()
+            .gap(px(5.))
+            .children(PRESETS.chunks(3).enumerate().map(|(k, chunk)| {
+                row()
+                    .gap(px(4.))
+                    .children(chunk.iter().enumerate().map(|(i, &v)| {
+                        self.button(id + k * 3 + i, label(v), v == current, Choice::Pace(v), cx)
+                            .w(px(65.))
+                    }))
+            }))
+            .child(
+                row()
+                    .gap(px(5.))
+                    .child(self.input(Field::Pace, &default, "30–86400", cx).w(px(95.)))
+                    .child("秒")
+                    .child(control("pace-apply", "应用", false, cx, |a, w, c| {
+                        a.commit_input(Field::Pace, w, c)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "30–86400s · {}",
+                        pace(value).map_or("请输入秒数".into(), readable)
+                    )),
+            )
+    }
     pub(super) fn controls(
         &self,
         item: &Item,
@@ -310,36 +354,7 @@ impl QuotaGpuiApp {
                 ))
                 .child(action(0, "保存", Action::Aliases(false)))
                 .child(action(1, "清空恢复", Action::Aliases(true))),
-            "pace" => r
-                .children(
-                    [60, 300, 900, 3600, 21600]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            b(
-                                i,
-                                &format!("{v}s"),
-                                n.pace_window_sec.or(self.live.pace_window_sec) == Some(v),
-                                Choice::Pace(v),
-                            )
-                        }),
-                )
-                .child(
-                    self.input(
-                        Field::Pace,
-                        &n.pace_window_sec
-                            .or(self.live.pace_window_sec)
-                            .unwrap_or(300)
-                            .to_string(),
-                        "30–86400",
-                        cx,
-                    )
-                    .w(px(86.)),
-                )
-                .child("s")
-                .child(control("pace-apply", "应用", false, cx, |a, w, c| {
-                    a.commit_input(Field::Pace, w, c)
-                })),
+            "pace" => self.pace_controls(id, cx),
             "preview" => r.child(b(0, "查看预览", false, Choice::Page(Page::Components))),
             "hotkey" => r.child(self.prefs.startup_shortcuts.global_hotkey.clone()),
             "wal" => r.child(format!(
@@ -726,11 +741,7 @@ pub(crate) fn pool_names(aliases: &[String; 3], old: &[String; 3]) -> [String; 3
         }
     })
 }
-fn pace(raw: &str) -> Option<u64> {
-    raw.parse::<f64>()
-        .ok()
-        .map(|v| v.round().clamp(30., 86400.) as u64)
-}
+use crate::forecast::seconds as pace;
 impl QuotaGpuiApp {
     fn input_text(&self) -> &str {
         if let Some(f) = self.inputs.active {
@@ -813,7 +824,10 @@ impl QuotaGpuiApp {
         self.composition.clear();
         match f {
             Field::Pace => {
-                if let Some(v) = pace(self.inputs.value(f, "")) {
+                if let Some(v) = pace(
+                    self.inputs
+                        .value(f, &self.live.pace_window_sec.unwrap_or(300).to_string()),
+                ) {
                     self.choose(Choice::Pace(v), w, c)
                 } else {
                     self.inputs.reset(f)

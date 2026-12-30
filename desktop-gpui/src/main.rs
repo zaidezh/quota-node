@@ -12,6 +12,7 @@ mod chart_canvas;
 mod frame_demand;
 mod graphics_guard;
 mod heatmap_canvas;
+mod forecast;
 mod ipc;
 mod knurled_fader;
 mod kpi;

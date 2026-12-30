@@ -178,6 +178,7 @@ pub struct QuotaGpuiApp {
     page: Page,
     dev_mode: bool,
     menu: Option<Menu>,
+    pending_pace: Option<crate::forecast::PendingWindow>,
     rail: bars::Rail,
     lanes: LaneWindow,
     show_anomalies: bool,
@@ -436,6 +437,16 @@ impl QuotaGpuiApp {
                     .await;
                 if this
                     .update(cx, |app, cx| {
+                        if app
+                            .pending_pace
+                            .as_ref()
+                            .is_some_and(|p| p.started.elapsed().as_secs() >= 15)
+                        {
+                            app.pending_pace = None;
+                            app.notice = "预测窗口未确认，已恢复节点值";
+                            app.feedback = app.notice.into();
+                            cx.notify();
+                        }
                         let trim = app.prefs.performance.idle_trim_minutes;
                         if trim > 0
                             && app
@@ -555,6 +566,7 @@ impl QuotaGpuiApp {
             show_breakdown: false,
             dev_mode: false,
             menu: None,
+            pending_pace: None,
             rail: Default::default(),
             lanes: LaneWindow::default(),
             show_anomalies: false,
@@ -754,11 +766,13 @@ impl QuotaGpuiApp {
                     rem_pct: p.rem_pct,
                     credits: p.credits,
                     credits_mode,
-                    pace_ratio: if credits_mode {
-                        p.credits_pace_ratio
-                    } else {
-                        p.pace_ratio
-                    },
+                    pace_ratio: crate::forecast::Lane::new(
+                        p,
+                        credits_mode,
+                        live.pace_window_sec.unwrap_or(300),
+                        live.t.unwrap_or_default(),
+                    )
+                    .and_then(|f| f.window.ratio),
                     rate_live: if credits_mode {
                         p.credits_rate_live
                     } else {
@@ -917,6 +931,15 @@ impl QuotaGpuiApp {
                 self.feedback = self.notice.into();
             }
             Update::Live(Some((mut live, rtt))) => {
+                if self
+                    .pending_pace
+                    .as_ref()
+                    .is_some_and(|p| p.confirmed(live.pace_window_sec))
+                {
+                    self.pending_pace = None;
+                    self.notice = "预测窗口已生效";
+                    self.feedback = self.notice.into();
+                }
                 if let Some(before) = &mut self.radar_ack_pending {
                     // An in-flight poll may arrive before the acknowledgement.
                     *before = live.reset_radar.take_unread();
@@ -940,6 +963,10 @@ impl QuotaGpuiApp {
                 self.publish_shell();
             }
             Update::Live(None) => {
+                if self.pending_pace.take().is_some() {
+                    self.notice = "节点离线，窗口未确认";
+                    self.feedback = self.notice.into();
+                }
                 self.rtt = None;
                 self.surface.update(cx, |s, cx| {
                     s.forecast(&Live::default());
@@ -950,6 +977,17 @@ impl QuotaGpuiApp {
             Update::Saved(_, ok) | Update::Ack(ok) => {
                 if let Update::Saved(cmd, _) = event {
                     match cmd {
+                        Command::PatchConfig(ref body) if body.get("pace_window_sec").is_some() => {
+                            if ok {
+                                if let Some(pending) = &mut self.pending_pace
+                                    && body["pace_window_sec"].as_u64() == Some(pending.seconds)
+                                {
+                                    pending.saved = true;
+                                }
+                            } else {
+                                self.pending_pace = None;
+                            }
+                        }
                         Command::CompactArchive => self.compacting = false,
                         Command::UpsertLink(_) => self.finish_link(ok),
                         Command::UpdateNodeProxy(_)
@@ -965,7 +1003,9 @@ impl QuotaGpuiApp {
                         _ => {}
                     }
                 }
-                self.notice = if ok {
+                self.notice = if ok && self.pending_pace.is_some() {
+                    "预测窗口待生效"
+                } else if ok {
                     "操作成功"
                 } else {
                     "操作失败 · 请检查后端版本或连接"
@@ -1201,6 +1241,14 @@ impl QuotaGpuiApp {
                 ))
             }
             Choice::Pace(n) => {
+                if self.pending_pace.is_some() || self.rtt.is_none() {
+                    return;
+                }
+                self.pending_pace = Some(crate::forecast::PendingWindow {
+                    seconds: n,
+                    started: Instant::now(),
+                    saved: false,
+                });
                 self.inputs.reset(Field::Pace);
                 command = Some(Command::PatchConfig(json!({"pace_window_sec":n})))
             }
@@ -1262,7 +1310,11 @@ impl QuotaGpuiApp {
             if self.page == Page::Settings {
                 self.feedback = "正在写入后端…".into();
             }
-            let _ = self.control.send(cmd);
+            if self.control.send(cmd).is_err() && matches!(choice, Choice::Pace(_)) {
+                self.pending_pace = None;
+                self.notice = "窗口更新失败";
+                self.feedback = self.notice.into();
+            }
         }
         if matches!(choice, Choice::Replay | Choice::BenchLoop) {
             self.page = Page::Quota;
@@ -1527,6 +1579,7 @@ impl Render for Section {
                         (app.mode != Mode::Off && app.view == QuotaView::Buckets)
                             .then_some((&*app.history, app.viewport)),
                         |slot| app.reorder(slot, cx),
+                        |i, mini| app.pace_button(i, mini, cx),
                         app.rtt.is_some(),
                         &app.prefs.quota_alerts,
                         std::array::from_fn(|i| app.live.reset_radar.badge(i).map(|b| b.label())),
@@ -1627,6 +1680,10 @@ impl Render for QuotaGpuiApp {
             }))
             .on_key_down(cx.listener(|app, e: &KeyDownEvent, window, cx| {
                 if app.menu.is_some() && e.keystroke.key == "escape" {
+                    if app.menu == Some(Menu::Pace) {
+                        app.inputs.reset(Field::Pace);
+                        app.composition.clear();
+                    }
                     app.menu = None;
                     cx.stop_propagation();
                     cx.notify();
@@ -1752,6 +1809,10 @@ impl Render for QuotaGpuiApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|app, _, _, cx| {
+                                if app.menu == Some(Menu::Pace) {
+                                    app.inputs.reset(Field::Pace);
+                                    app.composition.clear();
+                                }
                                 app.menu = None;
                                 cx.stop_propagation();
                                 cx.notify();

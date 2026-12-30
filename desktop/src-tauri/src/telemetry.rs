@@ -15,6 +15,8 @@ pub struct SparkPoint {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaPoolData {
+    #[serde(flatten)]
+    pub forecast_fields: serde_json::Map<String, Value>,
     pub id: String,
     pub label: String,
     pub short_tag: String,
@@ -75,6 +77,35 @@ fn effective_credits_mode(mode: Option<bool>, rem_pct: Option<f64>, credits: Opt
             rem_ubp.saturating_add(5) / 10 <= 50
         }) && credits.is_some_and(|cr| cr > 0.0)
     })
+}
+
+// Preserve missing versus explicit null when crossing the JS bridge.
+// The nested metadata remains in the daemon's wire format.
+fn forecast_fields(pool: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut fields: serde_json::Map<String, Value> = [
+        ("rate_window", "rateWindow"),
+        ("eta_window_hours", "etaWindowHours"),
+        ("pace_window_ratio", "paceWindowRatio"),
+        ("rate_trend", "rateTrend"),
+        ("eta_trend_hours", "etaTrendHours"),
+        ("pace_trend_ratio", "paceTrendRatio"),
+        ("credits_rate_window", "creditsRateWindow"),
+        ("credits_eta_window_hours", "creditsEtaWindowHours"),
+        ("credits_pace_window_ratio", "creditsPaceWindowRatio"),
+        ("credits_rate_trend", "creditsRateTrend"),
+        ("credits_eta_trend_hours", "creditsEtaTrendHours"),
+        ("credits_pace_trend_ratio", "creditsPaceTrendRatio"),
+        ("forecast", "forecast"),
+    ]
+    .into_iter()
+    .filter_map(|(src, dst)| Some((dst.into(), pool?.get(src)?.clone())))
+    .collect();
+    // The legacy Option<f64> skips None. Preserve a wire null without
+    // duplicating the normal field when it holds a number.
+    if pool.and_then(|v| v.get("rate_sustained")) == Some(&Value::Null) {
+        fields.insert("rateSustained".into(), Value::Null);
+    }
+    fields
 }
 
 impl QuotaPoolData {
@@ -189,6 +220,8 @@ fn parse_reset_radar(r: &Value) -> ResetRadarSummary {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
+    pub t: Option<f64>,
+    pub forecast_schema_version: Option<u32>,
     pub reset_radar: ResetRadarSummary,
     #[serde(rename = "daemonGen")]
     pub daemon_gen: Option<u64>,
@@ -275,6 +308,8 @@ impl TelemetrySnapshot {
         Self {
             reset_radar: parse_reset_radar(&Value::Null),
             daemon_gen: None,
+            t: None,
+            forecast_schema_version: None,
             pace_window_sec: None,
             source: "none".to_string(),
             transport: None,
@@ -658,6 +693,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
         credits: codex_credits,
         alert_tag: codex_alert.clone(),
         pools: vec![QuotaPoolData {
+            forecast_fields: forecast_fields(c),
             id: "codex-gpt".to_string(),
             label: "GPT (Codex)".to_string(),
             short_tag: "GPT".to_string(),
@@ -718,6 +754,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
         alert_tag: google_alert.clone(),
         pools: vec![
             QuotaPoolData {
+                forecast_fields: forecast_fields(g),
                 id: "google-gemini".to_string(),
                 label: "Gemini".to_string(),
                 short_tag: "GEM".to_string(),
@@ -769,6 +806,7 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
                     .unwrap_or_default(),
             },
             QuotaPoolData {
+                forecast_fields: forecast_fields(cl),
                 id: "google-claude".to_string(),
                 label: cfg.effective_claude_name(),
                 short_tag: "CLD".to_string(),
@@ -825,6 +863,11 @@ fn parse_live_fast(root: &Value, cfg: &UserConfig, extras: &CachedExtras) -> Tel
     TelemetrySnapshot {
         reset_radar: parse_reset_radar(&root["reset_radar"]),
         daemon_gen: root.get("daemon_gen").and_then(Value::as_u64),
+        t: as_f64(root.get("t")),
+        forecast_schema_version: root
+            .get("forecast_schema_version")
+            .and_then(Value::as_u64)
+            .and_then(|v| v.try_into().ok()),
         pace_window_sec: root.get("pace_window_sec").and_then(Value::as_u64),
         source: "live_mem".to_string(),
         transport: None,
@@ -1028,6 +1071,32 @@ pub async fn trigger_force_refresh(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn forecast_wire_preserves_null_zero_and_absence() {
+        let live = json!({"t":100.0,"forecast_schema_version":1,
+            "codex":{"credits_rate_window":0.0,"credits_rate_trend":null,"forecast":{"window":{"anchor_count":3}}},
+            "gemini":{"rate_sustained":null,"rate_window":null,"rate_trend":1.2,"eta_trend_hours":21,"pace_window_ratio":0.0}});
+        let v = serde_json::to_value(parse_live_fast(
+            &live,
+            &UserConfig::default(),
+            &CachedExtras::default(),
+        ))
+        .unwrap();
+        assert_eq!(v["forecastSchemaVersion"], 1);
+        assert_eq!(v["t"], 100.0);
+        let c = &v["accounts"][0]["pools"][0];
+        assert_eq!(c["creditsRateWindow"], 0.0);
+        assert_eq!(c.get("creditsRateTrend"), Some(&Value::Null));
+        assert_eq!(c["forecast"]["window"]["anchor_count"], 3);
+        let g = &v["accounts"][1]["pools"][0];
+        assert_eq!(g.get("rateWindow"), Some(&Value::Null));
+        assert_eq!(g.get("rateSustained"), Some(&Value::Null));
+        assert_eq!(g["rateTrend"], 1.2);
+        assert_eq!(g["etaTrendHours"], 21);
+        assert_eq!(g["paceWindowRatio"], 0.0);
+        assert!(v["accounts"][1]["pools"][1].get("rateTrend").is_none());
+    }
 
     #[test]
     fn radar_bridge_defaults_and_maps_unread() {

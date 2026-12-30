@@ -20,10 +20,6 @@ use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 const PIPE: &str = r"\\.\pipe\quota-node-v1";
 const MAX_LINE: usize = 64 * 1024 * 1024;
 
-// An explicit null disables fallback rates. Legacy payloads omit the field.
-fn sustained<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-    Ok(Some(Option::<f64>::deserialize(d)?.unwrap_or_default()))
-}
 fn de_in_flight<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -53,6 +49,20 @@ pub struct ActiveFlight {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Pool {
+    pub forecast: Option<serde_json::Value>,
+    pub rate_window: crate::forecast::Number,
+    pub eta_window_hours: crate::forecast::Number,
+    pub pace_window_ratio: crate::forecast::Number,
+    pub rate_trend: crate::forecast::Number,
+    pub eta_trend_hours: crate::forecast::Number,
+    pub pace_trend_ratio: crate::forecast::Number,
+    pub credits_rate_window: crate::forecast::Number,
+    pub credits_eta_window_hours: crate::forecast::Number,
+    pub credits_pace_window_ratio: crate::forecast::Number,
+    pub credits_rate_trend: crate::forecast::Number,
+    pub credits_eta_trend_hours: crate::forecast::Number,
+    pub credits_pace_trend_ratio: crate::forecast::Number,
+
     pub server_rem_int: Option<f64>,
     pub reset_time: Option<String>,
     pub calls_1h: Option<u64>,
@@ -80,13 +90,11 @@ pub struct Pool {
     pub credits: Option<f64>,
     pub credits_mode: Option<bool>,
     pub rate_live: Option<f64>,
-    #[serde(deserialize_with = "sustained")]
-    pub rate_sustained: Option<f64>,
+    pub rate_sustained: crate::forecast::Number,
     pub rate_1h: Option<f64>,
     pub rate_6h: Option<f64>,
     pub credits_rate_live: Option<f64>,
-    #[serde(deserialize_with = "sustained")]
-    pub credits_rate_sustained: Option<f64>,
+    pub credits_rate_sustained: crate::forecast::Number,
     pub hours_until_reset: Option<f64>,
     pub eta_exhaust_hours: Option<f64>,
     pub credits_eta_hours: Option<f64>,
@@ -240,6 +248,7 @@ pub struct LivePeer {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Live {
+    pub forecast_schema_version: Option<u32>,
     pub t: Option<f64>,
     pub peers: Vec<LivePeer>,
     #[serde(default)]

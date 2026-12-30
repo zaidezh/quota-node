@@ -4,6 +4,32 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { predictions, windowLabel } from "../src/forecast.ts";
+
+test("canonical forecasts preserve null, zero, reference labels and unit boundaries", () => {
+  const old = { remPct: 80, rateSustained: 12, rate6h: 2, rate1h: 1, rateLive: 450 };
+  assert.equal(predictions(old, false).rate, 12);
+  assert.equal(predictions(old, false).reference, "6h");
+  assert.equal(predictions({ rate1h: 1 }, false).reference, "1h");
+  for (const value of [0, null]) {
+    const f = predictions({ ...old, rateWindow: value, rateTrend: value }, false);
+    assert.equal(f.rate, value);
+    assert.equal(f.trend, value);
+    assert.equal(f.reference, null);
+  }
+  const pool = { ...old, rateWindow: 3, etaWindowHours: null, paceWindowRatio: 0,
+    rateTrend: 4, creditsRateWindow: 25, creditsRateTrend: 15, creditsEtaWindowHours: 2,
+    forecast: { unit: "pct_per_hour", window: { confidence: "low" } } };
+  assert.equal(predictions(pool, false).low, true);
+  assert.equal(predictions(pool, false).eta, null);
+  assert.equal(predictions(pool, false).ratio, 0);
+  assert.equal(predictions(pool, true).low, false);
+  assert.equal(predictions(pool, true).rate, 25);
+  assert.equal(predictions(pool, true).trend, 15);
+  assert.equal(predictions(pool, true).eta, 2);
+  assert.deepEqual([60,300,900,1800,3600,21600,123].map(windowLabel),
+    ["1m","5m","15m","30m","1h","6h","123s"]);
+});
 import {
   fmtCreditsAxis,
   fmtCreditsHero,
@@ -114,6 +140,7 @@ test("QuotaChart forecast hits zero at exhaustion timestamp and single-point cre
           credits: 100,
           creditsMode: true,
           creditsRatePerH: 100,
+          creditPrediction: { rate: 100, trend: 25 },
         },
         gemini: { ...emptyPool, name: "Gemini" },
         claude: { ...emptyPool, name: "Claude" },
@@ -121,16 +148,17 @@ test("QuotaChart forecast hits zero at exhaustion timestamp and single-point cre
     })
   );
   assert.ok(svg.includes("<svg"), "single-point credits with forecast must not show NO DATA");
-  const forecast = svg.match(/<path d="([^"]+)"[^>]*stroke-dasharray="5 3\.5"/)?.[1];
-  assert.ok(forecast, "forecast path must exist");
-  const cmds = forecast.split(" ");
-  assert.equal(cmds.length, 3, "forecast exhausting before reset must have 3 points (M, L@tZero, L@tEnd)");
-  const [, x0Str] = cmds[0].slice(1).split(",");
-  const [xZeroStr, yZeroStr] = cmds[1].slice(1).split(",");
-  const [xEndStr, yEndStr] = cmds[2].slice(1).split(",");
-  assert.equal(yZeroStr, yEndStr, "after exhaustion forecast must stay flat at 0");
-  assert.ok(Number(xZeroStr) < Number(xEndStr), "exhaustion knee must precede reset end");
-  assert.ok(x0Str !== undefined);
+  const forecast = svg.match(/<path d="([^"]+)"[^>]*data-forecast="window"/)?.[1];
+  const trend = svg.match(/<path d="([^"]+)"[^>]*stroke-dasharray="7 4"/)?.[1];
+  assert.ok(forecast && trend);
+  const points = path => path.split(" ").map(cmd => cmd.slice(1).split(",").map(Number));
+  const solid = points(forecast), dashed = points(trend);
+  assert.equal(solid.length, 2, "no trailing zero segment");
+  assert.equal(dashed.length, 2);
+  assert.deepEqual(solid[0], dashed[0]);
+  assert.equal(solid[1][1], dashed[1][1]);
+  assert.ok(Math.abs((solid[1][0] - solid[0][0]) * 4 - (dashed[1][0] - dashed[0][0])) < 0.5);
+
 });
 
 test("Flyout labels account-wide credit rate as CREDITS and Dashboard avoids infinity at 0cr", async (t) => {
@@ -1978,12 +2006,12 @@ test("Round-5 frontend fixes: flat/boundary historical credits axis, live rollov
       })
     );
     const solidM = forecastSvg.match(/<path[^>]*d="([^"]+)"[^>]*stroke="#4EA8DE"[^>]*stroke-width="2\.2"/);
-    const dashedM = forecastSvg.match(/<path[^>]*d="([^"]+)"[^>]*stroke="#4EA8DE"[^>]*stroke-dasharray="5 3\.5"/);
-    assert.ok(solidM && dashedM, `buckets must render both Codex solid trajectory and dashed forecast at nowUnix=${nowTs}`);
+    const windowM = forecastSvg.match(/<path[^>]*d="([^"]+)"[^>]*stroke="#4EA8DE"[^>]*data-forecast="window"/);
+    assert.ok(solidM && windowM, `buckets must render both Codex solid trajectory and window forecast at nowUnix=${nowTs}`);
     const solidEnd = [...solidM[1].matchAll(/[ML]([\d.]+),([\d.]+)/g)].at(-1);
-    const dashedStart = [...dashedM[1].matchAll(/M([\d.]+),([\d.]+)/g)][0];
-    assert.equal(dashedStart[1], solidEnd[1], `forecast opening X must match solid trajectory endpoint X at nowUnix=${nowTs}`);
-    assert.equal(dashedStart[2], solidEnd[2], `forecast opening Y must match solid 79.01% endpoint Y at nowUnix=${nowTs}`);
+    const windowStart = [...windowM[1].matchAll(/M([\d.]+),([\d.]+)/g)][0];
+    assert.equal(windowStart[1], solidEnd[1], `forecast opening X must match solid trajectory endpoint X at nowUnix=${nowTs}`);
+    assert.equal(windowStart[2], solidEnd[2], `forecast opening Y must match solid 79.01% endpoint Y at nowUnix=${nowTs}`);
   }
 
   // R25-04: monotonic stateRev lets a valid incarnation withdrawal (1010 -> 1000) invalidate obsolete history and switch axis cleanly
@@ -2944,13 +2972,14 @@ test("Round-31 frontend fixes: Overlay % forecasts, reserved __proto__ alias par
       nowUnix: 1200,
       lang: "en",
       pools: {
-        codex: { name: "Codex", remPct: 78, ratePctPerH: 10, resetUnix: 100000, creditsMode: false },
-        gemini: { name: "Gemini", remPct: 69, ratePctPerH: 8, resetUnix: 100000 },
-        claude: { name: "Claude", remPct: 58, ratePctPerH: 6, resetUnix: 100000 },
+        codex: { name: "Codex", remPct: 78, ratePctPerH: 10, prediction: { rate: 10, trend: 1 }, resetUnix: 100000, creditsMode: false },
+        gemini: { name: "Gemini", remPct: 69, ratePctPerH: 8, prediction: { rate: 8, trend: 1 }, resetUnix: 100000 },
+        claude: { name: "Claude", remPct: 58, ratePctPerH: 6, prediction: { rate: 6, trend: 1 }, resetUnix: 100000 },
       },
     })
   );
-  const ovForecasts = ovSvg.match(/stroke-dasharray="5 3\.5"/g) ?? [];
+  const ovForecasts = ovSvg.match(/stroke-dasharray="7 4"/g) ?? [];
+  assert.equal((ovSvg.match(/data-forecast="window"/g) ?? []).length, 3);
   assert.equal(ovForecasts.length, 3, `Overlay mode must render all 3 percentage forecasts (found ${ovForecasts.length})`);
 
   // R31-14: Reserved Object.prototype property names like "__proto__" produce valid buckets & families

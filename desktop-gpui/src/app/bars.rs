@@ -21,6 +21,7 @@ const SIZES: [(BucketDensity, &str); 3] = [
 ];
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Menu {
+    Pace,
     Performance,
 }
 const CHART_SPANS: [usize; 3] = [2, 1, 1];
@@ -701,6 +702,33 @@ impl QuotaGpuiApp {
                 .child(self.button(82, "刷新诊断包", false, Choice::Fetch, cx)),
         }
     }
+    pub(super) fn pace_button(&self, i: usize, mini: bool, cx: &Context<Self>) -> Div {
+        let enabled = self.rtt.is_some() && self.pending_pace.is_none();
+        let mut label = crate::forecast::label(self.live.pace_window_sec.unwrap_or(300));
+        if self.pending_pace.is_some() {
+            label.push('…')
+        } else if !mini && enabled {
+            label.push_str(" ▾")
+        }
+        let tag = div()
+            .id(("pace-window", i))
+            .flex_none()
+            .px(px(3.))
+            .rounded(px(3.))
+            .bg(rgb(CONTROL))
+            .text_size(px(10.))
+            .text_color(rgb(if enabled { ACCENT } else { MUTED }))
+            .child(label)
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|app, _, w, c| {
+                        c.stop_propagation();
+                        app.choose(Choice::Menu(Menu::Pace), w, c)
+                    }))
+            });
+        div().flex_none().child(tag)
+    }
     pub(super) fn popup(&self, menu: Menu, cx: &Context<Self>) -> Div {
         let popup = div()
             .absolute()
@@ -714,7 +742,24 @@ impl QuotaGpuiApp {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL));
-        let Menu::Performance = menu;
+        if menu == Menu::Pace {
+            return popup
+                .left(px(self.nav_width() + 10.))
+                .top(px(TITLE_HEIGHT + TOOLBAR_HEIGHT + 6.))
+                .w(px(256.))
+                .p(px(12.))
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(TEXT))
+                .child("消耗预测窗口")
+                .child(self.pace_controls(9010, cx))
+                .child("━━ 窗口预测    ┄┄ 长期趋势")
+                .child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child("全部泳道同步 · 影响续航和配速"),
+                );
+        }
         popup
             .bottom(px(STATUS_HEIGHT + 2.))
             .right(px(12.))

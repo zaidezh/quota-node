@@ -25,14 +25,14 @@ fn hover_visible(hovered: bool, inside: bool, alpha: f32) -> bool {
 }
 #[derive(Default)]
 pub struct Chart {
-    forecast: [Option<(f64, f64, bool)>; 3],
+    forecast: [Option<crate::forecast::Lane>; 3],
     pub options: BucketOptions,
     pub custom_cursor: bool,
     prepared_options: BucketOptions,
     lanes: [LanePlot; 3],
     grids: [Option<gpui::Path>; 3],
     pixel_grid: PixelGrid,
-    prepared_forecast: [Option<(f64, f64, bool)>; 3],
+    prepared_forecast: [Option<crate::forecast::Lane>; 3],
     clean: series::Clean,
     signals: series::Signals,
     prepared_signals: series::Signals,
@@ -269,6 +269,7 @@ fn stroke(grid: PixelGrid, points: &[(f32, f32)], width: f32) -> Option<gpui::Pa
 
 #[derive(Default)]
 struct LanePlot {
+    prediction: Option<crate::forecast::Lane>,
     geometry: LaneGeometry,
     credit: bool,
     color: u32,
@@ -509,19 +510,12 @@ impl Chart {
         self.forecast = std::array::from_fn(|i| {
             let pool = [&live.codex, &live.gemini, &live.claude_agy][i];
             let cr = i == 0 && crate::kpi::credits_mode(pool);
-            if cr {
-                Some((pool.credits?, crate::kpi::credit_rate(pool), true))
-            } else {
-                Some((
-                    pool.rem_pct?,
-                    pool.rate_sustained
-                        .or(pool.rate_6h)
-                        .or(pool.rate_1h)
-                        .or(pool.rate_live)
-                        .unwrap_or_default(),
-                    false,
-                ))
-            }
+            crate::forecast::Lane::new(
+                pool,
+                cr,
+                live.pace_window_sec.unwrap_or(300),
+                live.t.unwrap_or_default(),
+            )
         });
     }
     pub fn area(&self, area: Rect, bucket: bool) -> Rect {
@@ -575,28 +569,24 @@ impl Chart {
                 vec![]
             };
             let forecast = self.forecast[i]
-                .and_then(|(v, rate, c)| {
-                    let current = if i == 0 && !self.clean.fresh(self.signals, cr) {
-                        samples.last()?.1
+                .filter(|f| f.credit() == cr && show_now((start, end), now))
+                .and_then(|f| {
+                    if i == 0 && !self.clean.fresh(self.signals, cr) {
+                        Some(f.with_balance(samples.last()?.1, now))
                     } else {
-                        v
-                    };
-                    Some((current, rate, c))
-                })
-                .filter(|&(_, rate, c)| {
-                    c == cr && show_now((start, end), now) && rate > if cr { 0.05 } else { 0.005 }
-                })
-                .map(|(value, rate, _)| {
-                    (
-                        value,
-                        (value - rate * (end - now) / 3600.).max(0.),
-                        now + value.max(0.) / rate * 3600.,
-                    )
+                        Some(f)
+                    }
                 });
-            let extra = forecast
-                .filter(|_| cr)
+            let extra = forecast.filter(|_| cr).into_iter().flat_map(|f| {
+                let dt = f.reset.unwrap_or(end).min(end) - now;
+                [
+                    Some(f.current),
+                    f.window.value(f.current, dt),
+                    f.trend.value(f.current, dt),
+                ]
                 .into_iter()
-                .flat_map(|(a, b, _)| [a, b]);
+                .flatten()
+            });
             let dom = domain(
                 samples
                     .iter()
@@ -655,14 +645,23 @@ impl Chart {
                 refs.push((path, if i == 0 { 0x7fc3ec52 } else { 0x7ce5ba8c }))
             }
 
-            if let Some((a, b, zero)) = forecast {
-                let mut forecast_pts = vec![(x(now), y(a))];
-                if zero > now && zero < end {
-                    forecast_pts.push((x(zero), y(0.)))
-                }
-                forecast_pts.push((x(end), y(b)));
-                if let Some(path) = dashed(self.pixel_grid, &forecast_pts, 1.5, 5., 3.5) {
-                    refs.push((path, (color << 8) | 140))
+            plot.prediction = forecast;
+            if let Some(f) = forecast {
+                let span = f.reset.unwrap_or(end).min(end) - now;
+                for (projection, trend) in [(f.window, false), (f.trend, true)] {
+                    let Some(points) = projection.segment(f.current, span, plot.geometry.y_domain)
+                    else {
+                        continue;
+                    };
+                    let pts = points.map(|(dt, v)| (x(now + dt), y(v)));
+                    let path = if trend {
+                        dashed(self.pixel_grid, &pts, 1.5, 7., 4.)
+                    } else {
+                        stroke(self.pixel_grid, &pts, 1.5)
+                    };
+                    if let Some(path) = path {
+                        refs.push((path, (color << 8) | if trend { 164 } else { 191 }));
+                    }
                 }
             }
             plot.paths = refs;
@@ -729,7 +728,7 @@ impl Chart {
         self.wide_axis = credit
             && (!bucket
                 || self.samples[0].iter().any(|(_, v)| *v >= 850.)
-                || self.forecast[0].is_some_and(|(v, _, cr)| cr && v >= 850.));
+                || self.forecast[0].is_some_and(|f| f.credit() && f.current >= 850.));
         let r = self.area(area, bucket);
         if bucket {
             self.bins = Buckets::aggregate(history, domains, self.options.density);
@@ -883,8 +882,9 @@ impl Chart {
                 let g = geometry.gauge_bounds;
                 p.rect(g, 2., CONTROL);
                 // Never put a live credit balance on a historical percentage axis.
-                if let Some((v, _, _)) =
-                    self.forecast[i].filter(|(v, _, cr)| v.is_finite() && *cr == plot.credit)
+                if let Some(v) = self.forecast[i]
+                    .filter(|f| f.credit() == plot.credit)
+                    .map(|f| f.current)
                 {
                     let fill = geometry.fill(v);
                     if fill.h > 0. {
@@ -1017,7 +1017,6 @@ impl Chart {
                     ACCENT,
                     0.04,
                 );
-                p.rect_alpha(line, 0., 0xea580c, 0.85);
             }
             let divisions = 4;
             for i in 0..=divisions {
@@ -1043,6 +1042,18 @@ impl Chart {
                 }
                 for &(x, y) in &lane.dots {
                     p.rect(Rect::new(x - 1.5, y - 1., 3., 2.), 0., lane.color)
+                }
+            }
+            // A shared time axis has a single now marker. Reset-aligned pools
+            // can have distinct now positions, so paint each visible one once.
+            let mut seen = [f32::NAN; 3];
+            for i in self.window.bound() {
+                if let Some(line) = now_hairline(r, self.domains[i], v.now(history)) {
+                    let edge = p.grid().edge(line.x);
+                    if !seen.contains(&edge) {
+                        p.rect_alpha(line, 0., 0xea580c, 0.85);
+                        seen[i] = edge;
+                    }
                 }
             }
         }
@@ -1227,15 +1238,102 @@ impl Chart {
                 _ => {}
             }
         }
-        if !bucket && history.series.is_empty() {
-            return;
-        }
 
         let tip_time = if v.axis == AxisMode::ResetAlign {
             countdown(viewport::WEEK * (1. - fraction))
         } else {
             time(t, "%m/%d  %H:%M:%S")
         };
+        let now = v.now(history);
+        let hit = self.hit_lane(y);
+        let future = crate::forecast::future(times, now);
+        // Reserve the same anchor footprint on either side of now. The buoyant
+        // spring keeps tracking the cursor even when the card changes content.
+        let card_position = |w: f32, h: f32| {
+            let reserve_w = if bucket { 286_f32 } else { 324_f32 };
+            let reserve_h = if bucket { 108_f32 } else { 220_f32 };
+            wand.card_position(r, w.max(reserve_w.min(r.w)), h.max(reserve_h.min(r.h)))
+        };
+        if bucket && future[hit] || !bucket && self.window.bound().any(|j| future[j]) {
+            let mut rows = vec![(tip_time, TEXT)];
+            for j in self.window.bound().filter(|j| !bucket || *j == hit) {
+                if positions[j] < r.x || positions[j] > r.x + r.w {
+                    continue;
+                }
+                let lane = &self.lanes[j];
+                let at = times[j];
+                let name = names[j].chars().take(12).collect::<String>();
+                if !future[j] {
+                    let value = value_at(&self.samples[j], at, j, lane.credit)
+                        .map_or("—".into(), |n| {
+                            format!("{n:.2}{}", if lane.credit { " cr" } else { "%" })
+                        });
+                    rows.push((format!("{name}   历史  {value}"), lane.color));
+                    continue;
+                }
+                let Some(f) = lane.prediction else {
+                    rows.push((format!("{name}   预测不可用"), lane.color));
+                    continue;
+                };
+                let titles = f.titles();
+                let projections = [f.window, f.trend];
+                if bucket {
+                    rows.push((format!("{name}   {}", time(at, "%m/%d %H:%M")), lane.color));
+                    for (title, pr) in titles.iter().zip(projections) {
+                        let warning = if pr.low { " · 低置信度" } else { "" };
+                        rows.push((
+                            format!("{title}   {}{warning}", f.readout(pr, now, at)),
+                            lane.color,
+                        ));
+                        rows.push((pr.eta_text(now), MUTED));
+                    }
+                } else {
+                    rows.push((name, lane.color));
+                    for kind in 0..3 {
+                        let cells = std::array::from_fn::<_, 2, _>(|k| {
+                            let pr = projections[k];
+                            match kind {
+                                0 => format!(
+                                    "{}{}",
+                                    titles[k],
+                                    if pr.low { " · 低置信度" } else { "" }
+                                ),
+                                1 => f.readout(pr, now, at),
+                                _ if pr.rate.is_some_and(|v| v > 0.)
+                                    && pr.before == Some(false) =>
+                                {
+                                    "重置前不耗尽".into()
+                                }
+                                _ => pr.eta.map_or_else(
+                                    || pr.eta_text(now),
+                                    |h| format!("ETA {}", time(now + h * 3600., "%m/%d %H:%M")),
+                                ),
+                            }
+                        });
+                        rows.push((cells.join("\t"), if kind == 1 { lane.color } else { TEXT }));
+                    }
+                }
+            }
+            let w = (if bucket { 286_f32 } else { 324_f32 }).min(r.w);
+            let lh = ((r.h - 12.) / rows.len() as f32).clamp(11., 16.);
+            let h = lh * rows.len() as f32 + 12.;
+            let (tx, ty) = card_position(w, h);
+            p.rect_alpha(Rect::new(tx, ty, w, h), 8., PANEL, wand.appear_alpha);
+            for (idx, (line, color)) in rows.iter().enumerate() {
+                for (col, cell) in line.split('\t').enumerate() {
+                    let text = p.shape_size(cell.to_string(), *color, 11.);
+                    p.paint_line(
+                        tx + 10. + col as f32 * w * 0.5,
+                        ty + 5. + idx as f32 * lh,
+                        &text,
+                    );
+                }
+            }
+            return;
+        }
+        if !bucket && history.series.is_empty() {
+            return;
+        }
         if bucket {
             let mut lines = vec![p.shape_size(tip_time, TEXT, 11.)];
             for j in self.window.bound() {
@@ -1245,6 +1343,9 @@ impl Chart {
                     continue;
                 }
                 let t = times[j];
+                if t > now {
+                    continue;
+                }
                 let idx = self.bins.index(j, t);
                 let data = &self.bins.lanes[j];
                 let bar = &data.bars[idx];
@@ -1287,7 +1388,7 @@ impl Chart {
                 + 20.;
             let line_height = ((r.h - 12.) / lines.len() as f32).clamp(12., 16.);
             let h = lines.len() as f32 * line_height + 12.;
-            let (tx, ty) = wand.card_position(r, w, h);
+            let (tx, ty) = card_position(w, h);
             p.rect_alpha(Rect::new(tx, ty, w, h), 8., PANEL, wand.appear_alpha);
             for (k, l) in lines.iter().enumerate() {
                 p.paint_line(tx + 10., ty + 5. + line_height * k as f32, l)
@@ -1297,7 +1398,7 @@ impl Chart {
         let values: [Option<f64>; 3] =
             std::array::from_fn(|i| value_at(&self.samples[i], times[i], i, self.lanes[i].credit));
         let credit = values[0].filter(|_| self.lanes[0].credit).map(|v| (t, v));
-        let (tx, ty) = wand.card_position(r, 190., 106.);
+        let (tx, ty) = card_position(190., 106.);
         let a = wand.appear_alpha;
         p.rect_alpha(Rect::new(tx, ty, 190., 106.), 8., LINE_STRONG, a);
         p.rect_alpha(Rect::new(tx + 1., ty + 1., 188., 104.), 7., PANEL, a);
@@ -1641,20 +1742,32 @@ mod tests {
             bins: super::Buckets::aggregate(&h, [(0., 1800.); 3], super::BucketDensity::Fine),
             ..Default::default()
         };
-        c.forecast[0] = Some((10., 60., false));
+        c.forecast[0] = crate::forecast::Lane::new(
+            &serde_json::from_str(r#"{"rem_pct":10,"rate_window":60,"rate_trend":3}"#).unwrap(),
+            false,
+            300,
+            900.,
+        );
+        c.forecast[1] = crate::forecast::Lane::new(
+            &serde_json::from_str(r#"{"rem_pct":85,"rate_window":1,"rate_trend":6}"#).unwrap(),
+            false,
+            300,
+            900.,
+        );
         let r = Rect::new(48., 4., 900., 390.);
         c.samples = c.clean.pools.clone();
         c.prepare_lanes(r, h.end(), false);
         assert_eq!(
             c.lanes[0].paths.iter().map(|p| p.1).collect::<Vec<_>>(),
-            vec![0x7fc3ec52, 0x4ea8de8c, 0x4ea8deff]
+            vec![0x7fc3ec52, 0x4ea8debf, 0x4ea8dea4, 0x4ea8deff]
         );
-        assert_eq!(c.lanes[1].paths.len(), 1);
+        let colors = |c: &super::Chart| c.lanes[1].paths.iter().map(|p| p.1).collect::<Vec<_>>();
+        assert_eq!(colors(&c), [0x3dd598bf, 0x3dd598a4, 0x3dd598ff]);
         c.options.show_5h = true;
         c.samples = c.clean.pools.clone();
         c.prepare_lanes(r, h.end(), false);
         assert_eq!(c.lanes[1].paths[0].1, 0x7ce5ba8c);
-        assert_eq!(c.lanes[1].paths.len(), 2);
+        assert_eq!(colors(&c), [0x7ce5ba8c, 0x3dd598bf, 0x3dd598a4, 0x3dd598ff]);
     }
 }
 
@@ -1750,6 +1863,6 @@ fn overlay_and_split_geometry() {
     assert!(
         c.lanes
             .iter()
-            .all(|l| l.paths.iter().any(|p| p.1 & 255 == 140))
+            .all(|l| l.paths.iter().any(|p| p.1 & 255 == 191))
     );
 }
