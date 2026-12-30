@@ -6,6 +6,7 @@ Install Quota Node from a local Windows release bundle. Nothing is downloaded or
 Radar and logon startup are opt-in. Off preserves an existing configuration verbatim.
 Existing TOML is updated locally using PowerShell, with a backup before replacement.
 Unsupported TOML layouts fail closed. Stop running clients before upgrading or removing.
+GPUI-only installs disable the user's legacy task and stop Quota Bar in this session.
 Uninstall keeps configuration, history and backups. DryRun only prints the plan.
 .EXAMPLE
 .\install-windows.ps1 -NonInteractive -DryRun
@@ -74,12 +75,39 @@ if ($Uninstall -or $Client -ne 'gpui') { $files += @('quota-bar.exe', 'deskband1
 $tasks = @('LOS-QuotaNode', 'LOS-QuotaBar')
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $actions = @()
+$gpuiOnly = !$Uninstall -and $Client -eq 'gpui'
+function Get-LegacyTask {
+    $task = Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq 'LOS-QuotaBar' }
+    if (!$task) { return }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $owner = $task.Principal.UserId
+    if (!$owner -or $owner -notin @($user.Name, $user.User.Value, $env:USERNAME) -or
+        @($task.Actions).Count -ne 1 -or
+        [IO.Path]::GetFileName($task.Actions[0].Execute.Trim('"')) -ne 'quota-bar.exe') {
+        throw 'Unexpected owner or action for LOS-QuotaBar. Check the task before migrating.'
+    }
+    return $task
+}
+function Get-LegacyBar($task) {
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    Get-Process -Name quota-bar -ErrorAction SilentlyContinue | Where-Object {
+        $_.SessionId -eq $session -and $_.Path -and
+        [IO.Path]::GetFileName($_.Path) -eq 'quota-bar.exe' -and
+        ( ($task -and $_.Path -eq $task.Actions[0].Execute.Trim('"')) -or
+          $_.FileVersionInfo.ProductName -eq 'Quota Bar' )
+    }
+}
 if ($Uninstall) {
     $actions += 'remove tasks LOS-QuotaNode, LOS-QuotaBar and Run value QuotaNodeGPUI'
     foreach ($name in $files) { $actions += "remove $name" }
     $actions += 'preserve user data'
 } else {
     foreach ($name in $files) { $actions += "copy $name" }
+    if ($gpuiOnly -and $DryRun) {
+        $task = Get-LegacyTask
+        $actions += "disable LOS-QuotaBar if enabled (found: $([bool]$task))"
+        $actions += "stop quota-bar.exe in this session if running (found: $(@(Get-LegacyBar $task).Count))"
+    }
     if ($mode -eq 'off') { $actions += 'preserve node.toml or create with radar off' }
     else { $actions += "configure reset_radar $mode" }
     if ($AutoStart) {
@@ -359,6 +387,7 @@ foreach ($name in $files) {
     $source = Join-Path $SourceDir $name
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing bundle file $source" }
 }
+if ($gpuiOnly) { $task = Get-LegacyTask }
 [void][IO.Directory]::CreateDirectory($DataDir)
 Set-RadarConfig
 [void][IO.Directory]::CreateDirectory($InstallDir)
@@ -366,6 +395,16 @@ foreach ($name in $files) {
     $source = Join-Path $SourceDir $name
     $target = Join-Path $InstallDir $name
     if ($source -ne $target) { [IO.File]::Copy($source, $target, $true) }
+}
+
+if ($gpuiOnly) {
+    # Disable first so a scheduled launch cannot race the process scan.
+    if ($task -and $task.Settings.Enabled) {
+        Disable-ScheduledTask -TaskPath '\' -TaskName 'LOS-QuotaBar' | Out-Null
+    }
+    foreach ($bar in Get-LegacyBar $task) {
+        if (!$bar.HasExited) { Stop-Process -InputObject $bar -ErrorAction Stop }
+    }
 }
 
 if ($AutoStart) {

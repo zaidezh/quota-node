@@ -69,6 +69,8 @@ From PowerShell in the extracted folder, preview and install the default GPUI cl
 
 Use `-Client legacy` or `-Client both` to select the compatibility client. The installer copies local files and leaves programs stopped. Add `-AutoStart` to register logon startup. A fresh installation leaves Radar off. Upgrades preserve the existing radar configuration unless you select `-EnableResetRadar` or `-ResetRadarLocalFile` with an absolute path.
 
+GPUI-only installation disables the current user's legacy `LOS-QuotaBar` logon task and stops Quota Bar in the current session, even without `-AutoStart`. Use `-DryRun` to preview this migration.
+
 Start `quota-node.exe` from `%LOCALAPPDATA%\QuotaNode\bin`, then start your chosen client from the same directory. For portable use, run the daemon and client directly from the extracted directory. The daemon uses the local named pipe `\\.\pipe\quota-node-v1` by default.
 
 ### Linux x86_64 musl
@@ -131,8 +133,10 @@ npm test
 npm run build
 cd src-tauri
 cargo test
-cargo build --release --features custom-protocol
+cargo build --release --locked --features custom-protocol
 ```
+
+The release build requires `desktop/dist/index.html` and `custom-protocol` to embed the frontend. Only use `QUOTA_BAR_ALLOW_DEV_RELEASE=1` for local profiling with a running Vite server. Never distribute that development build.
 
 Place `deskband11lib.dll` alongside `desktop/src-tauri/target/release/quota-bar.exe`.
 

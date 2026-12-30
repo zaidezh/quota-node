@@ -17,6 +17,38 @@ $options = @{
     InstallDir = Join-Path $root 'bin'
 }
 $path = Join-Path $options.DataDir 'node.toml'
+# Keep fixture installs isolated from the developer's real taskbar and scheduler.
+$legacyTask = @{
+    TaskName = 'LOS-QuotaBar'
+    Principal = @{ UserId = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    Settings = @{ Enabled = $true }
+    Actions = @(@{ Execute = Join-Path $root 'quota-bar.exe' })
+}
+$sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$changes = [Collections.Generic.List[string]]::new()
+function Get-ScheduledTask($TaskPath) {
+    Assert-Equal $TaskPath '\' taskRoot
+    @{ TaskName = 'LOS-QuotaNode' }
+    if ($legacyTask) { $legacyTask }
+}
+function Disable-ScheduledTask($TaskPath, $TaskName) {
+    Assert-Equal $TaskPath '\' disableRoot
+    $changes.Add("disable $TaskName")
+    $legacyTask.Settings.Enabled = $false
+}
+function Get-Process($Name) {
+    Assert-Equal $Name 'quota-bar' processFilter
+    foreach ($session in $sessionId, ($sessionId + 1)) {
+        @{ SessionId = $session; Path = Join-Path $root 'quota-bar.exe'; HasExited = $false
+           FileVersionInfo = @{ ProductName = 'Quota Bar' } }
+    }
+    @{ SessionId = $sessionId; Path = Join-Path $root 'other\quota-bar.exe'
+       FileVersionInfo = @{ ProductName = 'Other' } }
+}
+function Stop-Process($InputObject) {
+    Assert-Equal $InputObject.SessionId $sessionId currentSession
+    $changes.Add('stop bar')
+}
 $expected = 'local_state_path = "C:\\QuotaNode\\foo\\state.json"'
 function Assert-Equal($actual, $expectedValue, $case) {
     if ($actual -cne $expectedValue) { throw "Failed: $case" }
@@ -34,13 +66,30 @@ function Assert-Rejected($inputText) {
 try {
     $env:Path = "$env:SystemRoot\System32;$PSHOME"
     if (Get-Command python.exe -ErrorAction SilentlyContinue) { throw 'Python still on PATH' }
-    foreach ($file in 'quota-node.exe', 'quota-gpui.exe') {
+    foreach ($file in 'quota-node.exe', 'quota-gpui.exe', 'quota-bar.exe', 'deskband11lib.dll') {
         [IO.File]::WriteAllText((Join-Path $root $file), 'fixture')
     }
     Assert-Equal ((& $installer @options -DryRun | ConvertFrom-Json).reset_radar_mode) off default
     Assert-Equal ((& $installer @options -DryRun -EnableResetRadar | ConvertFrom-Json).reset_radar_mode) builtin builtin
     Assert-Equal ((& $installer @options -DryRun -ResetRadarLocalFile $local | ConvertFrom-Json).reset_radar_mode) local_file local
     Assert-Equal (Test-Path $path) $false dryRun
+    $plan = & $installer @options -Client gpui -DryRun | ConvertFrom-Json
+    Assert-Equal ($plan.actions -contains 'disable LOS-QuotaBar if enabled (found: True)') $true taskPlan
+    Assert-Equal ($plan.actions -contains 'stop quota-bar.exe in this session if running (found: 1)') $true processPlan
+    foreach ($client in 'legacy', 'both') {
+        $plan = & $installer @options -Client $client -DryRun | ConvertFrom-Json
+        Assert-Equal @($plan.actions -match '^(disable|stop) ').Count 0 keepLegacy
+    }
+    Assert-Equal $changes.Count 0 dryRunSideEffects
+    $owner = $legacyTask.Principal.UserId
+    $legacyTask.Principal.UserId = 'S-1-5-18'
+    $rejected = $false
+    try { & $installer @options }
+    catch { if ($_.Exception.Message -notmatch 'Unexpected owner') { throw }; $rejected = $true }
+    Assert-Equal $rejected $true foreignTaskRejected
+    Assert-Equal (Test-Path $path) $false foreignTaskNoWrite
+    Assert-Equal $changes.Count 0 foreignTaskUntouched
+    $legacyTask.Principal.UserId = $owner
 
     [void][IO.Directory]::CreateDirectory($options.DataDir)
     Assert-Rejected 'roles = ["probe" "ui"]'
@@ -48,6 +97,16 @@ try {
     [IO.File]::Delete($path)
 
     & $installer @options -ResetRadarLocalFile $local
+    Assert-Equal ($changes -join ',') 'disable LOS-QuotaBar,stop bar' migrate
+    $changes.Clear()
+    foreach ($client in 'legacy', 'both') { & $installer @options -Client $client }
+    Assert-Equal $changes.Count 0 keepLegacyRunning
+    & $installer @options
+    Assert-Equal ($changes -join ',') 'stop bar' alreadyDisabled
+    $changes.Clear()
+    $legacyTask = $null
+    & $installer @options
+    Assert-Equal ($changes -join ',') 'stop bar' standaloneBar
     $fresh = [IO.File]::ReadAllText($path)
     Assert-Equal ($fresh.Replace("`r`n", "`n").Contains("[reset_radar]`nmode = `"local_file`"`n$expected`n")) $true fresh
     Assert-Equal ($fresh -match '(?m)^\s*local_file\s*=') $false wrongKey
@@ -122,7 +181,7 @@ name = "second"
         Assert-Equal ([IO.File]::ReadAllText("$path.bak")) $eof protectedBackup
     }
     Assert-Equal @(Get-ChildItem $options.DataDir -Filter '*.tmp').Count 0 cleanup
-    Write-Output "PowerShell $($PSVersionTable.PSVersion): 3 dry runs, fresh, upgrade, merge, idempotence, off, $($bad.Count) corruption cases passed without Python"
+    Write-Output "PowerShell $($PSVersionTable.PSVersion): 6 dry runs, GPUI migration, legacy, both, fresh, upgrade, merge, idempotence, off, $($bad.Count) corruption cases passed without Python"
     if ($VerifyToml) {
         $env:Path = $originalPath
         foreach ($config in $fresh, $merged) {

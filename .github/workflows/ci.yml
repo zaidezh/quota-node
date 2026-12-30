@@ -65,6 +65,19 @@ jobs:
       - name: Legacy native tests
         working-directory: desktop/src-tauri
         run: cargo test --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build legacy frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Build standalone legacy client
+        working-directory: desktop/src-tauri
+        run: cargo build --release --locked --features custom-protocol
       - name: Installer regression tests
         shell: powershell
         run: ./desktop/tests/installWindows.ps1
