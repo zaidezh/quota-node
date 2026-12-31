@@ -902,6 +902,14 @@ fn rfc3339_ds(tick: i64) -> String {
     .unwrap_or_default()
 }
 
+fn debit_channel(pool: PoolCode) -> &'static str {
+    if pool == PoolCode::Codex {
+        "codex"
+    } else {
+        "agy"
+    }
+}
+
 impl DebitRow {
     fn from_record(d: &ColumnarDebitRecord, origin: &str, model: &str, is_local: bool) -> Self {
         let t = d.ts_ds as f64 / 10.0;
@@ -912,12 +920,7 @@ impl DebitRow {
             origin_node: origin.to_owned(),
             is_local,
             pool: d.pool,
-            channel: if d.pool == PoolCode::Codex {
-                "codex"
-            } else {
-                "agy"
-            }
-            .to_owned(),
+            channel: debit_channel(d.pool).to_owned(),
             model: model.to_owned(),
             delta_bp: d.actual_ubp as f64 / UBP_PER_BP as f64,
             pred_bp: d.pred_ubp as f64 / UBP_PER_BP as f64,
@@ -6164,7 +6167,6 @@ impl HistorySnapshot {
             viewport_end,
             hours,
             now_u,
-            node_id: self.node_id,
             archive_dir: self.archive_dir,
             blocks: self.blocks,
             interner: self.interner,
@@ -6509,7 +6511,6 @@ struct PreparedHistory {
     attribution_ticks: std::ops::RangeInclusive<i64>,
     hours: f64,
     now_u: f64,
-    node_id: String,
     archive_dir: std::path::PathBuf,
     blocks: Vec<ArchiveBlockInfo>,
     interner: StringInterner,
@@ -6741,6 +6742,48 @@ impl HistoryCycle {
     }
 }
 
+// Borrow names from the snapshot while merging. Only the recent 80 rows
+// need formatted timestamps. RAM rows retain their original display fields.
+struct HistoryDebit<'a> {
+    t: f64,
+    ts: Option<&'a str>,
+    origin_node: &'a str,
+    channel: &'a str,
+    model: &'a str,
+    pool: PoolCode,
+    delta_bp: f64,
+    equiv_out_tokens: u64,
+    elapsed_sec: f64,
+}
+
+impl<'a> From<&'a DebitRow> for HistoryDebit<'a> {
+    fn from(d: &'a DebitRow) -> Self {
+        Self {
+            t: d.t,
+            ts: Some(&d.ts),
+            origin_node: &d.origin_node,
+            channel: &d.channel,
+            model: &d.model,
+            pool: d.pool,
+            delta_bp: d.delta_bp,
+            equiv_out_tokens: d.equiv_out_tokens,
+            elapsed_sec: d.elapsed_sec,
+        }
+    }
+}
+
+// Preserve the original sorted JSON keys and omit unlinked on actual debits.
+#[derive(Serialize)]
+struct BucketEvent {
+    bp: f64,
+    dur: f64,
+    model: String,
+    pool: &'static str,
+    t: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unlinked: bool,
+}
+
 // A held reservation is not a confirmation. Debit attribution spans the
 // entire half-open interval between changes in the unheld level.
 #[expect(clippy::too_many_arguments)]
@@ -6749,11 +6792,11 @@ fn unlinked_events(
     samples: &[HistorySample],
     mut initial_cycle: Option<HistoryCycle>,
     initial_codex_floor: Option<CodexFloor>,
-    rows: &BTreeMap<(i64, u64), DebitRow>,
+    rows: &BTreeMap<(i64, u64), HistoryDebit<'_>>,
     kappa_ubp_per_ktok: &HashMap<String, i64>,
     truncated: bool,
     ticks: &std::ops::RangeInclusive<i64>,
-    events: &mut Vec<Value>,
+    events: &mut Vec<BucketEvent>,
 ) {
     const EPS: f64 = 1e-6;
     let codex = pool == PoolCode::Codex;
@@ -6841,7 +6884,7 @@ fn unlinked_events(
                 .filter(|(_, d)| d.pool == pool)
             {
                 // Use the current fit only for attribution, preserving the displayed debit.
-                let kappa = kappa_ubp_per_ktok.get(&d.model).copied().unwrap_or(0);
+                let kappa = kappa_ubp_per_ktok.get(d.model).copied().unwrap_or(0);
                 let fitted_bp =
                     (d.equiv_out_tokens as f64 / 1000.0) * (kappa as f64 / UBP_PER_BP as f64);
                 let bp = d.delta_bp.max(fitted_bp);
@@ -6878,11 +6921,14 @@ fn unlinked_events(
                 deficit + 1e-9 >= 15.0 && deficit > drop_bp * 0.35 + 1e-9
             };
             if emit && ticks.contains(&cur) {
-                events.push(json!({
-                    "t": cur as f64 / 10.0, "pool": pool.as_str(), "model": "__unlinked__",
-                    "bp": (deficit * 100.0).round() / 100.0,
-                    "dur": (cur.saturating_sub(prev) as f64 / 10.0).clamp(60.0, 3600.0), "unlinked": true,
-                }));
+                events.push(BucketEvent {
+                    t: cur as f64 / 10.0,
+                    pool: pool.as_str(),
+                    model: "__unlinked__".into(),
+                    bp: (deficit * 100.0).round() / 100.0,
+                    dur: (cur.saturating_sub(prev) as f64 / 10.0).clamp(60.0, 3600.0),
+                    unlinked: true,
+                });
             }
         }
     }
@@ -6928,7 +6974,7 @@ fn history_point(tick: i64, kind: &'static str) -> HistoryPoint {
 
 #[derive(Serialize)]
 struct HistoryOutput {
-    bucket_events: Vec<Value>,
+    bucket_events: Vec<BucketEvent>,
     codex_credits: Option<f64>,
     codex_credits_mode: bool,
     codex_state_rev: u64,
@@ -6972,7 +7018,7 @@ fn codex_exhausted(base: f64, pending: i128) -> bool {
 // Include each discarded interval at its last debit. The partition boundaries
 // guarantee the same balance at every retained poll as individual replay.
 fn codex_history_debits<'a>(
-    rows: &'a BTreeMap<(i64, u64), DebitRow>,
+    rows: &'a BTreeMap<(i64, u64), HistoryDebit<'_>>,
     discarded: &'a DiscardedCodex,
     start: i64,
     end: i64,
@@ -6996,7 +7042,7 @@ fn rebuild_codex_series(
     anchor_ticks: impl Iterator<Item = i64>,
     credit_levels: BTreeMap<i64, f64>,
     discarded: &DiscardedCodex,
-    rows: &BTreeMap<(i64, u64), DebitRow>,
+    rows: &BTreeMap<(i64, u64), HistoryDebit<'_>>,
     visible: &std::ops::RangeInclusive<i64>,
     viewport_end: i64,
 ) {
@@ -7267,8 +7313,11 @@ impl PreparedHistory {
         let mut truncated = self.wal_truncated;
         let mut discarded = self.discarded;
         let mut rows = BTreeMap::new();
-        for row in self.debits {
-            rows.insert((deciseconds(row.t), row.event_ordinal), row);
+        for row in &self.debits {
+            rows.insert(
+                (deciseconds(row.t), row.event_ordinal),
+                HistoryDebit::from(row),
+            );
         }
         let mut merge = |d: &ColumnarDebitRecord| -> Result<(), String> {
             let origin = self
@@ -7289,8 +7338,17 @@ impl PreparedHistory {
                 }
                 return Ok(());
             }
-            rows.entry(key)
-                .or_insert_with(|| DebitRow::from_record(d, origin, model, origin == self.node_id));
+            rows.entry(key).or_insert_with(|| HistoryDebit {
+                t: d.ts_ds as f64 / 10.0,
+                ts: None,
+                origin_node: origin,
+                channel: debit_channel(d.pool),
+                model,
+                pool: d.pool,
+                delta_bp: d.actual_ubp as f64 / UBP_PER_BP as f64,
+                equiv_out_tokens: d.equiv_out_tokens,
+                elapsed_sec: d.elapsed_ds as f64 / 10.0,
+            });
             if rows.len() > HISTORY_EVENT_LIMIT {
                 truncated = true;
                 let ((tick, ordinal), row) = rows.pop_first().unwrap();
@@ -7411,12 +7469,18 @@ impl PreparedHistory {
         let rows = rows.split_off(&(*self.ticks.start(), 0));
         let end_ts = rfc3339_ds(viewport_end);
         let recent_debits: Vec<Value> = rows
-            .values()
+            .iter()
             .rev()
             .take(80)
-            .map(|d| {
+            .map(|(&(tick, _), d)| {
+                let ts = if d.t > end_sec {
+                    Cow::Borrowed(end_ts.as_str())
+                } else {
+                    d.ts.map(Cow::Borrowed)
+                        .unwrap_or_else(|| Cow::Owned(rfc3339_ds(tick)))
+                };
                 json!({
-                    "ts": if d.t > end_sec { &end_ts } else { &d.ts },
+                    "ts": ts,
                     "t": d.t.min(end_sec),
                     "origin_node": d.origin_node,
                     "channel": d.channel,
@@ -7427,23 +7491,23 @@ impl PreparedHistory {
                 })
             })
             .collect();
-        bucket_events.extend(rows.into_values().map(|d| {
-            json!({
-                "t": d.t.min(end_sec),
-                "pool": d.pool.as_str(),
-                "model": d.model,
-                "bp": (d.delta_bp * 100.0).round() / 100.0,
-                "dur": (d.elapsed_sec * 10.0).round() / 10.0,
-            })
+        bucket_events.reserve_exact(rows.len());
+        bucket_events.extend(rows.into_values().map(|d| BucketEvent {
+            t: d.t.min(end_sec),
+            pool: d.pool.as_str(),
+            model: d.model.to_owned(),
+            bp: (d.delta_bp * 100.0).round() / 100.0,
+            dur: (d.elapsed_sec * 10.0).round() / 10.0,
+            unlinked: false,
         }));
         if has_unlinked {
-            bucket_events.sort_by(|a, b| a["t"].as_f64().partial_cmp(&b["t"].as_f64()).unwrap());
+            bucket_events.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
         }
         for event in bucket_events.iter_mut().rev() {
-            if event["t"].as_f64().unwrap() <= end_sec {
+            if event.t <= end_sec {
                 break;
             }
-            event["t"] = json!(end_sec);
+            event.t = end_sec;
         }
         history.has_unlinked = has_unlinked;
         history.recent_debits = recent_debits;
@@ -8569,6 +8633,56 @@ mod attribution_tests {
     }
 
     #[test]
+    fn history_debit_bytes_match_across_ram_wal_and_archive() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for i in 0..85 {
+            let pool = [PoolCode::Gemini, PoolCode::Codex, PoolCode::Claude][i % 3];
+            st.record_local_debit(
+                1000.1 + i as f64,
+                pool,
+                "mixed-\u{6a21}\u{578b}",
+                1234,
+                1.2,
+                0,
+            );
+        }
+        let render = |s: &NodeState| {
+            s.history_snapshot(1., 1100.)
+                .history_ipc_bytes(false)
+                .unwrap()
+        };
+        let expected = render(&st);
+        let reply: Value = serde_json::from_slice(&expected).unwrap();
+        let data = &reply["data"];
+        assert_eq!(data["recent_debits"].as_array().unwrap().len(), 80);
+        let events = data["bucket_events"].as_array().unwrap();
+        assert_eq!(events.len(), 85);
+        assert!(events.iter().all(|v| v.get("unlinked").is_none()));
+        assert_eq!(events[0]["model"], "mixed-\u{6a21}\u{578b}");
+        assert_eq!(data["recent_debits"][79]["ts"], rfc3339_ds(10051));
+        st.debits.clear();
+        assert_eq!(render(&st), expected);
+        st.store
+            .compact_debits_transactionally("block", &st.uncompacted_debits, &st.interner, &[])
+            .unwrap();
+        assert_eq!(render(&st), expected);
+        st.uncompacted_debits.clear();
+        assert_eq!(render(&st), expected);
+        let path = st
+            .store
+            .archive_dir
+            .join(&st.store.metrics.archive_blocks[0].file_name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(path, bytes).unwrap();
+        assert!(st
+            .history_snapshot(1., 1100.)
+            .history_ipc_bytes(false)
+            .is_err());
+    }
+
+    #[test]
     #[ignore = "run alone in release mode to measure history IPC time and peak process commit"]
     fn profile_history_ipc() {
         use crate::process_telemetry::ProcessMonitor;
@@ -8583,12 +8697,34 @@ mod attribution_tests {
                 st.retain_anchor(&reading(pool, t, 90. - (i % 500) as f64 * 0.01));
             }
         }
-        st.build_live_json(now);
-        for _ in 0..5 {
-            let start = Instant::now();
-            let count = st.credit_winners(deciseconds(now - 30.)).count();
-            eprintln!("credit_winners={count} time={:?}", start.elapsed());
+        st.record_local_debit(now, PoolCode::Codex, "fixture-model", 1000, 1., 0);
+        let mut d = st.uncompacted_debits.pop().unwrap();
+        st.debits.clear();
+        for block in 0..231 {
+            let mut records = Vec::new();
+            for i in block * 855..(block + 1) * 855 {
+                d.ts_ds = 4_000_000 + i * 30;
+                d.event_ordinal = i as u64 + 1;
+                d.pool = [PoolCode::Codex, PoolCode::Claude, PoolCode::Gemini][i as usize % 3];
+                d.actual_ubp = i * 7919 % 100_000;
+                d.equiv_out_tokens = (i * 104729 % 30000) as u64;
+                records.push(d.clone());
+            }
+            let bytes = crate::codec::compress_columnar_debits(&records, 3).unwrap();
+            let file_name = format!("bench-{block}.zst");
+            std::fs::write(st.store.archive_dir.join(&file_name), &bytes).unwrap();
+            st.store.metrics.archive_blocks.push(ArchiveBlockInfo {
+                file_name,
+                day_tag: String::new(),
+                records: records.len(),
+                min_ts_ds: records[0].ts_ds,
+                max_ts_ds: d.ts_ds,
+                compressed_bytes: bytes.len() as u64,
+                raw_json_est_bytes: 0,
+                ratio: 0.,
+            });
         }
+        st.build_live_json(now);
         let monitor = ProcessMonitor::default();
         let commit = || monitor.sample().commit_bytes.unwrap_or_default();
         let baseline = commit();
@@ -8611,11 +8747,15 @@ mod attribution_tests {
                 let capture = start.elapsed();
                 let prepared = snap.prepare().unwrap();
                 let prepare = start.elapsed() - capture;
-                let bytes = prepared.build(false).unwrap().ipc_bytes().unwrap();
+                let output = prepared.build(false).unwrap();
+                assert_eq!(output.bucket_events.len(), HISTORY_EVENT_LIMIT);
+                let build = start.elapsed() - capture - prepare;
+                let bytes = output.ipc_bytes().unwrap();
+                let encode_drop = start.elapsed() - capture - prepare - build;
                 let elapsed = start.elapsed();
                 let hash = blake3::hash(&bytes);
                 assert_eq!(*digest.get_or_insert(hash), hash);
-                eprintln!("capture={capture:?} prepare={prepare:?} total={elapsed:?} bytes={} digest={hash}",bytes.len());
+                eprintln!("capture={capture:?} prepare={prepare:?} build={build:?} encode_drop={encode_drop:?} total={elapsed:?} bytes={} digest={hash}",bytes.len());
                 done.send(()).unwrap();
                 sampler.join().unwrap()
             });
@@ -8623,6 +8763,22 @@ mod attribution_tests {
                 "peak_delta_mib={:.2}",
                 peak.saturating_sub(baseline) as f64 / 1048576.
             );
+        }
+        for _ in 0..5 {
+            let start = Instant::now();
+            let mut count = 0;
+            AppendOnlyStore::read_archived_debits_in_range(
+                &st.store.archive_dir,
+                &st.store.metrics.archive_blocks,
+                0..=deciseconds(now),
+                |_| {
+                    count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 231 * 855);
+            eprintln!("archive_only={:?}", start.elapsed());
         }
     }
 
@@ -13011,7 +13167,7 @@ mod attribution_tests {
             st.record_local_debit(190., pool, "test", 1000, 1., 0);
             let mut d = st.debits.back().unwrap().clone();
             d.delta_bp = 100.;
-            let rows = BTreeMap::from([((1900, d.event_ordinal), d)]);
+            let rows = BTreeMap::from([((1900, d.event_ordinal), HistoryDebit::from(&d))]);
             // Exercise a visible drop at each pool's official resolution.
             let step = if pool == PoolCode::Codex { 1. } else { 0.5 };
             let mid = 90. - step;
@@ -13034,8 +13190,8 @@ mod attribution_tests {
                     &mut events,
                 );
                 assert_eq!(events.len(), 1, "{pool:?} {samples:?}");
-                assert_eq!(events[0]["t"], 160.);
-                assert_eq!(events[0]["bp"], step * 100.);
+                assert_eq!(events[0].t, 160.);
+                assert_eq!(events[0].bp, step * 100.);
             }
         }
     }
@@ -13057,15 +13213,15 @@ mod attribution_tests {
             ),
             None,
             None,
-            &BTreeMap::from([((1750, debit.event_ordinal), debit)]),
+            &BTreeMap::from([((1750, debit.event_ordinal), HistoryDebit::from(&debit))]),
             &HashMap::new(),
             false,
             &(0..=2000),
             &mut events,
         );
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["t"], 160.);
-        assert_eq!(events[0]["bp"], 50.);
+        assert_eq!(events[0].t, 160.);
+        assert_eq!(events[0].bp, 50.);
     }
 
     #[test]
@@ -13073,13 +13229,15 @@ mod attribution_tests {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
         let pool = PoolCode::Claude;
-        let mut rows = BTreeMap::new();
         for t in [150., 220.] {
             st.record_local_debit(t, pool, "opus", 1000, 1., 0);
-            let mut d = st.debits.back().unwrap().clone();
-            d.delta_bp = 100.;
-            rows.insert((deciseconds(t), d.event_ordinal), d);
+            st.debits.back_mut().unwrap().delta_bp = 100.;
         }
+        let rows = st
+            .debits
+            .iter()
+            .map(|d| ((deciseconds(d.t), d.event_ordinal), HistoryDebit::from(d)))
+            .collect();
         let mut events = Vec::new();
         unlinked_events(
             pool,
@@ -13093,8 +13251,8 @@ mod attribution_tests {
             &mut events,
         );
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["t"], 210.);
-        assert_eq!(events[0]["bp"], 50.);
+        assert_eq!(events[0].t, 210.);
+        assert_eq!(events[0].bp, 50.);
     }
 }
 
