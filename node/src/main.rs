@@ -93,6 +93,23 @@ fn reject_listener_aliases_and_unresolvable_binds() {
     assert!(validate_binds("", "invalid").is_err());
 }
 
+fn wal_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(Duration::from_secs(4));
+    // One pass covers the entire pending prefix and prunes to the current
+    // time. Replaying missed ticks would only queue more state writers.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+#[tokio::test(start_paused = true)]
+async fn wal_does_not_replay_missed_writer_ticks() {
+    let mut interval = wal_interval();
+    let start = interval.tick().await;
+    tokio::time::advance(Duration::from_secs(43)).await;
+    interval.tick().await;
+    assert_eq!(interval.tick().await - start, Duration::from_secs(44));
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -233,7 +250,7 @@ async fn main() -> std::process::ExitCode {
         let st = shared.clone();
         workers.spawn(until_shutdown(shutdown.clone(), async move {
             let gate = st.read().await.compactions.wal_gate.clone();
-            let mut iv = tokio::time::interval(Duration::from_secs(4));
+            let mut iv = wal_interval();
             let mut last_save = std::time::Instant::now();
             loop {
                 iv.tick().await;

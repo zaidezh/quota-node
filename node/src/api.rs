@@ -104,24 +104,26 @@ pub fn base_router(ctx: ApiCtx) -> Router {
 async fn read_snapshot(ctx: &ApiCtx, build: fn(&NodeState, f64) -> Value) -> Value {
     let job = {
         let state = ctx.state.read().await;
-        state.ratio_rebuild(now_unix())
+        // Without a rebuild there is no off-lock work. Rejoining the fair
+        // RwLock queue here would let a second batch of writers delay this poll.
+        let now = now_unix();
+        let Some(job) = state.ratio_rebuild(now) else {
+            return build(&state, now);
+        };
+        job
     };
-    let output = if let Some(job) = job {
-        match tokio::task::spawn_blocking(move || job.run()).await {
-            Ok(Ok(output)) => Some(output),
-            Ok(Err(e)) => {
-                crate::observe::warning("node.credits_error");
-                eprintln!("Cannot reconcile Codex credits: {e}");
-                None
-            }
-            Err(e) => {
-                crate::observe::warning("node.credits_error");
-                eprintln!("Credits ratio worker stopped: {e}");
-                None
-            }
+    let output = match tokio::task::spawn_blocking(move || job.run()).await {
+        Ok(Ok(output)) => Some(output),
+        Ok(Err(e)) => {
+            crate::observe::warning("node.credits_error");
+            eprintln!("Cannot reconcile Codex credits: {e}");
+            None
         }
-    } else {
-        None
+        Err(e) => {
+            crate::observe::warning("node.credits_error");
+            eprintln!("Credits ratio worker stopped: {e}");
+            None
+        }
     };
     let state = ctx.state.read().await;
     let fresh_now = now_unix();
@@ -847,7 +849,7 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
     }
 }
 
-async fn handle_ipc_stream<S>(stream: S, ctx: ApiCtx)
+async fn handle_ipc_stream<S>(stream: S, ctx: ApiCtx, named_pipe: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
@@ -865,7 +867,25 @@ where
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
             Ok(req) => {
-                let data = dispatch_ipc(&ctx, req).await;
+                // A disconnected Windows pipe cannot receive a reply. Cancel
+                // abandoned dashboard reads while queued behind state writers.
+                // Unix clients can half-close, and mutations must run to completion.
+                let watch_disconnect = named_pipe
+                    && req.method.eq_ignore_ascii_case("GET")
+                    && matches!(req.path.as_str(), "/live" | "/api/node/telemetry");
+                let request = dispatch_ipc(&ctx, req);
+                tokio::pin!(request);
+                let data = tokio::select! {
+                    biased;
+                    next = lines.get_mut().fill_buf(), if watch_disconnect => {
+                        match next {
+                            // Leave pipelined input buffered for the next request.
+                            Ok(bytes) if !bytes.is_empty() => request.await,
+                            _ => return,
+                        }
+                    }
+                    data = &mut request => data,
+                };
                 if data.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                     json!({
                         "ok": false,
@@ -888,6 +908,88 @@ where
         }
         let _ = wr.flush().await;
     }
+}
+
+#[tokio::test]
+async fn cached_snapshot_finishes_before_a_later_writer() {
+    use crate::regression::{test_api, TestDir};
+    let dir = TestDir::new();
+    let ctx = test_api(dir.boot());
+    let first = ctx.state.write().await;
+    let read = read_snapshot(&ctx, NodeState::build_node_telemetry_json);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let later = ctx.state.write();
+    tokio::pin!(later);
+    assert!(futures_util::poll!(&mut later).is_pending());
+    drop(first);
+    assert!(futures_util::poll!(&mut read).is_ready());
+    assert!(futures_util::poll!(&mut later).is_ready());
+}
+
+#[tokio::test]
+async fn disconnected_dashboard_polls_leave_the_state_queue() {
+    use crate::regression::{test_api, TestDir};
+    use tokio::io::AsyncWriteExt;
+    let dir = TestDir::new();
+    for named_pipe in [false, true] {
+        let ctx = test_api(dir.boot());
+        let guard = ctx.state.write().await;
+        let mut pending = Vec::new();
+        for path in ["/live", "/api/node/telemetry"]
+            .into_iter()
+            .cycle()
+            .take(12)
+        {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let line = format!("{{\"method\":\"GET\",\"path\":\"{path}\"}}\n");
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut session = Box::pin(handle_ipc_stream(server, ctx.clone(), named_pipe));
+            assert!(futures_util::poll!(&mut session).is_pending());
+            drop(client);
+            pending.push(session);
+        }
+        let mut remaining = Vec::new();
+        for mut session in pending {
+            if futures_util::poll!(&mut session).is_pending() {
+                remaining.push(session);
+            }
+        }
+        let pending = remaining;
+        assert_eq!(pending.len(), if named_pipe { 0 } else { 12 });
+        let start = Instant::now();
+        drop(guard);
+        futures_util::future::join_all(pending).await;
+        let latency = ctx.latency.snapshot();
+        eprintln!(
+            "named_pipe={named_pipe} drain={:?} live={} telemetry={}",
+            start.elapsed(),
+            latency["live"]["count"],
+            latency["telemetry"]["count"]
+        );
+        for route in ["live", "telemetry"] {
+            assert_eq!(latency[route]["count"], if named_pipe { 0 } else { 6 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn dashboard_pipe_preserves_pipelined_requests() {
+    use crate::regression::{test_api, TestDir};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = TestDir::new();
+    let ctx = test_api(dir.boot());
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(handle_ipc_stream(server, ctx, true));
+    client.write_all(b"{\"method\":\"GET\",\"path\":\"/live\"}\n{\"method\":\"GET\",\"path\":\"/api/node/telemetry\"}\n").await.unwrap();
+    let mut lines = BufReader::new(client).lines();
+    for key in ["codex", "process"] {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert!(response["data"][key].is_object());
+    }
+    drop(lines);
+    task.await.unwrap();
 }
 
 #[cfg(windows)]
@@ -929,7 +1031,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
                 // Immediately create the next listening pipe instance BEFORE handling this client (zero ERROR_PIPE_BUSY window!)
                 next_server = ServerOptions::new().create(&endpoint).ok();
                 if result.is_ok() {
-                    sessions.spawn(handle_ipc_stream(server, ctx.clone()));
+                    sessions.spawn(handle_ipc_stream(server, ctx.clone(), true));
                 }
             }
         }
@@ -968,7 +1070,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
         tokio::select! {
             _ = shutdown.wait_for(|&stop| stop) => break,
             result = listener.accept() => if let Ok((stream, _)) = result {
-                sessions.spawn(handle_ipc_stream(stream, ctx.clone()));
+                sessions.spawn(handle_ipc_stream(stream, ctx.clone(), false));
             }
         }
         while sessions.try_join_next().is_some() {}
@@ -1225,7 +1327,7 @@ async fn history_archive_and_worker_failures_reach_http_and_ipc() {
         assert_eq!(body["ok"], false);
         assert!(body["error"].as_str().unwrap().contains(expected), "{body}");
         let (mut client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(handle_ipc_stream(server, ctx.clone()));
+        let task = tokio::spawn(handle_ipc_stream(server, ctx.clone(), false));
         client
             .write_all(b"{\"method\":\"GET\",\"path\":\"/history?hours=0\"}\n")
             .await
@@ -1485,7 +1587,7 @@ async fn reset_radar_http_and_ipc_contract() {
                 if ipc {
                     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
                     let (mut connection, stream) = tokio::io::duplex(8192);
-                    let task = tokio::spawn(handle_ipc_stream(stream, ctx.clone()));
+                    let task = tokio::spawn(handle_ipc_stream(stream, ctx.clone(), false));
                     let frame = json!({"method":method, "path":path, "body":body});
                     connection
                         .write_all(format!("{frame}\n").as_bytes())
