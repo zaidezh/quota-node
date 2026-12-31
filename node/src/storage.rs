@@ -1264,16 +1264,64 @@ pub(crate) struct WalRewrite {
     tracker: Arc<CompactionTracker>,
     curves: Vec<CurveRecord>,
     debit_relay_upgrades: BTreeMap<u64, u8>,
+    pending_bytes: usize,
+    next_ordinal: u64,
     pending_records: usize,
 }
 
 pub(crate) struct StagedWal {
+    dict: StringInterner,
     file: StagedFile,
     size: u64,
+    pending_bytes: usize,
+    next_ordinal: u64,
     pending_records: usize,
 }
 
 impl StagedWal {
+    // Called under both the WAL gate and state write lock. After staging
+    // an unfiltered snapshot, ordinary new frames have exactly the same
+    // meaning as if appended immediately after publication. Relay upgrades
+    // can mutate older records, so leave those to the full transaction.
+    pub(crate) fn append_admissions(&mut self, store: &AppendOnlyStore) -> io::Result<()> {
+        let bytes = store
+            .pending_wal_bytes
+            .get(self.pending_bytes..)
+            .ok_or_else(|| invalid("WAL prefix changed during compaction"))?;
+        if bytes.is_empty() || bytes.len() > 1024 * 1024 || !store.writable() {
+            return Ok(());
+        }
+        let mut tail = bytes;
+        let mut count = self.pending_records;
+        let mut next = self.next_ordinal;
+        while !tail.is_empty() {
+            let (body, used) =
+                checked_frame(tail, false)?.ok_or_else(|| invalid("incomplete WAL suffix"))?;
+            if AppendOnlyStore::relay_upgrade(body)?.is_some() {
+                return Ok(());
+            }
+            if let Some(event) = parse_body(body, None, &mut self.dict)
+                .ok_or_else(|| invalid("invalid WAL suffix"))?
+            {
+                let ordinal = event.ordinal();
+                if ordinal < next || ordinal >= store.next_ordinal {
+                    return Ok(());
+                }
+                next = ordinal + 1;
+            }
+            count += 1;
+            tail = &tail[used..];
+        }
+        if count != store.pending_records {
+            return Err(invalid("WAL suffix count changed"));
+        }
+        self.size += append_wal(&self.file.path, self.size, bytes)? as u64;
+        self.pending_records = count;
+        self.pending_bytes = store.pending_wal_bytes.len();
+        self.next_ordinal = store.next_ordinal;
+        Ok(())
+    }
+
     pub(crate) fn matches(&self, store: &AppendOnlyStore) -> bool {
         self.pending_records == store.pending_records
     }
@@ -1333,8 +1381,11 @@ impl WalRewrite {
             rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         }
         Ok(StagedWal {
+            dict: interner.clone(),
             file,
             size: new_wal.len() as u64,
+            pending_bytes: self.pending_bytes,
+            next_ordinal: self.next_ordinal,
             pending_records: self.pending_records,
         })
     }
@@ -1414,14 +1465,16 @@ impl AppendOnlyStore {
     }
 
     // The WAL gate stays held from capture to publication. Admissions only
-    // append frames during that interval, so a changed count invalidates the
-    // entire image (including dictionary, curve and relay-only updates).
+    // append frames during that interval. Publication requires matching all
+    // admissions, including dictionary, curve and relay-only updates.
     pub(crate) fn wal_rewrite(&self) -> WalRewrite {
         WalRewrite {
             path: self.wal_path.clone(),
             tracker: self.compactions.clone(),
             curves: self.curves.clone(),
             debit_relay_upgrades: self.debit_relay_upgrades.clone(),
+            pending_bytes: self.pending_wal_bytes.len(),
+            next_ordinal: self.next_ordinal,
             pending_records: self.pending_records,
         }
     }
@@ -2156,6 +2209,32 @@ mod tests {
         assert_eq!(fs::read_dir(&st.store.archive_dir).unwrap().count(), 0);
         drop(st);
         assert_eq!(dir.boot().debits.len(), 1);
+    }
+
+    #[test]
+    fn staged_suffix_rejects_corruption_and_defers_relay_changes() {
+        let dir = crate::regression::TestDir::new();
+        let mut node = dir.boot();
+        let mut wal = node
+            .store
+            .wal_rewrite()
+            .stage(&node.interner, &[], &[])
+            .unwrap();
+        let before = fs::read(&wal.file.path).unwrap();
+        node.record_anchor(
+            crate::regression::reading(PoolCode::Codex, 1000., 80.),
+            true,
+            true,
+        );
+        assert!(!wal.matches(&node.store));
+        *node.store.pending_wal_bytes.last_mut().unwrap() ^= 1;
+        assert!(wal.append_admissions(&node.store).is_err());
+        *node.store.pending_wal_bytes.last_mut().unwrap() ^= 1;
+        node.store
+            .stage_relay_upgrade(node.persisted_anchors[0].event_ordinal, 2, false);
+        wal.append_admissions(&node.store).unwrap();
+        assert!(!wal.matches(&node.store));
+        assert_eq!(fs::read(&wal.file.path).unwrap(), before);
     }
 
     #[test]

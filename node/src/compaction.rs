@@ -101,7 +101,7 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
     let mut prepared = prepared;
     let mut retried = false;
     loop {
-        let (rewrite, interner, anchors, remaining) = {
+        let (rewrite, interner, anchors, remaining, mut filtered) = {
             let g = state.read().await;
             if g.shutting_down {
                 return Json(json!({"ok":false,"error":"shutting down"}));
@@ -113,7 +113,8 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
                 return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
             }
             let anchors = g.compacted_anchors(now_unix());
-            if anchors_only && anchors.len() == g.persisted_anchors.len() {
+            let filtered = anchors.len() != g.persisted_anchors.len();
+            if anchors_only && !filtered {
                 return Json(json!({"ok":true,"block":null,"storage":g.store.metrics}));
             }
             (
@@ -121,6 +122,7 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
                 g.interner.clone(),
                 anchors,
                 suffix(&g, prepared.0.max_archived_ord),
+                filtered,
             )
         };
         // Move the archive and tracker guard with the worker on cancellation.
@@ -144,7 +146,17 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
         }
         // Keep staged files ahead of the guard in tuple drop order until
         // the last await, including when shutdown cancels this request.
-        let (wal, mut anchors_snap, mut remaining_debits, prepared_archive) = staged;
+        let (mut wal, mut anchors_snap, mut remaining_debits, prepared_archive) = staged;
+        if !filtered && !wal.matches(&g.store) {
+            if let Err(e) = wal.append_admissions(&g.store) {
+                return Json(
+                    json!({"ok":false,"error":format!("archive commit failed: {e}"),"storage":g.store.metrics}),
+                );
+            }
+            if wal.matches(&g.store) {
+                remaining_debits = suffix(&g, prepared_archive.0.max_archived_ord);
+            }
+        }
         if !wal.matches(&g.store) && !retried {
             // One admission during a long rewrite is common. Retry off-lock
             // once, bounding work even on a continuously busy node.
@@ -162,6 +174,7 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
             drop(wal);
             remaining_debits = suffix(&g, archive.max_archived_ord);
             anchors_snap = g.compacted_anchors(now_unix());
+            filtered = anchors_snap.len() != g.persisted_anchors.len();
             let interner = g.interner.clone();
             g.store
                 .commit_prepared_block(archive, &interner, &anchors_snap, &remaining_debits)
@@ -171,7 +184,7 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
                 g.uncompacted_debits = remaining_debits;
                 // Compaction only filters anchors in arrival order. When none
                 // were removed, keep the existing index and warm official steps.
-                if anchors_snap.len() != g.persisted_anchors.len() {
+                if filtered {
                     g.replace_persisted_anchors(anchors_snap);
                 }
                 if anchors_only {
@@ -241,15 +254,30 @@ mod tests {
         let start = Instant::now();
         let worker = tokio::spawn(async move { compact(&other, true).await });
         let mut worst = Duration::ZERO;
+        let busy = std::env::var_os("QUOTA_BENCH_BUSY").is_some();
+        let mut injected = 0;
         while !worker.is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
             let wait = Instant::now();
             drop(state.read().await);
             worst = worst.max(wait.elapsed());
+            if busy && injected < 4 && start.elapsed().as_millis() > 100 + injected * 250 {
+                let mut g = state.write().await;
+                g.record_debit(
+                    "local",
+                    "arriving",
+                    synthetic_debit(201000. + injected as f64, PoolCode::Codex, 99),
+                )
+                .unwrap();
+                injected += 1;
+            }
         }
         let result = worker.await.unwrap().0;
         assert_eq!(result["ok"], true, "{result}");
-        assert!(state.read().await.uncompacted_debits.is_empty());
+        assert_eq!(
+            state.read().await.uncompacted_debits.len(),
+            injected as usize
+        );
         eprintln!(
             "wal={size} max_read_wait={worst:?} total={:?}",
             start.elapsed()
@@ -308,6 +336,11 @@ mod tests {
                 .try_write()
                 .expect("WAL staging must not hold the state lock");
             assert!(g.store.metrics.archive_blocks.is_empty());
+            g.record_anchor(
+                crate::regression::reading(PoolCode::Codex, 1000.5, 80.),
+                true,
+                true,
+            );
             g.record_debit(
                 "new-source",
                 "second",
@@ -325,6 +358,8 @@ mod tests {
         tracker.wait_idle().await;
         tracker.check_cleanup().unwrap();
         let cold = dir.boot();
+        assert_eq!(cold.persisted_anchors.len(), 1);
+        assert_eq!(cold.persisted_anchors[0].ts_sec, 1000.5);
         assert_eq!(cold.uncompacted_debits, suffix);
         assert_eq!(cold.debits.len(), 2);
         assert_eq!(cold.debits.back().unwrap().model, "second");
