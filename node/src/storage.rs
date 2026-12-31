@@ -274,6 +274,73 @@ pub struct ReplayResult {
     pub events: Vec<WalEvent>,
 }
 
+pub(crate) struct WalBatch {
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+    path: PathBuf,
+    expected: u64,
+    bytes: Vec<u8>,
+    records: usize,
+}
+
+impl WalBatch {
+    pub(crate) fn flush(
+        self,
+        state: &tokio::sync::RwLock<crate::state::NodeState>,
+    ) -> io::Result<usize> {
+        let result = append_wal(&self.path, self.expected, &self.bytes);
+        state
+            .blocking_write()
+            .store
+            .finish_wal(self.bytes.len(), self.records, result)
+    }
+}
+
+fn append_wal(path: &Path, expected: u64, bytes: &[u8]) -> io::Result<usize> {
+    let mut fh = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let start_len = fh.seek(SeekFrom::End(0))?;
+    let need_header = start_len == 0;
+    if start_len != expected {
+        return Err(invalid("WAL length changed since recovery"));
+    }
+    if !need_header {
+        fh.rewind()?;
+        let mut magic = [0; 4];
+        fh.read_exact(&mut magic)?;
+        if &magic != WAL_MAGIC {
+            return Err(invalid("invalid WAL header during append"));
+        }
+        fh.seek(SeekFrom::End(0))?;
+    }
+    let mut written = 0usize;
+    if let Err(e) = (|| -> std::io::Result<()> {
+        if need_header {
+            fh.write_all(WAL_MAGIC)?;
+            written += WAL_MAGIC.len();
+        }
+        fh.write_all(bytes)?;
+        written += bytes.len();
+        let start = std::time::Instant::now();
+        let synced = fh.sync_data();
+        crate::observe::timing(quota_observe::flight::Metric::WalSync, start);
+        synced?;
+        if need_header {
+            sync_dir(path.parent().unwrap())?;
+        }
+        Ok(())
+    })() {
+        // Roll back partial tail so subsequent retries never leave corrupt prefix bytes!
+        fh.set_len(start_len)?;
+        fh.sync_all()?;
+        return Err(e);
+    }
+    Ok(written)
+}
+
 pub struct AppendOnlyStore {
     pub(crate) compactions: Arc<CompactionTracker>,
     wal_path: PathBuf,
@@ -543,8 +610,7 @@ impl AppendOnlyStore {
         self.metrics.wal_records_buffered = self.pending_records;
     }
 
-    /// Durable batched sequential WAL append with `sync_data()` and rollback-on-partial-write!
-    pub fn flush_wal(&mut self) -> std::io::Result<usize> {
+    fn pending_prefix(&self) -> io::Result<Option<(usize, usize)>> {
         if !self.writable {
             return Err(invalid(
                 self.metrics
@@ -554,65 +620,55 @@ impl AppendOnlyStore {
             ));
         }
         if self.pending_wal_bytes.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
-        let res = (|| -> std::io::Result<usize> {
-            let mut fh = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&self.wal_path)?;
-            let start_len = fh.seek(SeekFrom::End(0))?;
-            let need_header = start_len == 0;
-            if start_len != self.metrics.wal_size_bytes {
-                return Err(invalid("WAL length changed since recovery"));
-            }
-            if !need_header {
-                fh.rewind()?;
-                let mut magic = [0; 4];
-                fh.read_exact(&mut magic)?;
-                if &magic != WAL_MAGIC {
-                    return Err(invalid("invalid WAL header during append"));
-                }
-                fh.seek(SeekFrom::End(0))?;
-            }
-            let mut written = 0usize;
-            if let Err(e) = (|| -> std::io::Result<()> {
-                if need_header {
-                    fh.write_all(WAL_MAGIC)?;
-                    written += WAL_MAGIC.len();
-                }
-                fh.write_all(&self.pending_wal_bytes)?;
-                written += self.pending_wal_bytes.len();
-                let start = std::time::Instant::now();
-                let synced = fh.sync_data();
-                crate::observe::timing(quota_observe::flight::Metric::WalSync, start);
-                synced?;
-                if need_header {
-                    sync_dir(self.wal_path.parent().unwrap())?;
-                }
-                Ok(())
-            })() {
-                // Roll back partial tail so subsequent retries never leave corrupt prefix bytes!
-                self.writable = false;
-                fh.set_len(start_len)?;
-                fh.sync_all()?;
-                self.writable = true;
-                return Err(e);
-            }
-            Ok(written)
-        })();
+        Ok(Some((self.pending_wal_bytes.len(), self.pending_records)))
+    }
 
+    // Keep the prefix queued until durable. Concurrent admissions only append
+    // to the suffix, so neither failure nor cancellation can reorder records.
+    pub(crate) fn wal_batch(
+        &self,
+        permit: tokio::sync::OwnedMutexGuard<()>,
+    ) -> io::Result<Option<WalBatch>> {
+        Ok(self.pending_prefix()?.map(|(_, records)| WalBatch {
+            _permit: permit,
+            path: self.wal_path.clone(),
+            expected: self.metrics.wal_size_bytes,
+            bytes: self.pending_wal_bytes.clone(),
+            records,
+        }))
+    }
+
+    pub fn flush_wal(&mut self) -> io::Result<usize> {
+        let Some((len, records)) = self.pending_prefix()? else {
+            return Ok(0);
+        };
+        let res = append_wal(
+            &self.wal_path,
+            self.metrics.wal_size_bytes,
+            &self.pending_wal_bytes,
+        );
+        self.finish_wal(len, records, res)
+    }
+
+    fn finish_wal(
+        &mut self,
+        len: usize,
+        records: usize,
+        res: io::Result<usize>,
+    ) -> io::Result<usize> {
         match res {
             Ok(written) => {
-                self.pending_wal_bytes.clear();
-                self.pending_records = 0;
-                self.metrics.wal_records_buffered = 0;
+                self.pending_wal_bytes.drain(..len);
+                self.pending_records -= records;
+                self.metrics.wal_records_buffered = self.pending_records;
                 self.metrics.wal_bytes_written_session += written as u64;
                 self.metrics.wal_writes_session += 1;
                 self.metrics.wal_size_bytes += written as u64;
-                self.metrics.last_io_error = None;
+                if self.writable {
+                    self.metrics.last_io_error = None;
+                }
                 Ok(written)
             }
             Err(e) => {
@@ -1111,6 +1167,8 @@ fn block_info(
 /// The guard follows blocking work even when its async caller is dropped.
 #[derive(Default)]
 pub struct CompactionTracker {
+    // Always acquire before the state write lock for WAL append/replacement.
+    pub(crate) wal_gate: Arc<tokio::sync::Mutex<()>>,
     cleanup_errors: Mutex<Vec<String>>,
     active: AtomicUsize,
     cancel: AtomicBool,
@@ -1802,6 +1860,77 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), good);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn detached_flush_preserves_concurrent_suffix_and_recovery_order() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(1001., PoolCode::Codex, "fixture", 100, 2., 700);
+        let gate = st.compactions.wal_gate.clone();
+        let batch = st
+            .store
+            .wal_batch(gate.clone().lock_owned().await)
+            .unwrap()
+            .unwrap();
+        let state = Arc::new(tokio::sync::RwLock::new(st));
+        let mut g = state.write().await;
+        g.record_local_debit(1002., PoolCode::Codex, "fixture", 101, 2., 701);
+        let worker = state.clone();
+        let task = tokio::task::spawn_blocking(move || batch.flush(&worker));
+        // A compactor cannot replace the log before publication.
+        assert!(gate.try_lock().is_err());
+        drop(g);
+        task.await.unwrap().unwrap();
+        let mut g = state.write().await;
+        assert_eq!(g.store.metrics.wal_records_buffered, 1);
+        assert!(g.store.flush_wal().unwrap() > 0);
+        let expected: Vec<_> = g
+            .uncompacted_debits
+            .iter()
+            .map(|d| d.event_ordinal)
+            .collect();
+        drop(g);
+        drop(state);
+        let cold = dir.boot();
+        assert_eq!(cold.debits.len(), 2);
+        assert_eq!(
+            cold.uncompacted_debits
+                .iter()
+                .map(|d| d.event_ordinal)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_flush_failure_freezes_both_prefix_and_suffix() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(1001., PoolCode::Codex, "fixture", 100, 2., 700);
+        let gate = st.compactions.wal_gate.clone();
+        let mut batch = st
+            .store
+            .wal_batch(gate.clone().lock_owned().await)
+            .unwrap()
+            .unwrap();
+        // The first debit can include dictionary frames.
+        let expected_records = batch.records + 1;
+        batch.expected += 1;
+        st.record_local_debit(1002., PoolCode::Codex, "fixture", 101, 2., 701);
+        let queued = st.store.pending_wal_bytes.clone();
+        let state = Arc::new(tokio::sync::RwLock::new(st));
+        let worker = state.clone();
+        assert!(tokio::task::spawn_blocking(move || batch.flush(&worker))
+            .await
+            .unwrap()
+            .is_err());
+        let _permit = gate.try_lock().unwrap();
+        let mut g = state.write().await;
+        assert_eq!(g.store.pending_wal_bytes, queued);
+        assert_eq!(g.store.metrics.wal_records_buffered, expected_records);
+        assert!(!g.store.writable());
+        assert!(g.store.flush_wal().is_err());
     }
 
     #[test]

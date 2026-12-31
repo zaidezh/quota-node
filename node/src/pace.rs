@@ -26,7 +26,18 @@ pub(crate) struct Series {
     pairs: u64,
     matches: u64,
     segment: u64,
+    cursor: Cursor,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Cursor {
     synced: bool,
+    previous: Option<Reading>,
+    raw: Option<Reading>,
+    hold: Option<Reading>,
+    cumulative: f64,
+    effective: f64,
+    stale: Option<f64>,
 }
 
 #[derive(Default)]
@@ -46,13 +57,21 @@ impl Series {
     }
     pub fn build(readings: impl Iterator<Item = Reading>) -> Self {
         let mut out = Self::default();
-        let mut previous: Option<Reading> = None;
-        let mut raw: Option<Reading> = None;
-        let mut hold: Option<Reading> = None;
-        let mut synced = false;
-        let mut cumulative = 0.;
-        let mut effective = 0.;
-        let mut stale = None;
+        out.extend(readings);
+        out
+    }
+
+    pub fn extend(&mut self, readings: impl Iterator<Item = Reading>) {
+        let out = self;
+        let Cursor {
+            mut previous,
+            mut raw,
+            mut hold,
+            mut synced,
+            mut cumulative,
+            mut effective,
+            mut stale,
+        } = out.cursor;
         for a in readings {
             let mut inferred = false;
             let adjacent = raw.replace(a);
@@ -153,8 +172,15 @@ impl Series {
                 inferred,
             });
         }
-        out.synced = synced;
-        out
+        out.cursor = Cursor {
+            previous,
+            raw,
+            hold,
+            synced,
+            cumulative,
+            effective,
+            stale,
+        };
     }
 
     pub fn window(&self, now: f64, width: f64, tail: impl FnOnce(f64) -> f64) -> Window {
@@ -189,7 +215,7 @@ impl Series {
             } else {
                 self.points.len() - begin
             },
-            consistent: first.segment == self.segment && first.t < last.t && self.synced,
+            consistent: first.segment == self.segment && first.t < last.t && self.cursor.synced,
             inferred: last.inferred && last.t > start,
         }
     }

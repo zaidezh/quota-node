@@ -232,10 +232,12 @@ async fn main() -> std::process::ExitCode {
     {
         let st = shared.clone();
         workers.spawn(until_shutdown(shutdown.clone(), async move {
+            let gate = st.read().await.compactions.wal_gate.clone();
             let mut iv = tokio::time::interval(Duration::from_secs(4));
             let mut last_save = std::time::Instant::now();
             loop {
                 iv.tick().await;
+                let permit = gate.clone().lock_owned().await;
                 let waiting = std::time::Instant::now();
                 let mut g = st.write().await;
                 let held = std::time::Instant::now();
@@ -253,9 +255,21 @@ async fn main() -> std::process::ExitCode {
                         eprintln!("[quota-node] traffic ledger save failed: {e}");
                     }
                 }
-                let flushed = g.store.flush_wal();
+                let batch = g.store.wal_batch(permit);
                 drop(g);
                 observe::timing(Metric::LockHold, held);
+                // No await between capture and dispatch. The blocking worker
+                // owns the gate through publication even on shutdown cancellation.
+                let flushed = match batch {
+                    Ok(Some(batch)) => {
+                        let state = st.clone();
+                        tokio::task::spawn_blocking(move || batch.flush(&state))
+                            .await
+                            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    }
+                    Ok(None) => Ok(0),
+                    Err(e) => Err(e),
+                };
                 if let Err(e) = flushed {
                     eprintln!("[quota-node] FATAL: persistence stopped: {e}");
                     observe::fatal(5);
@@ -414,6 +428,7 @@ async fn shutdown_and_flush(
         workers.shutdown().await;
     }
     compactions.wait_idle().await;
+    let _permit = compactions.wal_gate.lock().await;
     let waiting = std::time::Instant::now();
     let mut g = state.write().await;
     let held = std::time::Instant::now();

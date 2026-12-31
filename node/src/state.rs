@@ -463,9 +463,16 @@ impl CodexFloor {
 fn resolve_codex_timeline<'a>(
     anchors: impl Iterator<Item = &'a AnchorRecord>,
 ) -> Vec<(CodexFloor, &'a AnchorRecord)> {
+    resolve_codex_with_origins(anchors, &mut HashMap::new())
+}
+
+fn resolve_codex_with_origins<'a>(
+    anchors: impl Iterator<Item = &'a AnchorRecord>,
+    incarnations: &mut HashMap<String, Option<u32>>,
+) -> Vec<(CodexFloor, &'a AnchorRecord)> {
     let mut ordered: Vec<_> = anchors.filter(|a| a.is_codex_vote()).collect();
     ordered.sort_by_key(|a| (deciseconds(a.ts_sec), a.origin_node.as_str()));
-    resolve_ordered_codex(&ordered, None, &mut HashMap::new())
+    resolve_ordered_codex(&ordered, None, incarnations)
 }
 
 fn resolve_ordered_codex<'a>(
@@ -1589,12 +1596,74 @@ struct CachedOfficialStep {
 
 struct CachedOfficialSteps {
     pace: pace::Series,
+    incarnations: HashMap<String, Option<u32>>,
+    low_water: f64,
     agy_tip: Option<AnchorRecord>,
     steps: Arc<Vec<CachedOfficialStep>>,
     // Bound the input set, including ties and rejected votes. Check both
     // endpoints with the pool's original skew predicate even on clock rollback.
     last_included_ts: Option<f64>,
     next_future_ts: Option<f64>,
+}
+
+impl CachedOfficialSteps {
+    // Strictly later ticks cannot change a prior winner. Keep the incarnation
+    // cutoff even for rejected votes. Ties, clock skew and shared snapshots
+    // fall back to full resolution with the original visibility predicate.
+    fn try_append(&mut self, anchor: &AnchorRecord) -> bool {
+        let tick = deciseconds(anchor.ts_sec);
+        if self.next_future_ts.is_some()
+            || self
+                .last_included_ts
+                .is_some_and(|last| deciseconds(last) >= tick)
+        {
+            return false;
+        }
+        let Some(steps) = Arc::get_mut(&mut self.steps) else {
+            return false;
+        };
+        self.last_included_ts = Some(anchor.ts_sec);
+        let (cycle_base, floor) = if anchor.pool == PoolCode::Codex {
+            let prev = steps.last().and_then(|s| s.floor);
+            let Some((floor, _)) =
+                resolve_ordered_codex(&[anchor], prev, &mut self.incarnations).pop()
+            else {
+                return true;
+            };
+            (floor.cycle_base, Some(floor))
+        } else {
+            if steps.is_empty() {
+                self.low_water = anchor.rem_pct;
+            }
+            let transition = cycle_transition(
+                steps.last().map_or(0, |s| s.cycle_base),
+                self.low_water,
+                false,
+                anchor,
+            );
+            self.pace.extend(std::iter::once(pace::Reading {
+                t: anchor.ts_sec,
+                week: anchor.rem_pct,
+                short: anchor
+                    .window_5h_pct
+                    .filter(|_| anchor.pool == PoolCode::Gemini),
+                reset: transition.new_cycle,
+            }));
+            if transition.new_cycle || anchor.rem_pct < self.low_water {
+                self.low_water = anchor.rem_pct;
+            }
+            self.agy_tip = Some(anchor.clone());
+            (transition.base, None)
+        };
+        steps.push(CachedOfficialStep {
+            ts_sec: floor.map_or(anchor.ts_sec, |f| f.latest_ds as f64 / 10.),
+            rem_pct: floor.map_or(anchor.rem_pct, |f| f.rem_pct),
+            reset_ts_sec: anchor.reset_ts_sec,
+            cycle_base,
+            floor,
+        });
+        true
+    }
 }
 
 // Random process seed plus a monotonic counter. Stay exactly representable
@@ -4175,9 +4244,17 @@ impl NodeState {
             }
         }
         self.persisted_anchors.push(anchor.clone());
-        *self.official_steps_cache[anchor.pool as usize]
+        let slot = self.official_steps_cache[anchor.pool as usize]
             .get_mut()
-            .unwrap() = None;
+            .unwrap();
+        if anchor.eligible()
+            && !slot
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .is_some_and(|cache| cache.try_append(anchor))
+        {
+            *slot = None;
+        }
         self.store.metrics.total_anchors_in_ram = self.persisted_anchors.len();
     }
 
@@ -4811,25 +4888,30 @@ impl NodeState {
 
         let mut last_included_ts = None;
         let mut next_future_ts = None;
-        let winners = history_winners(self.persisted_anchors.iter().filter(|a| {
-            if a.pool != pool || !a.eligible() {
-                return false;
-            }
-            let ts = a.ts_sec;
-            if visible(ts) {
-                last_included_ts = Some(last_included_ts.map_or(ts, |last: f64| last.max(ts)));
-                true
-            } else {
-                next_future_ts = Some(next_future_ts.map_or(ts, |next: f64| next.min(ts)));
-                false
-            }
-        }));
+        let mut incarnations = HashMap::new();
+        let winners = history_winners_with_origins(
+            self.persisted_anchors.iter().filter(|a| {
+                if a.pool != pool || !a.eligible() {
+                    return false;
+                }
+                let ts = a.ts_sec;
+                if visible(ts) {
+                    last_included_ts = Some(last_included_ts.map_or(ts, |last: f64| last.max(ts)));
+                    true
+                } else {
+                    next_future_ts = Some(next_future_ts.map_or(ts, |next: f64| next.min(ts)));
+                    false
+                }
+            }),
+            &mut incarnations,
+        );
         let agy_tip = winners
             .last()
             .filter(|w| w.floor.is_none())
             .map(|w| w.anchor.clone());
         let mut readings = Vec::new();
-        let mut steps = Vec::with_capacity(winners.len());
+        // Leave room for the next polls without reallocating on first admission.
+        let mut steps = Vec::with_capacity(winners.len() + 64);
         let mut cycle_base = 0;
         let mut low_water = winners.first().map_or(0., |w| w.anchor.rem_pct);
         for ResolvedAnchor { anchor, floor } in winners {
@@ -4860,6 +4942,8 @@ impl NodeState {
         }
         let entry = Arc::new(CachedOfficialSteps {
             pace: pace::Series::build(readings.into_iter()),
+            incarnations,
+            low_water,
             agy_tip,
             steps: Arc::new(steps),
             last_included_ts,
@@ -6420,10 +6504,17 @@ struct ResolvedAnchor<'a> {
 }
 
 fn history_winners<'a>(anchors: impl Iterator<Item = &'a AnchorRecord>) -> Vec<ResolvedAnchor<'a>> {
+    history_winners_with_origins(anchors, &mut HashMap::new())
+}
+
+fn history_winners_with_origins<'a>(
+    anchors: impl Iterator<Item = &'a AnchorRecord>,
+    incarnations: &mut HashMap<String, Option<u32>>,
+) -> Vec<ResolvedAnchor<'a>> {
     let (codex, mut others): (Vec<_>, Vec<_>) = anchors
         .filter(|a| a.eligible())
         .partition(|a| a.pool == PoolCode::Codex);
-    let mut winners: Vec<_> = resolve_codex_timeline(codex.into_iter())
+    let mut winners: Vec<_> = resolve_codex_with_origins(codex.into_iter(), incarnations)
         .into_iter()
         .map(|(floor, anchor)| ResolvedAnchor {
             anchor,
@@ -8207,6 +8298,107 @@ mod attribution_tests {
                     .unwrap();
                 assert_eq!(history["daemon_gen"], gen);
             }
+        }
+    }
+
+    #[test]
+    fn ordered_live_updates_match_full_replay_including_rejected_votes() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pools = [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude];
+        st.build_live_json(1000.);
+        for i in 0..40 {
+            let t = 1000. + i as f64 * 30.;
+            for pool in pools {
+                let mut a = reading(pool, t, 90. - (i % 13) as f64 * 0.25);
+                a.window_5h_pct = Some(95. - (i % 11) as f64);
+                a.reset_ts_sec = if i < 20 { 1600 } else { 3000 };
+                a.source_version = Some((if i % 4 == 2 { 1 } else { 2 }, i));
+                st.retain_anchor(&a);
+                assert!(st.official_steps_cache[pool as usize]
+                    .get_mut()
+                    .unwrap()
+                    .is_some());
+            }
+            let mut incremental = st.build_live_json(t);
+            st.official_steps_cache = Default::default();
+            let fresh = st.build_live_json(t);
+            incremental["updated_at"] = fresh["updated_at"].clone();
+            assert_eq!(incremental, fresh);
+        }
+        for pool in pools {
+            st.retain_anchor(&reading(pool, 2170., 50.));
+            assert!(st.official_steps_cache[pool as usize]
+                .get_mut()
+                .unwrap()
+                .is_none());
+            st.cached_steps(pool, 2200.);
+            st.retain_anchor(&reading(pool, 1100., 50.));
+            assert!(st.official_steps_cache[pool as usize]
+                .get_mut()
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark with synthetic anchors"]
+    fn profile_anchor_snapshots() {
+        use std::time::Instant;
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pools = [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude];
+        let now = 1_000_000.;
+        for i in 0..60_000 {
+            for pool in pools {
+                st.retain_anchor(&reading(pool, now - (60_000 - i) as f64 * 5., 70.));
+            }
+        }
+        eprintln!(
+            "anchor={} step={} floor={} debit={} wal_debit={}",
+            size_of::<AnchorRecord>(),
+            size_of::<CachedOfficialStep>(),
+            size_of::<CodexFloor>(),
+            size_of::<DebitRow>(),
+            size_of::<ColumnarDebitRecord>()
+        );
+        for i in 0..5 {
+            let t = now + i as f64 * 5.;
+            st.official_steps_cache = Default::default();
+            let start = Instant::now();
+            assert!(st.ratio_rebuild(t).is_none());
+            let cold = st.build_live_json(t);
+            let miss = start.elapsed();
+            let start = Instant::now();
+            let _ = st.build_live_json(t);
+            let hit = start.elapsed();
+            let start = Instant::now();
+            for pool in pools {
+                st.retain_anchor(&reading(pool, t, 70.));
+            }
+            let mut live = st.build_live_json(t);
+            let append = start.elapsed();
+            st.official_steps_cache = Default::default();
+            let fresh = st.build_live_json(t);
+            live["updated_at"] = fresh["updated_at"].clone();
+            assert_eq!(live, fresh);
+            drop(cold);
+            eprintln!("cold={miss:?} hit={hit:?} append+live={append:?}");
+        }
+        for hours in [6., 24., 168.] {
+            let start = Instant::now();
+            let snap = st.history_snapshot(hours, now);
+            let capture = start.elapsed();
+            let start = Instant::now();
+            let prepared = snap.prepare().unwrap();
+            let prepare = start.elapsed();
+            let start = Instant::now();
+            let result = prepared.build_history_json_opts(false).unwrap();
+            eprintln!(
+                "{hours}h capture={capture:?} prepare={prepare:?} json={:?}",
+                start.elapsed()
+            );
+            drop(result);
         }
     }
 

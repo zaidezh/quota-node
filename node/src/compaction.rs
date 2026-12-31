@@ -22,8 +22,10 @@ pub async fn run(state: Arc<RwLock<NodeState>>) {
 
 pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> {
     let day_tag = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let gate = state.read().await.compactions.wal_gate.clone();
     // Step 1: Flush WAL and snapshot uncompacted debits under a brief lock.
     let (recs, archive_dir, guard) = {
+        let _permit = gate.lock().await;
         let mut g = state.write().await;
         if g.shutting_down {
             return Json(json!({"ok":false,"error":"shutting down"}));
@@ -107,6 +109,7 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
     };
 
     // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
+    let _permit = gate.lock().await;
     let mut g = state.write().await;
     if g.shutting_down {
         return Json(json!({"ok":false,"error":"shutting down"}));
