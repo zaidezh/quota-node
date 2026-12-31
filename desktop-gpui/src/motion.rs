@@ -404,7 +404,7 @@ impl WandStyle {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::BuoyantFloat => "静水浮窗 · 远距高次追赶触停，稳态主线 1:1，浮窗二次水阻缓漂",
+            Self::BuoyantFloat => "静水浮窗 · 主线始终 1:1 跟随鼠标，浮窗二次水阻缓漂",
             Self::DirectPrecision => "TradingView × Apple Fluid · 主线同步，浮窗与圆点弹簧跟随",
             Self::SecondOrderOverdamped => "t3ssel8r · 二阶过阻尼，反向过线即停",
             Self::DualReticle => "War Thunder · 准星指向目标，炮塔加速追踪并锁定",
@@ -450,7 +450,6 @@ pub struct HoverWand {
     following_scrub: bool,
     pub activated: bool,
     pub hovered: bool,
-    pub line_latched: bool,
     pub vis_x: f32,
     pub vis_y: f32,
     pub tip_x: f32,
@@ -491,7 +490,6 @@ impl Default for HoverWand {
             following_scrub: false,
             activated: false,
             hovered: false,
-            line_latched: false,
             vis_x: 0.,
             vis_y: 0.,
             tip_x: 0.,
@@ -605,7 +603,9 @@ impl HoverWand {
             return;
         }
         self.style = style;
-        self.line_latched = (self.target_x - self.vis_x).abs() <= 2.;
+        if style == WandStyle::BuoyantFloat && self.hovered {
+            (self.vis_x, self.vis_y) = self.raw_target();
+        }
         self.reset_dynamics();
         self.moving = self.activated;
     }
@@ -646,7 +646,10 @@ impl HoverWand {
         }
         if !self.activated {
             self.activated = true;
-            self.line_latched = true;
+            if self.style == WandStyle::BuoyantFloat {
+                // Balanced may paint the first pointer sample before tick().
+                self.appear_alpha = 1.;
+            }
             self.presence_alpha = 1.;
             self.hline_alpha = if self.hovered { 1. } else { 0. };
             self.snap(r);
@@ -677,24 +680,13 @@ impl HoverWand {
             -1
         };
         let crossing = before != 0. && before * after <= 0.;
-        if self.style == WandStyle::BuoyantFloat {
-            if !active {
-                // aim() may have snapped the line on first activation.
-                if (x - self.vis_x).abs() <= 2. {
-                    self.latch_line();
-                } else {
-                    self.line_latched = false;
-                }
-            } else if self.line_latched {
-                (self.vis_x, self.vis_y) = (x, y);
-            } else if crossing || after.abs() <= 0.5 {
-                self.latch_line();
-                self.impact_flash = 0.35;
-            }
-            return;
-        }
-        if self.style == WandStyle::DirectPrecision {
+        // Lock at input time, even before the next animation tick. Only the card drifts.
+        if matches!(
+            self.style,
+            WandStyle::BuoyantFloat | WandStyle::DirectPrecision
+        ) {
             (self.vis_x, self.vis_y) = (x, y);
+            return;
         }
         if self.move_dir == 0 {
             return;
@@ -722,7 +714,6 @@ impl HoverWand {
     }
 
     pub fn leave(&mut self, now: Instant) {
-        self.line_latched = false;
         if self.hovered {
             self.hovered = false;
             self.trail_len = 0;
@@ -842,39 +833,6 @@ impl HoverWand {
         }
     }
 
-    fn latch_line(&mut self) {
-        self.line_latched = true;
-        self.vis_x = self.target_x;
-        self.vis_y = self.target_y;
-        self.previous_target = self.target_x;
-        self.vel_x = 0.;
-        self.acc_x = 0.;
-        self.jerk_x = 0.;
-    }
-
-    fn pursue_line(&mut self, dt: f32) {
-        const L: f32 = 250.;
-        let steps = (dt / 0.001).ceil().max(1.) as usize;
-        let h = dt / steps as f32;
-        for _ in 0..steps {
-            let e = self.target_x - self.vis_x;
-            let u = e.abs() / L;
-            let restore = e.signum() * (220. * e.abs() + L * u * u * (160. + 110. * u));
-            let a = restore.clamp(-900_000., 900_000.) - 16. * self.vel_x;
-            self.vel_x = (self.vel_x + h * a).clamp(-11_000., 11_000.);
-            let next = self.vis_x + h * self.vel_x;
-            let after = self.target_x - next;
-            if e == 0. || e * after <= 0. || after.abs() < 0.35 {
-                if self.vel_x.abs() > 140. {
-                    self.impact_flash = 0.35;
-                }
-                self.latch_line();
-                break;
-            }
-            self.vis_x = next;
-        }
-    }
-
     fn water_float_tooltip(&mut self, dt: f32, tx: f32, ty: f32) {
         use std::f32::consts::TAU;
         let (wx, wy) = (TAU * 2.85, TAU * 1.95);
@@ -915,13 +873,6 @@ impl HoverWand {
             settle(&mut self.vis_x, &mut self.vel_x, goal);
         } else {
             match self.style {
-                WandStyle::BuoyantFloat if !self.line_latched => {
-                    self.pursue_line(dt);
-                    // Contact resets derivatives. Skip the frame difference at the stop.
-                    if self.line_latched {
-                        return goal;
-                    }
-                }
                 WandStyle::BuoyantFloat | WandStyle::DirectPrecision => {
                     self.vis_x = goal;
                     self.vel_x = self.mouse.vx;
@@ -1041,7 +992,6 @@ impl HoverWand {
         let hline = if self.hovered { 1. } else { 0. };
         if !mode.animated() {
             self.snap(r);
-            self.line_latched = self.hovered;
             self.appear_alpha = 1.;
             self.presence_alpha = presence;
             self.hline_alpha = hline;
@@ -1518,63 +1468,31 @@ mod tests {
     }
 
     #[test]
-    fn buoyant_high_order_acceleration_and_touch_stop_latch() {
+    fn buoyant_reentry_locks_before_first_tick_and_only_card_drifts() {
         assert_eq!(WandStyle::default(), WandStyle::BuoyantFloat);
-        let measure = |distance: f32, us: u64| {
+        for mode in [Mode::Fluid, Mode::Balanced] {
             let (mut w, mut now) = start_wand(WandStyle::BuoyantFloat);
-            assert!(w.line_latched);
-            w.leave(now);
-            let goal = 100. + distance;
-            w.set_pointer(goal, 180., now, plot());
-            assert!(!w.line_latched);
-            assert_eq!(w.vis_x, 100.);
-            let (mut speed, mut accel) = (0_f32, 0_f32);
-            for frame in 1..=200_000 / us {
-                let old = w.vis_x;
-                now += Duration::from_micros(us);
-                w.tick(Mode::Fluid, now, plot());
-                assert!((old..=goal).contains(&w.vis_x));
-                speed = speed.max(w.vel_x);
-                accel = accel.max(w.acc_x);
-                if w.line_latched {
-                    assert!(frame > 1);
-                    assert_eq!(w.vis_x, goal);
-                    assert_eq!((w.vel_x, w.acc_x, w.jerk_x), (0., 0., 0.));
-                    eprintln!(
-                        "{distance}px at {us}us: {}us, peak {speed}px/s, {accel}px/s²",
-                        frame * us
-                    );
-                    return (speed, accel);
+            for x in [900., 100., 102.] {
+                w.leave(now);
+                assert!(!w.hovered);
+                now += Duration::from_millis(500);
+                let old = w.tip_x;
+                w.set_pointer(x, 180., now, plot());
+                assert_eq!((w.vis_x, w.vis_y, w.tip_x), (x, 180., old));
+                let (tx, ty) = w.tooltip(plot());
+                for frame in 1..=400 {
+                    now += Duration::from_millis(5);
+                    w.tick(mode, now, plot());
+                    assert_eq!((w.vis_x, w.vis_y), (x, 180.));
+                    if frame == 1 {
+                        let progress = (w.tip_x - old) / (tx - old);
+                        assert!(progress > 0. && progress < 1.);
+                    }
                 }
+                assert!(!w.moving());
+                assert_eq!((w.tip_x, w.tip_y, w.tip_vx, w.tip_vy), (tx, ty, 0., 0.));
             }
-            panic!("failed to catch {distance}px within 200ms");
-        };
-        for us in [500, 5000, 50_000] {
-            let near = measure(70., us);
-            let far = measure(700., us);
-            assert!(far.0 > 10. * near.0 && far.1 > 10. * near.1);
         }
-
-        let (mut w, mut now) = start_wand(WandStyle::BuoyantFloat);
-        w.leave(now);
-        w.set_pointer(800., 180., now, plot());
-        frames(&mut w, &mut now, 40);
-        assert!(w.line_latched);
-        w.set_pointer(200., 250., now, plot());
-        assert_eq!((w.vis_x, w.vis_y), w.raw_target());
-        w.leave(now);
-        w.set_pointer(900., 100., now, plot());
-        frames(&mut w, &mut now, 3);
-        assert!(!w.line_latched && w.vis_x > 200.);
-        w.set_pointer(100., 90., now, plot());
-        assert!(w.line_latched);
-        assert_eq!((w.vis_x, w.vis_y), (100., 90.));
-        assert_eq!((w.vel_x, w.acc_x, w.jerk_x), (0., 0., 0.));
-        assert_eq!(w.impact_flash, 0.35);
-        w.leave(now);
-        w.set_pointer(102., 170., now, plot());
-        assert!(w.line_latched);
-        assert_eq!((w.vis_x, w.vis_y), (102., 170.));
     }
 
     #[test]
@@ -1598,7 +1516,6 @@ mod tests {
         let mut overshoot = 0_f32;
         for frame in 1..300 {
             frames(&mut w, &mut now, 1);
-            assert!(w.line_latched);
             assert_eq!((w.vis_x, w.vis_y), w.raw_target());
             if frame == 20 {
                 let dx = (w.tip_x - x) / 400.;

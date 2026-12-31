@@ -589,6 +589,10 @@ impl ChartSurface {
         r.contains(p) && self.chart.contains_plot(p)
     }
 
+    fn over_hover_area(&self, r: Rect, p: Point<Pixels>) -> bool {
+        r.contains(p) && self.chart.contains_hover(p, self.wand.style)
+    }
+
     fn dates_enabled(&self) -> bool {
         self.visible && self.show_faders && self.view != QuotaView::Heatmap && self.drag.is_none()
     }
@@ -630,7 +634,7 @@ impl ChartSurface {
         {
             return Some(zone);
         }
-        self.over_plot(r, p).then_some(Zone::Chart)
+        self.over_hover_area(r, p).then_some(Zone::Chart)
     }
 
     fn start_fader(&mut self, cx: &mut Context<Self>) {
@@ -673,12 +677,18 @@ impl ChartSurface {
         }
         let r = self.plot();
         let now = Instant::now();
-        if let Some(p) = position.filter(|p| self.over_plot(r, *p)) {
+        if let Some(p) = position.filter(|p| self.over_hover_area(r, *p)) {
             if self.bench_loop || self.scrub.dragging || self.scrub.playing_demo() {
                 return;
             }
             self.follow_scrub = false;
             self.wand.set_pointer(p.x.into(), p.y.into(), now, r);
+            // The cursor is an uncached sibling. Don't reuse a stale chart frame
+            // while Balanced waits for the next card animation tick.
+            if self.mode == Mode::Balanced && self.wand.style == WandStyle::BuoyantFloat {
+                cx.notify();
+                return;
+            }
         } else if self.wand.hovered {
             self.wand.leave(now);
             cx.notify();
@@ -862,6 +872,17 @@ impl ChartSurface {
 
     fn animate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
+        // GPUI can also update the cursor on scroll, button or window bounds
+        // changes without dispatching a move. Reconcile an existing hover before
+        // the Balanced animation gate, without reviving a hidden or scrubbed wand.
+        let r = self.plot();
+        if self.wand.style == WandStyle::BuoyantFloat && self.wand.hovered && !self.follow_scrub {
+            let p = window.mouse_position();
+            let point = (f32::from(p.x), f32::from(p.y));
+            if point != self.wand.raw_target() && self.over_hover_area(r, p) {
+                self.wand.set_pointer(point.0, point.1, now, r);
+            }
+        }
         // Only measure intervals for which we requested another animation frame.
         if let Some(previous) = self.requested_at.take() {
             crate::observe::frame(now.duration_since(previous), self.mode);
@@ -891,7 +912,6 @@ impl ChartSurface {
         if self.bench_loop && !self.scrub.moving() && !self.scrub.dragging {
             self.demo();
         }
-        let r = self.plot();
         if self.follow_scrub {
             self.wand
                 .scrub(self.scrub.position, self.scrub.velocity * r.w, now, r);
@@ -973,7 +993,7 @@ impl Render for ChartSurface {
                         QuotaView::Overlay | QuotaView::Buckets => {
                             let inside = window.is_window_hovered()
                                 && s.cursor_hit.as_ref().is_some_and(|h| h.is_hovered(window))
-                                && s.over_plot(s.plot(), window.mouse_position());
+                                && s.over_hover_area(s.plot(), window.mouse_position());
                             let wide = s.wide_axis();
                             window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
                                 s.chart.paint(

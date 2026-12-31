@@ -601,6 +601,57 @@ impl Chart {
             r.w > 0. && r.contains(p) && p.y < px(r.y + r.h)
         })
     }
+    // Bridge only internal dividers between two populated lanes. Clicks and
+    // zoom still use contains_plot, and unbound slots remain outside the chart.
+    pub fn contains_hover(&self, p: Point<Pixels>, style: WandStyle) -> bool {
+        if self.contains_plot(p) {
+            return true;
+        }
+        if style != WandStyle::BuoyantFloat || !self.bucket {
+            return false;
+        }
+        let slots = self.window.slots();
+        slots.clone().zip(slots.skip(1)).any(|(a, b)| {
+            let (Some(i), Some(j)) = (a.2, b.2) else {
+                return false;
+            };
+            let upper = self.lanes[i].geometry.plot_bounds;
+            let lower = self.lanes[j].geometry.plot_bounds;
+            upper.w > 0.
+                && (px(upper.x)..=px(upper.x + upper.w)).contains(&p.x)
+                && (px(upper.y + upper.h)..px(lower.y)).contains(&p.y)
+        })
+    }
+
+    fn hover_readout(
+        &self,
+        r: Rect,
+        wand: &HoverWand,
+        axis: AxisMode,
+        hit: usize,
+    ) -> ([f64; 3], [f32; 3], String) {
+        let x = wand.vis_x;
+        let fraction = ((x - r.x) / r.w).clamp(0., 1.) as f64;
+        let mut times = self.domains.map(|(a, b)| a + fraction * (b - a));
+        let t = times[hit];
+        let mut positions = [x; 3];
+        if axis == AxisMode::ResetSplit {
+            times = [t; 3];
+            // Only other lanes need the shared timestamp projected back to X.
+            for (i, (a, b)) in self.domains.iter().copied().enumerate() {
+                if i != hit {
+                    positions[i] = r.x + r.w * ((t - a) / (b - a)) as f32;
+                }
+            }
+        }
+        let label = if axis == AxisMode::ResetAlign {
+            countdown(viewport::WEEK * (1. - fraction))
+        } else {
+            time(t, "%m/%d  %H:%M:%S")
+        };
+        (times, positions, label)
+    }
+
     pub fn wide_axis(&self) -> bool {
         self.wide_axis
     }
@@ -1311,16 +1362,8 @@ impl Chart {
         let dist = (raw - x).abs();
         let flash = wand.impact_flash * alpha;
         let juicy = wand.style == WandStyle::JuicyTrail;
-        let fraction = ((x - r.x) / r.w).clamp(0., 1.) as f64;
-        let mut times = self.domains.map(|(a, b)| a + fraction * (b - a));
-        let t = times[self.hit_lane(y)];
-        if v.axis == AxisMode::ResetSplit {
-            times = [t; 3];
-        }
-        let positions: [f32; 3] = std::array::from_fn(|i| {
-            let (a, b) = self.domains[i];
-            r.x + r.w * ((times[i] - a) / (b - a)) as f32
-        });
+        let hit = self.hit_lane(y);
+        let (times, positions, tip_time) = self.hover_readout(r, wand, v.axis, hit);
         for i in slots {
             let r = self.lanes[i].geometry.plot_bounds;
             let x = positions[i];
@@ -1434,13 +1477,7 @@ impl Chart {
             }
         }
 
-        let tip_time = if v.axis == AxisMode::ResetAlign {
-            countdown(viewport::WEEK * (1. - fraction))
-        } else {
-            time(t, "%m/%d  %H:%M:%S")
-        };
         let now = v.now(history);
-        let hit = self.hit_lane(y);
         let future = crate::forecast::future(times, now);
         let mut matches: Vec<(&ResetWindowBand, String)> = Vec::new();
         for i in self.window.bound().filter(|i| !bucket || *i == hit) {
@@ -1632,7 +1669,9 @@ impl Chart {
         }
         let values: [Option<f64>; 3] =
             std::array::from_fn(|i| value_at(&self.samples[i], times[i], i, self.lanes[i].credit));
-        let credit = values[0].filter(|_| self.lanes[0].credit).map(|v| (t, v));
+        let credit = values[0]
+            .filter(|_| self.lanes[0].credit)
+            .map(|v| (times[hit], v));
         let w = if hints.is_empty() {
             190.
         } else {
@@ -2075,6 +2114,76 @@ mod tests {
         assert!(super::hover_visible(true, true, 1.));
     }
     #[test]
+    fn buoyant_divider_crossing_and_far_reentry_keep_live_readout() {
+        use super::{AxisMode, Chart, HoverWand, WEEK, WandStyle, pt};
+        use crate::motion::Mode;
+        use std::time::{Duration, Instant};
+
+        let mut chart = Chart::default();
+        chart.bucket = true;
+        chart.domains = [(0., WEEK), (3600., WEEK + 3600.), (7200., WEEK + 7200.)];
+        let r = Rect::new(373., 36., 868., 612.);
+        chart.prepare_lanes(r, 0., false);
+        let mut w = HoverWand::default();
+        let mut now = Instant::now();
+        let gap = pt(1100., 238.);
+        assert!(!chart.contains_plot(gap));
+        assert!(!chart.contains_hover(gap, WandStyle::DirectPrecision));
+        for p in [
+            pt(372., 238.),
+            pt(1242., 238.),
+            pt(500., 35.),
+            pt(500., 649.),
+        ] {
+            assert!(!chart.contains_hover(p, w.style));
+        }
+
+        // At 200 Hz move one pixel per frame along the divider, then back
+        // into the top lane at the reported cursor position.
+        for i in 0..=53 {
+            let x = 1093. + i as f32;
+            let y = match i {
+                0 => 242.,
+                1..=52 => 238. + (i % 4) as f32,
+                _ => 228.,
+            };
+            let inside = chart.contains_hover(pt(x, y), w.style);
+            assert!(inside);
+            w.set_pointer(x, y, now, r);
+            assert_eq!((w.vis_x, w.vis_y), (x, y));
+            assert!(super::hover_visible(w.hovered, inside, w.appear_alpha));
+            now += Duration::from_millis(5);
+            w.tick(Mode::Fluid, now, r);
+            assert!(super::hover_visible(w.hovered, inside, w.appear_alpha));
+            let hit = chart.hit_lane(y);
+            let (times, bars, label) = chart.hover_readout(r, &w, AxisMode::ResetAlign, hit);
+            assert_eq!(bars, [x; 3]);
+            assert!((times[0] - WEEK * f64::from(x - r.x) / f64::from(r.w)).abs() < 0.05);
+            if i == 0 {
+                assert_eq!(label, "-1d5h");
+            } else if i == 53 {
+                assert_eq!(label, "-18h");
+                assert!(w.tip_x < x - 204.);
+            }
+        }
+
+        w.leave(now);
+        assert!(!super::hover_visible(w.hovered, false, w.appear_alpha));
+        let old_card = w.tip_x;
+        w.set_pointer(590., 300., now, r);
+        let hit = chart.hit_lane(300.);
+        let (times, bars, label) = chart.hover_readout(r, &w, AxisMode::ResetAlign, hit);
+        assert_eq!(bars, [590.; 3]);
+        assert_eq!(label, "-5d6h");
+        assert_eq!(w.tip_x, old_card);
+        let (split, bars, label) = chart.hover_readout(r, &w, AxisMode::ResetSplit, hit);
+        assert_eq!(split, [times[hit]; 3]);
+        assert_eq!(bars[hit], 590.);
+        assert_ne!(bars[0], bars[hit]);
+        assert_eq!(label, super::time(times[hit], "%m/%d  %H:%M:%S"));
+    }
+
+    #[test]
     fn reordered_slots_hit_source_not_row() {
         let mut c = super::Chart::default();
         c.window.order.rotate_right(1);
@@ -2099,6 +2208,7 @@ mod tests {
             chart.set_window(&super::LaneWindow::new(&catalog, &order, 1));
             chart.prepare_lanes(Rect::new(36., 0., 800., 308.), 0., false);
             assert!(!chart.contains_plot(super::pt(40., 50.)));
+            assert!(!chart.contains_hover(super::pt(40., 102.), super::WandStyle::BuoyantFloat));
             assert!(chart.contains_plot(super::pt(40., 154.)));
             assert_eq!(chart.hit_lane(154.), 2);
             assert_eq!(chart.lanes[2].geometry.plot_bounds.h, 100.);
