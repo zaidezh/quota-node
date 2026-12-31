@@ -1060,52 +1060,110 @@ async fn dashboard_pipe_preserves_pipelined_requests() {
     task.await.unwrap();
 }
 
+// Live, history, diagnostics and one local command can arrive in the same
+// scheduler turn. Keep instances available even before connect() is polled.
+#[cfg(windows)]
+const PIPE_LISTENERS: usize = 4;
+
 #[cfg(windows)]
 pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
+    use futures_util::stream::FuturesUnordered;
     use tokio::net::windows::named_pipe::ServerOptions;
     let mut shutdown = ctx.shutdown.clone();
     let mut sessions = tokio::task::JoinSet::new();
-    let mut next_server = {
-        let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(true);
-        match opts.create(&endpoint) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                crate::observe::ipc_error(&e, false);
-                eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
-                None
-            }
-        }
-    };
+    let mut listeners = FuturesUnordered::new();
+    let mut first = true;
+    let mut retry = None;
     loop {
-        let server = match next_server.take() {
-            Some(s) => s,
-            None => match ServerOptions::new().create(&endpoint) {
-                Ok(s) => s,
+        while listeners.len() < PIPE_LISTENERS && retry.is_none() {
+            let result = ServerOptions::new()
+                .first_pipe_instance(first)
+                .create(&endpoint);
+            match result {
+                Ok(server) => {
+                    first = false;
+                    listeners.push(async move {
+                        server.connect().await?;
+                        Ok::<_, std::io::Error>(server)
+                    });
+                }
                 Err(e) => {
                     crate::observe::ipc_error(&e, true);
                     eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
-                    tokio::select! {
-                        _ = shutdown.wait_for(|&stop| stop) => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                    }
-                    continue;
+                    retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
                 }
-            },
-        };
+            }
+        }
         tokio::select! {
             _ = shutdown.wait_for(|&stop| stop) => break,
-            result = server.connect() => {
-                // Immediately create the next listening pipe instance BEFORE handling this client (zero ERROR_PIPE_BUSY window!)
-                next_server = ServerOptions::new().create(&endpoint).ok();
-                if result.is_ok() {
-                    sessions.spawn(handle_ipc_stream(server, ctx.clone(), true));
+            // A failed replenishment must not pause existing listeners.
+            _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                retry = None;
+            }
+            Some(result) = listeners.next(), if !listeners.is_empty() => {
+                match result {
+                    Ok(server) => {
+                        sessions.spawn(handle_ipc_stream(server, ctx.clone(), true));
+                    }
+                    Err(e) => crate::observe::ipc_error(&e, false),
                 }
             }
         }
         while sessions.try_join_next().is_some() {}
     }
     sessions.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_burst_can_open_before_accept_loop_resumes() {
+    use crate::regression::{test_api, TestDir};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let dir = TestDir::new();
+    let mut ctx = test_api(dir.boot());
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    ctx.shutdown = shutdown;
+    let name = format!(r"\\.\pipe\quota-test-burst-{}", std::process::id());
+    // Reproduce the old one-listener failure without touching the live pipe.
+    {
+        let _one = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let _client = ClientOptions::new().open(&name).unwrap();
+        assert_eq!(
+            ClientOptions::new().open(&name).unwrap_err().raw_os_error(),
+            Some(231)
+        );
+    }
+    let mut server = Box::pin(serve_ipc(ctx, name.clone()));
+    assert!(futures_util::poll!(&mut server).is_pending());
+    let task = tokio::spawn(server);
+    // This test uses a single runtime thread. No yield between opens.
+    for _ in 0..2 {
+        let clients: Vec<_> = (0..4)
+            .map(|_| ClientOptions::new().open(&name).unwrap())
+            .collect();
+        for mut client in clients {
+            client
+                .write_all(b"{\"method\":\"GET\",\"path\":\"/live\"}\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            BufReader::new(client)
+                .read_line(&mut response)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap()["ok"],
+                true
+            );
+        }
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert!(ClientOptions::new().open(&name).is_err());
 }
 
 #[cfg(unix)]
