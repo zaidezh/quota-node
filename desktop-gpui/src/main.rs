@@ -17,7 +17,9 @@ mod ipc;
 mod knurled_fader;
 mod kpi;
 mod lanes;
+mod layout_plan;
 mod motion;
+mod observe;
 mod paint;
 #[cfg(test)]
 #[path = "../patches/gpui_renderer_d3d11/src/recovery.rs"]
@@ -30,6 +32,11 @@ use app::QuotaGpuiApp;
 use gpui_kit::*;
 
 fn main() {
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        // SAFETY: before the diagnostics workers or any other threads start.
+        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
+    }
+    observe::init();
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::HiDpi::*;
@@ -38,11 +45,6 @@ fn main() {
     let enable_shell = !cfg!(test)
         && std::env::var_os("QUOTA_GPUI_NO_SHELL").is_none()
         && !std::env::args_os().any(|arg| arg == "--no-shell");
-    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
-        // SAFETY: called at process startup on the main thread before spawning any threads.
-        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
-    }
-
     let store = settings_store::SettingsStore::load();
     let prefs = store.current();
     let hidden = enable_shell && std::env::args_os().any(|arg| arg == "--hidden");
@@ -67,6 +69,7 @@ fn main() {
         gpui_kit::init(cx);
         let shutdown_guard = graphics.clone();
         cx.on_app_quit(move |_| {
+            observe::shutdown();
             taskbar::shutdown_occupancy();
             if !std::thread::panicking() {
                 shutdown_guard.disarm();
@@ -92,10 +95,10 @@ fn main() {
                 size(px(1240.), px(760.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(1024.), px(540.))),
+            window_min_size: Some(size(px(layout_plan::MIN_W), px(layout_plan::MIN_H))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             if !hidden {
                 window.activate_window();
             }
@@ -107,7 +110,16 @@ fn main() {
                     .is_none_or(|app| app.read(cx).should_close(window))
             });
             app
+        });
+        cx.spawn(async move |cx| {
+            if opening.await.is_err() {
+                observe::fatal();
+                cx.update(|cx| cx.quit());
+            } else {
+                observe::running();
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
     });
+    observe::shutdown();
 }

@@ -292,6 +292,7 @@ impl Drop for Registration {
     }
 }
 fn serve(slot: Slot, hwnd: HWND, registration: Registration) {
+    crate::observe::taskbar_thread();
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         let mut data = NOTIFYICONDATAW {
@@ -358,6 +359,13 @@ fn serve(slot: Slot, hwnd: HWND, registration: Registration) {
                 DestroyIcon(previous);
             }
             key = Some(next);
+            if !ok {
+                crate::observe::shell(
+                    crate::observe::ShellEvent::TrayFailure,
+                    std::time::Duration::ZERO,
+                    None,
+                );
+            }
             registration.record_result(&slot, added, ok);
             if ok && !added {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;

@@ -1,12 +1,9 @@
-use crate::config::{default_config_path, default_ipc_endpoint};
-use serde_json::{json, Value};
+use crate::local_cli::{send, Request, Result};
+use serde_json::json;
 use std::{
     io::{self, Read},
-    path::PathBuf,
     time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
 const HELP: &str = r#"quota-node radar [--config PATH] [--endpoint PIPE_OR_UDS | --http http://127.0.0.1:PORT] COMMAND
   set --pool codex|gemini|claude|both|all [--start TIME --end TIME]
       [--confidence 0..1|0..100%|low|medium|high|confirmed]
@@ -23,17 +20,6 @@ Use the same key to update. Ack hides the banner and keeps the window.
   quota-node radar set --json -
   quota-node radar ack --key jan
   quota-node radar clear --all --pool claude"#;
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-#[derive(Default)]
-struct Request {
-    http: Option<String>,
-    endpoint: Option<String>,
-    config: Option<PathBuf>,
-    method: &'static str,
-    path: &'static str,
-    body: Value,
-}
 
 fn parse(args: &[String], stdin: impl Read) -> Result<Request> {
     let mut req = Request::default();
@@ -109,98 +95,6 @@ fn parse(args: &[String], stdin: impl Read) -> Result<Request> {
         req.body["keys"] = json!(keys);
     }
     Ok(req)
-}
-
-fn endpoint(req: &Request) -> Result<String> {
-    if let Some(s) = &req.endpoint {
-        return Ok(s.clone());
-    }
-    let path = req.config.clone().unwrap_or_else(default_config_path);
-    let cfg = match std::fs::read_to_string(path) {
-        Ok(raw) => toml::from_str::<toml::Table>(&raw).map_err(|_| "invalid node config")?,
-        Err(e) if req.config.is_none() && e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(value) = cfg.get("ipc_endpoint") {
-        return Ok(value
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("IPC disabled or invalid endpoint")?
-            .into());
-    }
-    #[cfg(unix)]
-    {
-        let dir = cfg
-            .get("data_dir")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(crate::config::default_data_dir);
-        let path = dir.join("quota-node.ipc");
-        if path.exists() || !std::path::Path::new(&default_ipc_endpoint()).exists() {
-            return Ok(path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "invalid IPC path")?);
-        }
-    }
-    Ok(default_ipc_endpoint())
-}
-
-async fn ipc(req: &Request) -> Result<Value> {
-    let endpoint = endpoint(req)?;
-    #[cfg(windows)]
-    let mut stream = {
-        let mut retries = 0;
-        loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint) {
-                Ok(s) => break s,
-                Err(e) if e.raw_os_error() == Some(231) && retries < 20 => {
-                    retries += 1;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    };
-    #[cfg(unix)]
-    let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
-    let frame = json!({"method":req.method,"path":req.path,"body":req.body});
-    stream.write_all(format!("{frame}\n").as_bytes()).await?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await?;
-    let mut reply: Value = serde_json::from_str(&line)?;
-    if reply["ok"] == true {
-        Ok(reply["data"].take())
-    } else {
-        Ok(reply)
-    }
-}
-
-async fn send(req: &Request) -> Result<Value> {
-    let Some(root) = &req.http else {
-        return ipc(req).await;
-    };
-    let url = reqwest::Url::parse(root)?;
-    if url.scheme() != "http"
-        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
-        return Err("--http requires a loopback HTTP URL".into());
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let mut request = client.request(req.method.parse()?, url.join(req.path)?);
-    if req.method == "POST" {
-        request = request.json(&req.body)
-    }
-    let resp = request.send().await?;
-    let status = resp.status();
-    let data = resp.json::<Value>().await?;
-    if !status.is_success() && data["ok"] != false {
-        return Err(format!("HTTP {status}").into());
-    }
-    Ok(data)
 }
 
 pub async fn run(args: &[String]) -> Result<()> {

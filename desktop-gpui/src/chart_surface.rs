@@ -10,6 +10,7 @@ enum Drag {
     Cells(usize, usize),
 }
 pub(super) enum Change {
+    AxisWidth,
     Scope(Viewport),
     Settled,
     Focus(f64, f64),
@@ -375,6 +376,8 @@ pub(super) struct ChartSurface {
     vp: Viewport,
     default_hours: u16,
     show_faders: bool,
+    local_gap: f32,
+    fader_width: f32,
     faders: crate::knurled_fader::Faders,
     drag: Option<Drag>,
     labels: heatmap_canvas::Labels,
@@ -388,6 +391,7 @@ pub(super) struct ChartSurface {
     history: Arc<History>,
     wand: HoverWand,
     follow_scrub: bool,
+    requested_at: Option<Instant>,
     next: Instant,
     pending: bool,
     heatmap: Heatmap,
@@ -418,6 +422,8 @@ impl ChartSurface {
             vp: Viewport::default(),
             default_hours: 24,
             show_faders: true,
+            local_gap: 0.,
+            fader_width: 0.,
             faders: Default::default(),
             drag: None,
             labels: Default::default(),
@@ -430,6 +436,7 @@ impl ChartSurface {
             history: Arc::default(),
             wand: HoverWand::default(),
             follow_scrub: false,
+            requested_at: None,
             next: Instant::now(),
             pending: false,
             heatmap: Heatmap::aggregate(&[], Local::now().date_naive(), 7),
@@ -449,6 +456,7 @@ impl ChartSurface {
     }
 
     pub(super) fn visibility(&mut self, visible: bool) {
+        self.requested_at = None;
         self.visible = visible;
         self.cancel_timer();
         if !visible {
@@ -469,6 +477,16 @@ impl ChartSurface {
         }
     }
 
+    pub(super) fn needs_layout(&self, plan: LayoutPlan) -> bool {
+        self.local_gap != plan.local_gap() || self.fader_width != plan.fader_w
+    }
+    pub(super) fn set_layout(&mut self, plan: LayoutPlan) {
+        self.local_gap = plan.local_gap();
+        self.fader_width = plan.fader_w;
+    }
+    pub(super) fn wide_axis(&self) -> bool {
+        self.chart.wide_axis()
+    }
     pub(super) fn configure(&mut self, app: &QuotaGpuiApp, choice: Choice, reset: bool) {
         self.show_faders = app.show_faders;
         self.default_hours = app.prefs.appearance.default_hours;
@@ -502,6 +520,9 @@ impl ChartSurface {
             self.vp = app.viewport;
         }
         self.names.clone_from(&app.names);
+        if app.page != Page::Quota || self.mode != app.mode || self.view != app.view {
+            self.requested_at = None;
+        }
         self.mode = if app.prefs.performance.reduce_motion && app.mode.animated() {
             Mode::Eco
         } else {
@@ -832,10 +853,15 @@ impl ChartSurface {
 
     fn animate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
+        // Only measure intervals for which we requested another animation frame.
+        if let Some(previous) = self.requested_at.take() {
+            crate::observe::frame(now.duration_since(previous), self.mode);
+        }
         let fading = self.faders.advance_glow(now, self.mode.animated());
         if self.mode == Mode::Balanced {
             if now < self.next {
                 if fading || self.faders.active() || self.scrub.moving() || self.wand.moving() {
+                    self.requested_at = Some(now);
                     self.invalidate(cx);
                 }
                 return;
@@ -864,6 +890,7 @@ impl ChartSurface {
         self.wand.tick(self.mode, now, r);
         self.wand_metrics.set(self.wand.metrics());
         if fading || self.faders.animating() || self.scrub.moving() || self.wand.moving() {
+            self.requested_at = self.mode.animated().then_some(now);
             match self.mode {
                 Mode::Fluid => window.request_animation_frame(),
                 Mode::Balanced => self.invalidate(cx),
@@ -884,6 +911,7 @@ impl Render for ChartSurface {
                     let (area, strip) =
                         split_surface(b.into(), s.show_faders && s.view != QuotaView::Heatmap);
                     s.area = area;
+                    s.area.h -= s.local_gap;
                     if s.view == QuotaView::Heatmap && !s.chart.gauges_visible() {
                         s.area.h -= DOCK + GAP;
                     }
@@ -894,8 +922,9 @@ impl Render for ChartSurface {
                         if let Some(mut strip) = strip {
                             if !s.chart.gauges_visible() {
                                 strip.x += CARD_WIDTH;
-                                strip.w -= CARD_WIDTH;
                             }
+                            // The canvas origin is pixel-snapped by GPUI.
+                            strip.w = s.fader_width.min(area.x + area.w - strip.x);
                             s.faders.layout(strip, s.vp, &s.history);
                         }
                         s.animate(window, cx);
@@ -936,6 +965,7 @@ impl Render for ChartSurface {
                             let inside = window.is_window_hovered()
                                 && s.cursor_hit.as_ref().is_some_and(|h| h.is_hovered(window))
                                 && s.over_plot(s.plot(), window.mouse_position());
+                            let wide = s.wide_axis();
                             window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
                                 s.chart.paint(
                                     &mut Painter { window, cx },
@@ -949,6 +979,9 @@ impl Render for ChartSurface {
                                     inside,
                                 )
                             });
+                            if wide != s.wide_axis() {
+                                cx.emit(Change::AxisWidth);
+                            }
                             if s.show_faders {
                                 let hover = (window.is_window_hovered()
                                     && s.dates_enabled()

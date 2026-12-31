@@ -67,6 +67,11 @@ pub(super) fn panel(app: &QuotaGpuiApp, cx: &Context<QuotaGpuiApp>) -> Div {
             .into_iter()
             .enumerate()
             .map(|(i, t)| app.button(130 + i, t, i == app.detail, Choice::Detail(i), cx)),
+        )
+        .child(div().flex_1())
+        .child(
+            app.button(136, "× 关闭", false, Choice::Drawer, cx)
+                .text_color(rgb(ACCENT)),
         );
     let panel = div()
         .flex()
@@ -79,7 +84,7 @@ pub(super) fn panel(app: &QuotaGpuiApp, cx: &Context<QuotaGpuiApp>) -> Div {
         div()
             .flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(6.))
             .font_family(MONO)
             .h(px(24.))
     };
@@ -114,8 +119,8 @@ pub(super) fn panel(app: &QuotaGpuiApp, cx: &Context<QuotaGpuiApp>) -> Div {
         let ledger = |cells: [String; 6], header: bool| {
             row().children(cells.into_iter().enumerate().map(|(i, v)| {
                 div()
-                    .when(i == 2, |d| d.flex_1().truncate())
-                    .when(i != 2, |d| d.w(px(100.)))
+                    .when(i == 2, |d| d.flex_1().min_w_0().truncate())
+                    .when(i != 2, |d| d.w(px(68.)).truncate())
                     .when(i > 2, |d| d.text_right())
                     .text_color(rgb(if header {
                         MUTED
@@ -168,16 +173,21 @@ pub(super) fn panel(app: &QuotaGpuiApp, cx: &Context<QuotaGpuiApp>) -> Div {
     let sum = rows.iter().map(|r| r.1.1).sum::<f64>();
     panel
         .child(
-            tabs.child(div().flex_1())
-                .child(div().text_color(rgb(ACCENT)).child(format!(
-                    "{title}     {}     ·    {:.2} bp",
-                    if !v.axis.is_reset() {
-                        format!("{} – {}", pages::stamp(a), pages::stamp(b))
-                    } else {
-                        "各池重置周期".into()
-                    },
-                    sum
-                ))),
+            tabs.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(ACCENT))
+                    .child(format!(
+                        "{title}     {}     ·    {:.2} bp",
+                        if !v.axis.is_reset() {
+                            format!("{} – {}", pages::stamp(a), pages::stamp(b))
+                        } else {
+                            "各池重置周期".into()
+                        },
+                        sum
+                    )),
+            ),
         )
         .child(
             div()
@@ -194,13 +204,19 @@ pub(super) fn panel(app: &QuotaGpuiApp, cx: &Context<QuotaGpuiApp>) -> Div {
                         .h(px(24.))
                         .gap(px(12.))
                         .font_family(MONO)
-                        .child(div().w(px(90.)).text_color(rgb(color)).child(format!(
-                            "● {}",
-                            app.names.get(i).map_or("—", String::as_str)
-                        )))
-                        .child(div().flex_1().truncate().child(name.to_owned()))
+                        .child(
+                            div()
+                                .w(px(68.))
+                                .truncate()
+                                .text_color(rgb(color))
+                                .child(format!(
+                                    "● {}",
+                                    app.names.get(i).map_or("—", String::as_str)
+                                )),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
                         .child(format!("{count} 次   {bp:>9.2} bp   ({:>6.2}%)", bp / 100.))
-                        .child(pages::meter(bp / sum, color).w(px(220.)))
+                        .child(pages::meter(bp / sum, color).w(relative(0.2)))
                 })),
         )
 }

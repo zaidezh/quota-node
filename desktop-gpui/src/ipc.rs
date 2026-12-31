@@ -1,5 +1,6 @@
 #[path = "event_index.rs"]
 mod event_index;
+pub mod diagnostics;
 use event_index::EventIndex;
 pub(crate) use event_index::family_color;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -726,7 +727,7 @@ fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
     if !line.ends_with(b"\n") {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    let response: Response<T> = serde_json::from_slice(line)?;
+    let response: Response<T> = serde_json::from_slice(line).map_err(|_| io::ErrorKind::InvalidData)?;
     response
         .data
         .filter(|_| response.ok)
@@ -741,13 +742,30 @@ fn request(path: &str) -> String {
 }
 
 fn get<T: DeserializeOwned>(path: &str) -> io::Result<T> {
-    exchange(PIPE, path)
+    use quota_observe::flight::Metric;
+    let metric = match path {
+        "/live" => Metric::Live,
+        "/api/node/telemetry" => Metric::Telemetry,
+        p if p.starts_with("/history?") => Metric::History,
+        _ => return exchange(PIPE, path),
+    };
+    let start = Instant::now();
+    let result = exchange(PIPE, path);
+    crate::observe::ipc(metric, start.elapsed(), result.as_ref().err());
+    result
 }
 
 fn exchange<T: DeserializeOwned>(endpoint: &str, path: &str) -> io::Result<T> {
     send(endpoint, &request(path))
 }
 fn send<T: DeserializeOwned>(endpoint: &str, message: &str) -> io::Result<T> {
+    send_timeout(endpoint, message, Duration::from_secs(5))
+}
+fn send_timeout<T: DeserializeOwned>(
+    endpoint: &str,
+    message: &str,
+    timeout: Duration,
+) -> io::Result<T> {
     let start = Instant::now();
     let mut pipe = loop {
         match OpenOptions::new().read(true).write(true).open(endpoint) {
@@ -764,7 +782,7 @@ fn send<T: DeserializeOwned>(endpoint: &str, message: &str) -> io::Result<T> {
     pipe.flush()?;
     let mut line = Vec::new();
     let mut buf = [0u8; 16384];
-    while start.elapsed() < Duration::from_secs(5) {
+    while start.elapsed() < timeout {
         // SAFETY: only this worker reads the pipe, and available is a valid DWORD.
         // Avoid blocking a synchronous read while the server is preparing its response.
         let mut available = 0;
@@ -922,6 +940,7 @@ pub enum Command {
     CompactArchive,
     PollEvents { since_seq: Option<u64> },
     FetchDiagnostics,
+    Diagnostics(diagnostics::Action),
 }
 
 impl Command {
@@ -958,7 +977,8 @@ impl Command {
                 ("DELETE", delete_path.as_str(), Value::Null)
             }
             Self::CompactArchive => ("POST", "/api/node/archive/compact", Value::Null),
-            Self::RadarEnable(_)
+            Self::Diagnostics(_)
+            | Self::RadarEnable(_)
             | Self::RadarRead
             | Self::RadarSave(_)
             | Self::RadarAck
@@ -986,7 +1006,8 @@ pub enum Update {
     RadarAck(Result<usize, String>),
     Ack(bool),
     Events(Option<Value>),
-    Bundle(Option<String>),
+    Bundle(Result<String, &'static str>),
+    Diagnostics(diagnostics::Reply),
     Live(Option<(Box<Live>, Duration)>),
     History(u16, Option<Arc<History>>),
     Telemetry(Option<Telemetry>),
@@ -995,6 +1016,17 @@ pub enum Update {
 pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Receiver<Update>) {
     let (control, commands) = mpsc::channel::<Command>();
     let (tx, rx) = async_channel::bounded(6);
+    // Serialize recording/status transitions without blocking Live during a ZIP export.
+    let (diagnostics, actions) = mpsc::channel();
+    let replies = tx.clone();
+    thread::spawn(move || {
+        for action in actions {
+            let reply = diagnostics::run(action);
+            if replies.send_blocking(Update::Diagnostics(reply)).is_err() {
+                break;
+            }
+        }
+    });
     thread::spawn(move || {
         let mut live = Instant::now();
         let mut history = live;
@@ -1018,6 +1050,12 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                 commands.recv_timeout(due.saturating_duration_since(now))
             };
             match next {
+                Ok(Command::Diagnostics(action)) => {
+                    if diagnostics.send(action).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 Ok(Command::SetPolicy(p)) => {
                     if !policy.visible || policy.refresh_sec != p.refresh_sec {
                         live = Instant::now();
@@ -1111,9 +1149,12 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                         }
                         Command::PollEvents { .. } => Update::Events(result.ok()),
                         Command::FetchDiagnostics => Update::Bundle(
-                            result
-                                .ok()
-                                .and_then(|v| serde_json::to_string_pretty(&v).ok()),
+                            result.map_err(diagnostics::reason).and_then(|v| {
+                                if v["ok"] == false {
+                                    return Err("节点拒绝诊断请求");
+                                }
+                                serde_json::to_string_pretty(&v).map_err(|_| "诊断数据格式错误")
+                            }),
                         ),
                         _ => {
                             if matches!(cmd, Command::Refresh) {

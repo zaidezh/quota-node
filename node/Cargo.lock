@@ -1023,6 +1023,7 @@ dependencies = [
  "futures-util",
  "notify",
  "percent-encoding",
+ "quota-observe",
  "rand 0.8.8",
  "reqwest",
  "rustls",
@@ -1034,6 +1035,16 @@ dependencies = [
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "quota-observe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

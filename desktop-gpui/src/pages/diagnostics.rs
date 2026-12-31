@@ -7,6 +7,75 @@ fn display(v: &Value) -> String {
     }
 }
 impl QuotaGpuiApp {
+    fn support_controls(&self, cx: &Context<Self>) -> Div {
+        let panel = &self.diagnostics;
+        let seconds = crate::observe::remaining();
+        let record = if panel.recording_pending {
+            "正在同步录制状态…".into()
+        } else if seconds > 0 {
+            format!("停止录制 (剩余 {seconds}s)")
+        } else {
+            "录制 5 分钟排障信息".into()
+        };
+        let status = panel.status.as_ref().map_or_else(|| "正在读取诊断状态…".into(), |s| {
+            let state = s.error.unwrap_or("节点在线");
+            let source = if s.error.is_some() { "本地" } else { "" };
+            format!("{state}   ·   {source}近 24 小时    严重卡顿 {}    事故 {}    错误 {}    异常退出 {}",
+                s.stalls, s.incidents, s.errors, s.crashes)
+        });
+        card("问题排查与性能诊断")
+            .flex_none()
+            .p(px(10.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_color(rgb(MUTED))
+                    .child(status),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(self.button(
+                        433,
+                        if panel.exporting {
+                            "正在导出…"
+                        } else {
+                            "导出脱敏诊断包 (.zip)"
+                        },
+                        true,
+                        Choice::ExportZip,
+                        cx,
+                    ))
+                    .child(self.button(434, record, seconds > 0, Choice::RecordDiagnostics, cx))
+                    .child(self.button(435, "打开日志目录", false, Choice::OpenLogs, cx)),
+            )
+            .when_some(panel.file.as_ref(), |d, file| {
+                let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                let source = if file.offline {
+                    "离线导出"
+                } else {
+                    "已导出"
+                };
+                d.child(
+                    row()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{source} · {name}")),
+                        )
+                        .child(format!("{:.1} KiB", file.size_bytes as f64 / 1024.))
+                        .child(self.button(436, "打开所在目录", false, Choice::OpenZip, cx)),
+                )
+            })
+            .when(!panel.message.is_empty(), |d| {
+                d.child(panel.message.clone())
+            })
+    }
+
     pub(super) fn diagnostics(&self, t: &Telemetry, cx: &Context<Self>) -> Div {
         let blank = ipc::ProcessTelemetry::default();
         let p = t.process.as_ref().unwrap_or(&blank);
@@ -141,10 +210,10 @@ impl QuotaGpuiApp {
                             )
                     })),
             );
-        let bundle = card("脱敏诊断包")
+        let bundle = card("高级 · 脱敏 JSON")
             .child(
                 row()
-                    .child(self.button(431, "抓取脱敏诊断包", false, Choice::Fetch, cx))
+                    .child(self.button(431, "抓取脱敏 JSON", false, Choice::Fetch, cx))
                     .child(self.button(432, "复制到剪贴板", false, Choice::Copy, cx)),
             )
             .child(
@@ -156,26 +225,37 @@ impl QuotaGpuiApp {
                     .font_family(MONO)
                     .child(self.bundle.clone()),
             );
-        col()
+        let body = col()
+            .min_h(px(590.))
+            .h_full()
             .text_size(px(11.))
+            .child(self.support_controls(cx))
             .flex_1()
             .child(
                 row()
                     .text_size(px(10.5))
                     .items_stretch()
-                    .child(process)
-                    .child(routes)
-                    .child(guard)
-                    .child(lab),
+                    .flex_wrap()
+                    .child(process.min_w(px(156.)))
+                    .child(routes.min_w(px(185.)))
+                    .child(guard.min_w(px(156.)))
+                    .child(lab.min_w(px(182.))),
             )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .gap(px(10.))
-                    .min_h_0()
+                    .min_h(px(155.))
                     .child(events)
                     .child(bundle),
-            )
+            );
+        div().flex_1().min_h_0().child(
+            div()
+                .id("diagnostics-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(body),
+        )
     }
 }

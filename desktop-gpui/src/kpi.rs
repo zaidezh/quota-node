@@ -1,3 +1,4 @@
+use crate::layout_plan::{CORE, Capacity};
 use crate::{
     ipc::{Live, Pool},
     paint::*,
@@ -135,54 +136,194 @@ fn line(height: f32) -> Div {
         .h(px(height))
         .line_height(px(height))
 }
+
 pub struct CardLayout {
-    pub height: f32,
+    pub capacity: Capacity,
     pub horizontal: bool,
     pub density: Density,
 }
 
-#[derive(Debug, PartialEq)]
-enum Tier {
-    Standard,
-    Dense,
-    Compact,
-    Mini,
+fn metric(p: &Pool, cr: bool, show_equiv: bool, now: f64) -> String {
+    if cr {
+        return p
+            .credits_equiv_pct
+            .filter(|_| show_equiv)
+            .map(|v| format!("≈ {v:.1}%"))
+            .unwrap_or_default();
+    }
+    let mut label = p
+        .server_rem_int
+        .map(|v| format!("表显 {v:.0}%{}", age(now, p.last_anchor_ts)))
+        .unwrap_or_default();
+    if let Some(v) = p.window_5h_pct {
+        if !label.is_empty() {
+            label.push_str("  ");
+        }
+        label.push_str(&format!("5h {v:.0}%"));
+    }
+    label
+}
+fn notice(live: &Live, i: usize) -> Option<String> {
+    live.reset_radar
+        .active_windows
+        .iter()
+        .find(|n| n.matches_pool(i) && n.window().is_some())
+        .map(|n| n.window_details())
+}
+fn stamp(t: f64) -> String {
+    chrono::DateTime::from_timestamp(t as i64, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%m/%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+fn cycle(f: crate::forecast::Lane, now: f64) -> Option<(String, f64)> {
+    let end = f.reset?;
+    let start = end - crate::chart_canvas::WEEK;
+    if !(start..end).contains(&now) {
+        return None;
+    }
+    Some((
+        format!("{} → {}", stamp(start), stamp(end)),
+        (now - start) / crate::chart_canvas::WEEK,
+    ))
+}
+fn projection(p: crate::forecast::Projection, cr: bool) -> (String, String) {
+    let rate = match p.rate {
+        None => "—".into(),
+        Some(v) if cr => credit_summary(v),
+        Some(v) => format!("{v:.2}%/h"),
+    };
+    let eta = match (p.rate, p.eta) {
+        (Some(0.), _) => "∞".into(),
+        (_, Some(h)) if h <= 0. => "已耗尽".into(),
+        (_, Some(h)) => duration(Some(h)),
+        _ => "—".into(),
+    };
+    (rate, eta)
 }
 
-impl CardLayout {
-    fn tier(&self) -> Tier {
-        if self.height < 120. {
-            Tier::Mini
-        } else if self.height < 150. || self.density == Density::Compact {
-            Tier::Compact
-        } else if self.height < 188. || self.horizontal {
-            Tier::Dense
-        } else {
-            Tier::Standard
+#[derive(Default)]
+struct Models<'a> {
+    calls: usize,
+    families: Vec<(&'a str, usize, f64)>,
+    total: f64,
+    cloud: bool,
+}
+impl<'a> Models<'a> {
+    fn new(h: &'a crate::ipc::History, i: usize, (a, b): (f64, f64)) -> Self {
+        let idx = h.totals();
+        let mut families: Vec<_> = idx.seconds[i]
+            .iter()
+            .filter_map(|(name, t)| {
+                let (calls, seconds) = t.range(a, b, true);
+                (calls > 0).then_some((name.as_str(), calls, seconds))
+            })
+            .collect();
+        families.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(b.0)));
+        Self {
+            calls: idx.known[i].range(a, b, true).0,
+            total: families.iter().map(|f| f.2).sum(),
+            families,
+            cloud: idx.unlinked[i].range(a, b, true).1 > 0.,
         }
     }
-}
-
-#[core::prelude::v1::test]
-fn responsive_card_tiers() {
-    let mut layout = CardLayout {
-        height: 194.,
-        horizontal: false,
-        density: Density::Normal,
-    };
-    for (h, tier) in [
-        (188., Tier::Standard),
-        (150., Tier::Dense),
-        (121., Tier::Compact),
-        (106., Tier::Mini),
-    ] {
-        layout.height = h;
-        assert_eq!(layout.tier(), tier);
-        assert!(layout.density == Density::Normal);
+    fn other(&self) -> Option<(usize, f64)> {
+        let tail = self.families.get(3..)?;
+        (!tail.is_empty()).then(|| (tail.len(), tail.iter().map(|f| f.2).sum()))
     }
-    layout.height = 227.;
-    layout.density = Density::Compact;
-    assert_eq!(layout.tier(), Tier::Compact);
+    fn summary(&self) -> String {
+        let mut label = format!("{}次", self.calls);
+        for (name, n, _) in &self.families {
+            label.push_str(&format!("  {name} {n}"));
+        }
+        if self.cloud {
+            label.push_str("  未关联云端消耗");
+        }
+        label
+    }
+}
+fn text_cell(s: impl Into<SharedString>) -> Div {
+    div().min_w_0().truncate().child(s.into())
+}
+fn meter(label: &str, f: f64, c: u32, width: f32) -> Div {
+    line(18.)
+        .child(text_cell(label.to_owned()).flex_1().text_color(rgb(VALUE)))
+        .child(
+            div()
+                .flex_none()
+                .w(px(width))
+                .h(px(3.))
+                .bg(rgb(LINE))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(f.clamp(0., 1.) as f32))
+                        .bg(rgb(c)),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(MONO)
+                .w(px(34.))
+                .text_right()
+                .child(format!("{:.0}%", f * 100.)),
+        )
+}
+fn model_rows(
+    mut card: Stateful<Div>,
+    models: &Models,
+    expanded: bool,
+    accent: u32,
+) -> Stateful<Div> {
+    let mut legend = line(18.).gap(px(4.)).text_size(px(10.)).overflow_hidden();
+    if expanded {
+        legend = legend.child("模型耗时").child(div().flex_1());
+    }
+    legend = legend.child(
+        div()
+            .flex_none()
+            .text_color(rgb(VALUE))
+            .child(format!("{}次", models.calls)),
+    );
+    if models.cloud {
+        legend = legend.child(div().flex_none().text_color(rgb(0xf472b6)).child("未关联"));
+    }
+    if !expanded {
+        for &(name, _, _) in models.families.iter().take(3) {
+            legend = legend
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(crate::ipc::family_color(name))),
+                )
+                .child(text_cell(name.to_owned()));
+        }
+        if let Some((n, _)) = models.other() {
+            legend = legend.child(div().flex_none().child(format!("+{n}")));
+        }
+        return card.child(legend);
+    }
+    card = card.child(legend);
+    if models.total > 0. {
+        for &(name, _, seconds) in models.families.iter().take(3) {
+            card = card.child(meter(name, seconds / models.total, accent, 54.));
+        }
+        if let Some((n, seconds)) = models.other() {
+            card = card.child(meter(
+                &format!("其他 +{n}"),
+                seconds / models.total,
+                MUTED,
+                54.,
+            ));
+        }
+    }
+    card
 }
 
 pub fn strip(
@@ -192,20 +333,21 @@ pub fn strip(
     lanes: &crate::lanes::LaneWindow,
     scope: Option<(&crate::ipc::History, crate::chart_canvas::Viewport)>,
     reorder: impl Fn(usize) -> Div,
-    pace_button: impl Fn(usize, bool) -> Div,
+    pace_button: impl Fn(usize) -> Div,
     online: bool,
     alerts: &crate::settings_store::QuotaAlerts,
     forecast: [Option<String>; 3],
 ) -> Div {
-    let tier = layout.tier();
-    let (lh, hero_h, font) = match tier {
-        Tier::Standard => (17., 32., 27.),
-        Tier::Dense => (14., 25., 22.),
-        Tier::Compact => (14., 21., 18.),
-        Tier::Mini => (15., 21., 17.),
+    let level = if layout.density == Density::Compact {
+        layout.capacity.level.min(2)
+    } else {
+        layout.capacity.level
     };
-    let detailed = matches!(tier, Tier::Standard | Tier::Dense);
+    let spacious = level == 8;
+    let [heading_h, hero_h, burn_h, eta_h, reset_h] = CORE;
+    let (hero_h, font) = if spacious { (34., 28.) } else { (hero_h, 22.) };
     let now = chrono::Local::now().timestamp_millis() as f64 / 1000.;
+    let domains = scope.map(|(h, v)| (h, v.domains(h)));
     let mut row = div().flex().flex_col().gap(px(crate::lanes::GAP));
     let pools = [&live.codex, &live.gemini, &live.claude_agy];
     for (slot, id, source) in lanes.slots() {
@@ -218,11 +360,11 @@ pub fn strip(
                     .flex_col()
                     .justify_center()
                     .bg(rgb(PANEL))
-                    .px(px(10.))
+                    .px(px(crate::layout_plan::INSET))
                     .child(
-                        line(18.)
+                        line(heading_h)
                             .justify_between()
-                            .child(id.0.clone())
+                            .child(text_cell(id.0.clone()))
                             .child(reorder(slot)),
                     )
                     .child("暂无数据"),
@@ -252,11 +394,15 @@ pub fn strip(
         let prediction = crate::forecast::Lane::new(p, cr, seconds, live.t.unwrap_or(now));
         let eta = prediction.and_then(|f| f.window.eta);
         let runway = eta;
-        let reset = p.hours_until_reset;
+        let reset = prediction
+            .and_then(|f| f.reset)
+            .map(|t| (t - live.t.unwrap_or(now)) / 3600.)
+            .or(p.hours_until_reset);
         let danger = empty || prediction.is_some_and(|f| f.window.before == Some(true));
         let ratio = prediction.and_then(|f| f.window.ratio);
-        let active = p.active_count.unwrap_or_else(|| live.active_count(i))
-            + p.peer_active_count.unwrap_or_default();
+        let local = p.active_count.unwrap_or_else(|| live.active_count(i));
+        let peer = p.peer_active_count.unwrap_or_default();
+        let active = local.saturating_add(peer);
         let (burn, burning) = burn(
             rate.unwrap_or_default(),
             cr,
@@ -275,6 +421,7 @@ pub fn strip(
         };
         let hero = match remaining {
             None => if cr { "--" } else { "--.--" }.into(),
+            Some(n) if cr && n >= 1_000_000. => format!("{:.2}M", n / 1_000_000.),
             Some(n) if cr && n >= 100. => n.round().to_string(),
             Some(n) if cr && n >= 10. => format!("{:.1}", (n * 10.).round() / 10.),
             Some(n) => format!(
@@ -337,85 +484,20 @@ pub fn strip(
             })
             .collect::<Vec<_>>()
             .join("     ");
-        let metric = if cr {
-            p.credits_equiv_pct
-                .filter(|_| alerts.show_credits_equiv_pct)
-                .map(|v| format!("≈ {v:.1}%"))
-        } else if i == 0 {
-            p.server_rem_int
-                .map(|v| format!("表显 {v:.0}%{}", age(now, p.last_anchor_ts)))
-        } else {
-            p.window_5h_pct.map(|v| format!("5h {v:.0}%"))
-        }
-        .unwrap_or_default();
+        let metric = metric(p, cr, alerts.show_credits_equiv_pct, now);
         let countdown = if online {
             format!("◷ 重置 {}", duration(reset))
         } else {
             "离线缓存".into()
         };
-        // Query the same indexed event ranges as Buckets without rebuilding bars.
-        let mut legend = line(14.).gap(px(4.)).text_size(px(10.)).overflow_hidden();
-        let mut summary = String::new();
-        let mut cycle = None;
-        if let Some((history, v)) = scope {
-            let (a, b) = v.domains(history)[i];
-            let idx = history.totals();
-            let calls = idx.known[i].range(a, b, true).0;
-            let mut families: Vec<_> = idx.seconds[i]
-                .iter()
-                .filter_map(|(name, totals)| {
-                    let n = totals.range(a, b, true).0;
-                    (n > 0).then_some((std::cmp::Reverse(n), name.as_str()))
-                })
-                .collect();
-            families.sort_unstable();
-            let cloud = idx.unlinked[i].range(a, b, true).1 > 0.;
-            if cloud {
-                families.insert(0, (std::cmp::Reverse(0), "未关联"));
-            }
-            summary = format!("{calls}次");
-            legend = legend.child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(VALUE))
-                    .child(summary.clone()),
-            );
-            if v.axis.is_reset() {
-                let stamp = |t: f64| {
-                    chrono::DateTime::from_timestamp(t as i64, 0)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%m/%d %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_default()
-                };
-                cycle = Some(format!("{} → {}", stamp(a), stamp(b)));
-            }
-            for (j, (n, name)) in families.iter().enumerate() {
-                summary.push_str(&format!("  {name}"));
-                if n.0 > 0 {
-                    summary.push_str(&format!(" {}", n.0));
-                }
-                if j >= 3 {
-                    continue;
-                }
-                let c = if cloud && j == 0 {
-                    0xf472b6
-                } else {
-                    crate::ipc::family_color(name)
-                };
-                legend = legend
-                    .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(c)))
-                    .child(div().min_w_0().truncate().child((*name).to_owned()));
-            }
-            if families.len() > 3 {
-                legend = legend.child(div().flex_none().child(format!("+{}", families.len() - 3)));
-            }
-        }
+        // The cached KPI section reads prefix sums only, never raw bucket events.
+        let models = domains.map(|(history, domains)| Models::new(history, i, domains[i]));
+        let cycle = prediction.and_then(|f| cycle(f, live.t.unwrap_or(now)));
+        let window = notice(live, i);
         let tip = [
-            cycle.clone().unwrap_or_default(),
-            summary,
+            cycle.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
+            models.as_ref().map(Models::summary).unwrap_or_default(),
+            window.clone().unwrap_or_default(),
             format!(
                 "{}  {tag}  ×{active}  {}",
                 names[i],
@@ -453,7 +535,7 @@ pub fn strip(
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-        let heading = line(lh)
+        let heading = line(heading_h)
             .gap(px(3.))
             .overflow_hidden()
             .child(
@@ -469,22 +551,52 @@ pub fn strip(
                     .min_w_0()
                     .truncate(),
             )
-            .child(div().font_family(MONO).flex_none().child(tag))
-            .when(active > 0, |d| {
-                d.child(pill(format!("×{active}"), 0x172a26, GREEN))
+            .when(active == 0 || forecast[i].is_none(), |d| {
+                d.child(div().font_family(MONO).flex_none().child(tag))
             })
-            .child(div().flex_1())
+            .when(active > 0, |d| {
+                d.child(pill(
+                    if active > 99 {
+                        "×99+".into()
+                    } else {
+                        format!("×{active}")
+                    },
+                    0x172a26,
+                    GREEN,
+                ))
+            })
+            .child(div().flex_1().min_w_0())
             .when_some(forecast[i].as_deref(), |d, v| {
                 let (bg, ink) = if v == crate::taskbar::ForecastBadge::VerifiedLanded.label() {
                     (0x172a26, GREEN)
                 } else {
                     (0x362d20, ACCENT)
                 };
-                d.child(pill(v.to_owned(), bg, ink))
+                d.child(pill(v.to_owned(), bg, ink).max_w(px(78.)).truncate())
             })
             .child(reorder(slot));
-        let card = div()
-            .id(("kpi", i))
+        let mut content_h = if level == layout.capacity.level {
+            layout.capacity.content_h
+        } else {
+            crate::layout_plan::COST[..=level].iter().sum()
+        };
+        if level >= 2 && models.is_none() {
+            content_h -= 18.;
+        }
+        if level >= 6 {
+            let rows = models.as_ref().map_or(0, |m| m.families.len().min(4));
+            content_h -= 18. * (4 - rows) as f32;
+        }
+        if level >= 3 && prediction.is_none() {
+            content_h -= 36.;
+        }
+        if level >= 4 && metric.is_empty() {
+            content_h -= 18.;
+        }
+        if level >= 5 && cycle.is_none() {
+            content_h -= 52.;
+        }
+        let frame = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -492,93 +604,180 @@ pub fn strip(
             .justify_center()
             .text_color(rgb(LABEL))
             .text_size(px(11.))
-            .px(px(10.))
+            .px(px(crate::layout_plan::INSET))
             .bg(rgb(PANEL))
-            .overflow_hidden()
+            .overflow_hidden();
+        // Reserve optional rows below the controls, so a transient alert cannot move a target.
+        let mut card = div()
+            .id(("kpi", i))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h(px(content_h))
             .child(heading)
             .child(
                 line(hero_h)
                     .id(("kpi-detail", i))
                     .tooltip(move |_, cx| cx.new(|_| crate::app::Hint(tip.clone())).into())
                     .font_family(MONO)
-                    .child(strong(hero, TEXT).text_size(px(font)))
+                    .child(
+                        strong(hero.clone(), TEXT)
+                            .text_size(px(font))
+                            .min_w_0()
+                            .truncate(),
+                    )
                     .child(unit)
-                    .child(error)
+                    .child(text_cell(error))
                     .child(div().flex_1())
                     .when(cr, |d| d.child(pill("周池已尽", 0x362d20, ACCENT))),
             )
-            .when(layout.horizontal, |d| {
-                d.child(
-                    div()
-                        .h(px(3.))
-                        .flex_none()
-                        .bg(rgb(CANVAS))
-                        .child(div().h_full().w(relative(progress as f32)).bg(rgb(accent))),
-                )
-            })
             .child(
-                line(lh)
+                line(burn_h)
                     .justify_between()
                     .child(
                         strong(burn, if burning { ACCENT } else { MUTED })
+                            .min_w_0()
+                            .truncate()
                             .font_family(MONO)
                             .text_size(px(12.)),
                     )
-                    .when_some(speed, |d, (label, (bg, ink))| d.child(pill(label, bg, ink))),
-            )
-            .when_some(micro, |d, (label, c)| {
-                d.child(line(lh).text_color(rgb(c)).child(label))
-            })
-            .child(
-                line(lh)
-                    .child("续航")
-                    .child(strong(runway.clone(), if danger { WARM } else { GREEN }))
-                    .child(div().flex_1())
-                    .when_some(
-                        advice.filter(|_| detailed && seconds % 60 == 0 && runway.len() <= 10),
-                        |d, (label, bg, ink)| d.child(pill(label, bg, ink)),
-                    )
-                    .child(pace_button(i, tier == Tier::Mini)),
-            )
-            .when(tier != Tier::Mini, |d| {
-                d.child(
-                    line(lh)
-                        .font_family(MONO)
-                        .text_color(rgb(VALUE))
-                        .child(rates),
-                )
-            })
-            .when(detailed, |d| {
-                d.child(
-                    line(lh)
-                        .justify_between()
-                        .text_color(rgb(VALUE))
-                        .child(metric.clone())
-                        .when(cap, |d| d.child(pill("5h 0% (周池受限)", 0x30241d, WARM))),
-                )
-            })
-            .child(
-                line(lh)
-                    .justify_between()
-                    .text_color(rgb(MUTED))
-                    .child(countdown)
-                    .when(!detailed, |d| {
-                        d.child(if cap {
-                            "5h 0% (周池受限)".into()
-                        } else {
-                            metric
-                        })
+                    .when_some(speed, |d, (label, (bg, ink))| {
+                        d.child(pill(label, bg, ink).max_w(px(98.)).truncate())
                     }),
             )
-            .when(scope.is_some(), |d| {
-                d.child(legend)
-                    .when(detailed && layout.height >= 155., |d| {
-                        d.when_some(cycle, |d, label| {
-                            d.child(line(14.).font_family(MONO).text_size(px(10.)).child(label))
-                        })
+            .child(
+                line(eta_h)
+                    .child("续航")
+                    .child(
+                        strong(runway, if danger { WARM } else { GREEN })
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(div().flex_1())
+                    .child(pace_button(i)),
+            )
+            .child(
+                line(reset_h)
+                    .justify_between()
+                    .when(layout.horizontal, |d| {
+                        d.relative().child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .h(px(2.))
+                                .w(relative(progress as f32))
+                                .bg(rgb(accent)),
+                        )
                     })
-            });
-        row = row.child(card)
+                    .child(text_cell(countdown).text_color(rgb(MUTED)))
+                    .when(cap, |d| d.child(pill("5h 0% (周池受限)", 0x30241d, WARM)))
+                    .when(!cap, |d| {
+                        if let Some((label, c)) = &micro
+                            && level < 7
+                        {
+                            d.child(text_cell(label.clone()).text_color(rgb(*c)))
+                        } else if level < 4 {
+                            d.child(text_cell(metric.clone()).text_color(rgb(VALUE)))
+                        } else {
+                            d
+                        }
+                    }),
+            );
+
+        if level >= 1 {
+            card = card.child(
+                line(18.)
+                    .font_family(MONO)
+                    .text_color(rgb(VALUE))
+                    .child(text_cell(rates)),
+            );
+        }
+        if level >= 3
+            && let Some(f) = prediction
+        {
+            for (label, proj) in [
+                ("━ 窗口", f.window),
+                (
+                    match f.trend.reference {
+                        Some("6h 参考") => "┄ 6h 参考",
+                        Some("1h 参考") => "┄ 1h 参考",
+                        _ => "┄ 趋势",
+                    },
+                    f.trend,
+                ),
+            ] {
+                let (rate, eta) = projection(proj, cr);
+                card = card.child(
+                    line(18.)
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .child(div().flex_none().text_color(rgb(accent)).child(label))
+                        .child(text_cell(rate).font_family(MONO).text_color(rgb(VALUE)))
+                        .child(text_cell(eta).text_color(rgb(if proj.before == Some(true) {
+                            WARM
+                        } else {
+                            VALUE
+                        }))),
+                );
+            }
+        }
+        if level >= 4 && !metric.is_empty() {
+            card = card.child(line(18.).text_color(rgb(VALUE)).child(text_cell(metric)));
+        }
+        if spacious {
+            card = card.child(div().flex_none().h(px(8.)));
+        }
+        if level >= 5
+            && let Some((dates, time)) = cycle
+        {
+            if cr {
+                card = card
+                    .child(
+                        line(18.)
+                            .child(text_cell(format!("余额 {hero} cr")))
+                            .when_some(p.credits_ratio_status.clone(), |d, status| {
+                                d.child(text_cell(status))
+                            }),
+                    )
+                    .child(line(18.).child(text_cell(format!("周池恢复 {}", duration(reset)))));
+            } else {
+                card = card.child(meter("周期已过", time, MUTED, 94.)).child(meter(
+                    "额度消耗",
+                    1. - progress,
+                    accent,
+                    94.,
+                ));
+            }
+            card = card.child(line(16.).font_family(MONO).text_size(px(10.)).child(dates));
+        }
+        if spacious {
+            card = card.child(div().flex_none().h(px(8.)));
+        }
+        if level >= 2
+            && let Some(models) = models
+        {
+            card = model_rows(card, &models, level >= 6, accent);
+        }
+        if level >= 7 {
+            card = card.child(
+                line(18.)
+                    .justify_between()
+                    .child(text_cell(format!("本机 {local} · 联动 {peer}")))
+                    .when_some(micro, |d, (label, c)| {
+                        d.child(text_cell(label).text_color(rgb(c)))
+                    }),
+            );
+            if let Some(label) = window {
+                card = card.child(
+                    line(18.)
+                        .text_color(rgb(ACCENT))
+                        .text_size(px(10.))
+                        .child(text_cell(format!("预告 {label}"))),
+                );
+            }
+        }
+        row = row.child(frame.child(card))
     }
     row
 }
@@ -625,4 +824,108 @@ fn compact_weekly_binding_cap() {
     assert!(weekly_binding_cap(&p));
     p.rem_pct = Some(1.);
     assert!(!weekly_binding_cap(&p));
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::forecast::{Lane, Number};
+    #[core::prelude::v1::test]
+    fn credits_and_short_pool_use_distinct_units() {
+        let p = Pool {
+            credits_mode: Some(true),
+            credits: Some(60.),
+            rem_pct: Some(0.),
+            credits_rate_window: Number::Value(2.),
+            credits_rate_trend: Number::Value(3.),
+            credits_equiv_pct: Some(8.5),
+            window_5h_pct: Some(95.),
+            rate_window: Number::Value(0.),
+            hours_until_reset: Some(84.),
+            ..Default::default()
+        };
+        assert!(credits_mode(&p));
+        let f = Lane::new(&p, true, 300, 100.).unwrap();
+        assert_eq!(
+            projection(f.window, true),
+            ("2.0cr/h".into(), "1天 6小时".into())
+        );
+        assert_eq!(
+            projection(f.trend, true),
+            ("3.0cr/h".into(), "20小时 0分".into())
+        );
+        assert_eq!(metric(&p, true, true, 100.), "≈ 8.5%");
+        assert_eq!(metric(&p, true, false, 100.), "");
+        assert_eq!(metric(&p, false, false, 100.), "5h 95%");
+        assert!(weekly_binding_cap(&p));
+        assert_eq!(cycle(f, 100.).unwrap().1, 0.5);
+        assert!(cycle(f, f.reset.unwrap()).is_none());
+        assert!(cycle(Lane { reset: None, ..f }, 100.).is_none());
+    }
+    #[core::prelude::v1::test]
+    fn timed_families_use_scoped_index_not_request_count() {
+        let history: crate::ipc::History = serde_json::from_str(
+            r#"{"bucket_events":[
+            {"pool":"codex","model":"A","t":1,"dur":2},
+            {"pool":"codex","model":"A","t":2,"dur":1},
+            {"pool":"codex","model":"B","t":1,"dur":8},
+            {"pool":"codex","model":"C","t":1,"dur":8},
+            {"pool":"codex","model":"D","t":2,"dur":20},
+            {"pool":"codex","model":"E","t":2,"dur":1},
+            {"pool":"codex","model":"F","t":3,"dur":100},
+            {"pool":"gemini","model":"G","t":1,"dur":120}
+        ]}"#,
+        )
+        .unwrap();
+        let m = Models::new(&history, 0, (1., 2.));
+        assert_eq!(m.calls, 6);
+        assert_eq!(
+            &m.families[..3],
+            &[("D", 1, 20.), ("B", 1, 8.), ("C", 1, 8.)]
+        );
+        assert_eq!(m.other(), Some((2, 4.)));
+        assert_eq!(m.total, 40.);
+        assert_eq!(Models::new(&history, 0, (3., 3.)).other(), None);
+        assert_eq!(Models::new(&history, 0, (4., 5.)).total, 0.);
+    }
+    #[core::prelude::v1::test]
+    fn active_window_is_pool_specific_and_localized() {
+        let mut live = Live::default();
+        let n = crate::ipc::ResetNoticeView {
+            pool: "gemini".into(),
+            window_start: Some(1000),
+            window_end: Some(4600),
+            confidence: Some(0.947),
+            ..Default::default()
+        };
+        let expected = format!("{} · 95%", n.format_window_local().unwrap());
+        live.reset_radar.active_windows.push(n);
+        assert_eq!(notice(&live, 1), Some(expected));
+        assert_eq!(notice(&live, 0), None);
+    }
+    #[core::prelude::v1::test]
+    fn all_card_layers_fit_with_every_optional_row_present() {
+        // Independent sum of the rendered core, metrics, forecasts, cycle,
+        // legend plus four model rows, concurrency, notice and large type.
+        let mut used = CORE.iter().sum::<f32>();
+        for (level, extra) in [
+            0.,
+            18.,
+            18.,
+            2. * 18.,
+            18.,
+            2. * 18. + 16.,
+            4. * 18.,
+            2. * 18.,
+            8. + 2. * 8.,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            used += extra;
+            let c = Capacity::fit(used + 8.);
+            assert_eq!(c.level, level);
+            assert_eq!(c.content_h, used);
+        }
+    }
 }

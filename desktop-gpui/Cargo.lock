@@ -5018,6 +5018,8 @@ dependencies = [
  "gpui-fps",
  "gpui-kit",
  "gpui_platform_windows",
+ "log",
+ "quota-observe",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -5025,6 +5027,16 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quota-observe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

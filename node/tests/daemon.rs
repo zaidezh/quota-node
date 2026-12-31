@@ -30,6 +30,7 @@ impl Fixture {
             .arg(self.dir.join("node.toml"))
             .env("USERPROFILE", &self.dir)
             .env("HOME", &self.dir)
+            .env("QUOTA_OBSERVE_DIR", self.dir.join("diagnostics"))
             .env("PATH", &self.dir)
             .kill_on_drop(true);
         cmd
@@ -377,4 +378,117 @@ async fn radar_cli_native_ipc() {
     assert_eq!(run(&["clear", "--all"]).await["removed"], 1);
     let out = command(&["set", "--pool", "bad"]).output().await.unwrap();
     assert!(!out.status.success() && out.stdout.is_empty() && !out.stderr.is_empty());
+}
+
+#[tokio::test]
+async fn diagnostics_control_and_export() {
+    let fx = Fixture::new();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let _daemon = fx
+        .command()
+        .arg("--http-bind")
+        .arg(addr.to_string())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for ipc in [true, false] {
+        let call = |name: &str, body: Option<Value>| {
+            let path = format!("/api/node/diagnostics/{name}");
+            let client = &client;
+            let fx = &fx;
+            async move {
+                if ipc {
+                    let mut resp=fx.ipc(json!({"method":if body.is_some(){"POST"}else{"GET"},"path":path,"body":body})).await;
+                    assert_eq!(resp["ok"], true, "{resp}");
+                    resp["data"].take()
+                } else {
+                    let url = format!("http://{addr}{path}");
+                    let request = if let Some(b) = body {
+                        client.post(url).json(&b)
+                    } else {
+                        client.get(url)
+                    };
+                    request.send().await.unwrap().json::<Value>().await.unwrap()
+                }
+            }
+        };
+        let status = call("status", None).await;
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["diag_dir"], json!(fx.dir.join("diagnostics")));
+        for k in [
+            "incidents_24h",
+            "crashes_24h",
+            "errors_24h",
+            "recording_remaining_sec",
+        ] {
+            assert_eq!(status[k], 0)
+        }
+        assert!(
+            status["flight"].is_object()
+                && status["health_summary"].is_object()
+                && status["node_session"].is_string()
+        );
+        assert_eq!(
+            call("record", Some(json!({"duration_sec":500}))).await["recording_remaining_sec"],
+            300
+        );
+        assert_eq!(
+            call("record", Some(json!({"stop":true}))).await["recording_remaining_sec"],
+            0
+        );
+        let dest = fx.dir.join(format!("support-{ipc}.zip"));
+        let reply=call("export",Some(json!({"output_path":dest,"gpui_snapshot":{"nested":[{"psk":"mock-private","email":"Alice@mock.test","fps":60}]}}))).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["path"], json!(dest));
+        assert!(reply["health_summary"].is_object() && reply["redaction_report"].is_object());
+        let bytes = fs::read(dest).unwrap();
+        assert_eq!(reply["size_bytes"], bytes.len());
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("\"node_online\":true")
+                && text.contains("\"fps\":60")
+                && !text.contains("mock-private")
+                && !text.contains("Alice")
+        );
+    }
+}
+#[tokio::test]
+async fn offline_diagnostics() {
+    let fx = Fixture::new();
+    let root = fx.dir.join("diag");
+    let log = root.join("logs");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(
+        log.join("node.jsonl"),
+        json!({"event":"ipc.error","fields":{"secret":"unsafe-value"}}).to_string(),
+    )
+    .unwrap();
+    let dest = fx.dir.join("offline.zip");
+    let out = Command::new(env!("CARGO_BIN_EXE_quota-node"))
+        .args([
+            "diagnostics",
+            "export",
+            "--endpoint",
+            &fx.endpoint,
+            "--output",
+        ])
+        .arg(&dest)
+        .env("QUOTA_OBSERVE_DIR", &root)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["ok"], true);
+    let bytes = fs::read(dest).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("\"node_online\":false")
+            && text.contains("ipc.error")
+            && !text.contains("unsafe-value")
+    )
 }

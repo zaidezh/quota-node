@@ -1,0 +1,23 @@
+name: 缺陷反馈 / Bug report
+description: 报告故障或性能问题 / Report a failure or slowdown
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 发生了什么？ / What happened?
+      description: 请说明版本、操作系统、发生时间和预期结果。 / Include the version, OS, time and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断包（可选） / Redacted diagnostics (optional)
+      description: |
+        在界面选择「导出脱敏诊断包」或运行 `quota-node diagnostics export`，将 .zip 拖到这里。
+        默认不含密钥、本机路径或对话内容。分享前请检查，切勿上传原始配置。
+        Use Export redacted diagnostics or run `quota-node diagnostics export` and attach the .zip here.
+        Keys, local paths and conversations are excluded by default. Review before sharing and never attach raw configuration.

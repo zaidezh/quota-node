@@ -2,10 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const VISIBLE: usize = 3;
-pub const CARD_WIDTH: f32 = 224.;
-pub const GAP: f32 = 4.;
-pub const AXIS: f32 = 20.;
-pub const DOCK: f32 = AXIS + crate::knurled_fader::HEIGHT;
+pub use crate::layout_plan::{AXIS, CARD_WIDTH, DOCK, GAP, row_height};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -69,10 +66,6 @@ impl LaneWindow {
         let offset = self.offset.clamp((to + 1).saturating_sub(VISIBLE), to);
         Some((order, offset))
     }
-}
-
-pub fn row_height(height: f32, count: usize) -> f32 {
-    ((height - GAP * count.saturating_sub(1) as f32) / count.max(1) as f32).max(0.)
 }
 
 #[cfg(test)]

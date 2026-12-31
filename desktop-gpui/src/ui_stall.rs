@@ -33,6 +33,7 @@ pub enum Stage {
     Paint,
     IpcApply,
     Layout,
+    Taskbar,
 }
 #[derive(Clone, Debug)]
 pub struct StallRecord {
@@ -72,8 +73,10 @@ impl Watch {
     }
     fn begin(&self, stage: Stage, now: u64) -> StageGuard<'_> {
         let packed = (now << 8) | stage as u64;
-        self.active.store(packed, Relaxed);
+        let previous = self.active.swap(packed, Relaxed);
         StageGuard {
+            previous,
+            stage: crate::observe::stage(stage as u8),
             watch: self,
             packed,
         }
@@ -100,6 +103,7 @@ impl Watch {
                     2 => "Paint",
                     3 => "IpcApply",
                     4 => "Layout",
+                    5 => "Taskbar",
                     _ => "Idle",
                 },
                 duration_ms: elapsed,
@@ -115,14 +119,37 @@ impl Watch {
     }
 }
 static WATCH: Watch = Watch::new();
+static FINISHED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn report(last: &mut (u64, u64), packed: u64, now: u64, finished: bool) {
+    let elapsed = now.saturating_sub(packed >> 8);
+    if elapsed > 100 && (last.0 != packed || (last.1 <= 500 && elapsed > 500)) {
+        crate::observe::stall(packed as u8, elapsed, last.0 != packed);
+        *last = (packed, elapsed);
+    }
+    WATCH.sample(packed, now, finished);
+}
 pub struct StageGuard<'a> {
+    previous: u64,
+    stage: u8,
     watch: &'a Watch,
     packed: u64,
 }
 impl Drop for StageGuard<'_> {
     fn drop(&mut self) {
-        self.watch.active.store(0, Relaxed);
-        self.watch.sample(self.packed, awake_ms(), true);
+        self.watch.active.store(self.previous, Relaxed);
+        crate::observe::stage(self.stage);
+        let now = awake_ms();
+        if std::ptr::eq(self.watch, &WATCH) {
+            let elapsed = now.saturating_sub(self.packed >> 8);
+            if elapsed > 100 {
+                // At most one completed stall per stage per watchdog tick.
+                FINISHED[self.packed as u8 as usize]
+                    .store((self.packed >> 8 << 24) | elapsed.min(0xffffff), Relaxed);
+            }
+        } else {
+            self.watch.sample(self.packed, now, true);
+        }
     }
 }
 #[inline]
@@ -144,11 +171,26 @@ pub fn configure(ms: u64) {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
             }
+            let mut worker = crate::observe::FrameWorker::default();
+            let mut last = [(0, 0); 6];
             loop {
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(50));
+                worker.drain();
+                for (stage, slot) in FINISHED.iter().enumerate() {
+                    let done = slot.swap(0, Relaxed);
+                    if done != 0 {
+                        let start = done >> 24;
+                        report(
+                            &mut last[stage],
+                            (start << 8) | stage as u64,
+                            start + (done & 0xffffff),
+                            true,
+                        );
+                    }
+                }
                 let packed = WATCH.active.load(Relaxed);
                 if packed != 0 {
-                    WATCH.sample(packed, awake_ms(), false);
+                    report(&mut last[packed as u8 as usize], packed, awake_ms(), false);
                 }
             }
         });

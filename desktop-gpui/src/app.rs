@@ -26,6 +26,7 @@ use crate::chart_canvas::{
     AxisMode, BucketDensity, BucketOptions, choose_bucket_sec, fmt_bucket_label,
 };
 use crate::{chart_canvas::Viewport, ipc::Command};
+use ipc::diagnostics::{Action as DiagnosticAction, Reply as DiagnosticReply};
 use chart_surface::Change;
 use pages::settings::{Field, Inputs};
 use serde_json::{Value, json};
@@ -43,12 +44,11 @@ use std::{
     time::Instant,
 };
 
-const TITLE_HEIGHT: f32 = 36.;
+use crate::layout_plan::{
+    self, BANNER_HEIGHT, DrawerMode, LayoutInput, LayoutPlan, STATUS_HEIGHT, TITLE_HEIGHT,
+};
 const TOOLBAR_HEIGHT: f32 = 36.;
-const STATUS_HEIGHT: f32 = 24.;
 const BODY_PAD: f32 = 6.;
-const BANNER_HEIGHT: f32 = 44.;
-const DRAWER_HEIGHT: f32 = 132.;
 
 pub(crate) struct Hint(pub String);
 impl Render for Hint {
@@ -140,6 +140,10 @@ enum Choice {
     Refresh,
     Pause,
     Fetch,
+    ExportZip,
+    RecordDiagnostics,
+    OpenLogs,
+    OpenZip,
     Copy,
     Eco,
     Claude,
@@ -153,6 +157,43 @@ enum Choice {
     Probe,
     Replay,
     BenchLoop,
+}
+
+#[derive(Default)]
+struct DiagnosticsPanel {
+    polling: bool,
+    refreshed: Option<Instant>,
+    exporting: bool,
+    recording_pending: bool,
+    status: Option<ipc::diagnostics::Status>,
+    file: Option<ipc::diagnostics::Export>,
+    message: String,
+}
+impl DiagnosticsPanel {
+    fn apply(&mut self, reply: DiagnosticReply) {
+        match reply {
+            DiagnosticReply::Status(status) => {
+                self.polling = false;
+                self.refreshed = Some(Instant::now());
+                self.status = Some(status);
+            }
+            DiagnosticReply::Recorded(result) => {
+                self.recording_pending = false;
+                if let Err(reason) = result {
+                    self.message = format!("录制设置失败 · {reason}");
+                }
+            }
+            DiagnosticReply::Exported(result) => {
+                self.exporting = false;
+                match result {
+                    Ok(file) => self.file = Some(file),
+                    Err(reason) => self.message = format!("导出失败 · {reason}"),
+                }
+            }
+            DiagnosticReply::Opened(false) => self.message = "目录不存在或无法安全打开".into(),
+            DiagnosticReply::Opened(true) => {}
+        }
+    }
 }
 
 pub struct QuotaGpuiApp {
@@ -180,6 +221,7 @@ pub struct QuotaGpuiApp {
     menu: Option<Menu>,
     pending_pace: Option<crate::forecast::PendingWindow>,
     rail: bars::Rail,
+    plan: LayoutPlan,
     lanes: LaneWindow,
     show_anomalies: bool,
     last_chart: QuotaView,
@@ -204,6 +246,7 @@ pub struct QuotaGpuiApp {
     events: Vec<Value>,
     events_error: bool,
     bundle: String,
+    diagnostics: DiagnosticsPanel,
     notice: &'static str,
     anomalies: Vec<(f64, String)>,
     mode: Mode,
@@ -423,6 +466,7 @@ impl QuotaGpuiApp {
                         app.sections[5].update(cx, |_, cx| cx.notify());
                     }
                 }
+                Change::AxisWidth => cx.notify(),
                 Change::Settled => app.sections[1].update(cx, |_, cx| cx.notify()),
                 Change::Focus(a, b) => {
                     app.focus_range(a, b, cx);
@@ -431,6 +475,7 @@ impl QuotaGpuiApp {
         )
         .detach();
         cx.spawn(async move |this, cx| {
+            let mut last_remaining = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
@@ -458,6 +503,16 @@ impl QuotaGpuiApp {
                             app.anomalies.clear();
                             app.surface
                                 .update(cx, |s, _| s.configure(app, Choice::Full, true));
+                        }
+                        if app.visible && app.page == Page::Diagnostics {
+                            if app.diagnostics.refreshed.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+                                app.refresh_diagnostics();
+                            }
+                            let remaining = crate::observe::remaining();
+                            if remaining != last_remaining {
+                                last_remaining = remaining;
+                                app.sections[8].update(cx, |_, cx| cx.notify());
+                            }
                         }
                         if app.visible && app.page == Page::Diagnostics && !app.paused {
                             let _ = app.control.send(Command::PollEvents {
@@ -568,6 +623,7 @@ impl QuotaGpuiApp {
             menu: None,
             pending_pace: None,
             rail: Default::default(),
+            plan: LayoutPlan::default(),
             lanes: LaneWindow::default(),
             show_anomalies: false,
             last_chart: QuotaView::Buckets,
@@ -586,6 +642,7 @@ impl QuotaGpuiApp {
             events: vec![],
             events_error: false,
             bundle: String::new(),
+            diagnostics: DiagnosticsPanel::default(),
             notice: "",
             anomalies: Vec::new(),
             mode: Mode::Fluid,
@@ -712,7 +769,17 @@ impl QuotaGpuiApp {
         }
     }
 
+    fn refresh_diagnostics(&mut self) {
+        if !self.diagnostics.polling && !self.diagnostics.exporting {
+            self.diagnostics.polling = self
+                .control
+                .send(Command::Diagnostics(DiagnosticAction::Status))
+                .is_ok();
+        }
+    }
+
     fn publish_shell(&mut self) {
+        let _stage = ui_stall::enter(ui_stall::Stage::Taskbar);
         let snapshot = self.taskbar_snapshot();
         if let Some(shell) = &mut self.shell {
             shell.push_snapshot(snapshot);
@@ -1032,8 +1099,9 @@ impl QuotaGpuiApp {
                     self.events.drain(..self.events.len().saturating_sub(240));
                 }
             }
+            Update::Diagnostics(reply) => self.diagnostics.apply(reply),
             Update::Bundle(bundle) => {
-                self.bundle = bundle.unwrap_or_else(|| "需要 v0.9 后端支持".into())
+                self.bundle = bundle.unwrap_or_else(|reason| format!("抓取失败 · {reason}"))
             }
             Update::Telemetry(t) => {
                 if let (Some(old), Some(new)) = (
@@ -1077,6 +1145,10 @@ impl QuotaGpuiApp {
         let node = self.telemetry.as_ref().map(|t| &t.node);
         let mut command = None;
         if let Choice::Menu(menu) = choice {
+            if self.menu == Some(Menu::Pace) {
+                self.inputs.reset(Field::Pace);
+                self.composition.clear();
+            }
             self.menu = (self.menu != Some(menu)).then_some(menu);
             cx.notify();
             return;
@@ -1093,6 +1165,7 @@ impl QuotaGpuiApp {
         match choice {
             Choice::Page(p) => {
                 if p == Page::Diagnostics && self.page != p {
+                    self.refresh_diagnostics();
                     let _ = self.control.send(Command::PollEvents {
                         since_seq: self.events.last().and_then(|v| v["seq"].as_u64()),
                     });
@@ -1226,6 +1299,39 @@ impl QuotaGpuiApp {
                 }
             }
             Choice::Fetch => command = Some(Command::FetchDiagnostics),
+            Choice::ExportZip | Choice::RecordDiagnostics | Choice::OpenLogs | Choice::OpenZip => {
+                let panel = &mut self.diagnostics;
+                let action = match choice {
+                    Choice::ExportZip if !panel.exporting => {
+                        panel.exporting = true;
+                        panel.file = None;
+                        let mode = if self.prefs.performance.reduce_motion && self.mode.animated() {
+                            Mode::Eco
+                        } else {
+                            self.mode
+                        };
+                        DiagnosticAction::Export(mode, self.rtt.is_some())
+                    }
+                    Choice::RecordDiagnostics if !panel.recording_pending => {
+                        panel.recording_pending = true;
+                        DiagnosticAction::Record(crate::observe::remaining() > 0)
+                    }
+                    Choice::OpenLogs => DiagnosticAction::Open(None),
+                    Choice::OpenZip => {
+                        let Some(file) = &panel.file else { return };
+                        DiagnosticAction::Open(Some(file.path.clone()))
+                    }
+                    _ => return,
+                };
+                panel.message.clear();
+                if self.control.send(Command::Diagnostics(action)).is_err() {
+                    panel.message = "诊断服务不可用".into();
+                    panel.exporting = false;
+                    panel.recording_pending = false;
+                }
+                cx.notify();
+                return;
+            }
             Choice::Refresh => command = Some(Command::Refresh),
             Choice::Peer(m) => command = Some(Command::SetPeerMode(m.to_string())),
             Choice::Eco => {
@@ -1356,25 +1462,23 @@ impl QuotaGpuiApp {
         self.page == Page::Quota && !self.live.reset_radar.active_notices.is_empty()
     }
 
-    fn dock_drawer(&self, height: f32) -> bool {
-        self.drawer() && height - if self.banner() { BANNER_HEIGHT } else { 0. } >= 760.
-    }
-
-    fn card_layout(&self, window: &Window) -> kpi::CardLayout {
-        let height = f32::from(window.viewport_size().height);
-        let chart = self.mode != Mode::Off;
-        let available = workspace_height(height)
-            - if chart { DOCK + GAP } else { 0. }
-            - if self.banner() { BANNER_HEIGHT } else { 0. }
-            - if self.dock_drawer(height) {
-                DRAWER_HEIGHT
-            } else {
-                0.
-            };
-        kpi::CardLayout {
-            height: lanes::row_height(available, self.lanes.visible().len()),
-            horizontal: !chart || self.view != QuotaView::Buckets,
-            density: self.density,
+    fn layout_input(&self, window: &Window, wide_axis: bool) -> LayoutInput {
+        let size = window.viewport_size();
+        LayoutInput {
+            width: size.width.into(),
+            height: size.height.into(),
+            collapsed: self.rail.collapsed,
+            animated_nav: Some(self.rail.width),
+            hud: self.dev_hud && self.page == Page::Quota,
+            banner: self.banner(),
+            drawer: self.drawer(),
+            wide_axis,
+            count: self.lanes.visible().len(),
+            pager: self.lanes.order.len() > lanes::VISIBLE,
+            popup: self.menu == Some(Menu::Pace),
+            hidden: !self.cards_visible(),
+            chart_off: self.mode == Mode::Off,
+            overlay: self.page == Page::Quota && self.view == QuotaView::Overlay,
         }
     }
 
@@ -1391,8 +1495,10 @@ impl QuotaGpuiApp {
                 div()
                     .id(("reorder", slot * 2 + usize::from(up)))
                     .hint(&self.hints, if up { "上移泳道" } else { "下移泳道" })
-                    .w(px(17.))
-                    .h(px(16.))
+                    .w(px(layout_plan::REORDER))
+                    .h(px(layout_plan::REORDER))
+                    .line_height(px(layout_plan::REORDER))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1425,6 +1531,7 @@ impl QuotaGpuiApp {
         let cards = self.cards_visible();
         let buckets = self.view == QuotaView::Buckets;
         let count = self.lanes.visible().len();
+        let plan = self.plan;
         let dock = || self.sections[2].clone().cached(row_style(DOCK));
         let mut row = div()
             .relative()
@@ -1442,7 +1549,7 @@ impl QuotaGpuiApp {
                     move |bounds, _, window, cx| {
                         let r: Rect = bounds.into();
                         let mut p = Painter { window, cx };
-                        let h = lanes::row_height(r.h - DOCK - GAP, count);
+                        let h = plan.lane_h;
                         for i in 1..=count {
                             let width = if i == count || buckets {
                                 r.w
@@ -1471,7 +1578,7 @@ impl QuotaGpuiApp {
             row = row.child(
                 div()
                     .flex_none()
-                    .w(px(CARD_WIDTH))
+                    .w(px(plan.card_w))
                     .flex()
                     .flex_col()
                     .h_full()
@@ -1481,7 +1588,8 @@ impl QuotaGpuiApp {
                             .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
                     )
                     .when(active, |d| {
-                        d.child(div().flex_none().h(px(GAP))).child(dock())
+                        d.child(div().flex_none().h(px(GAP + plan.local_gap())))
+                            .child(dock())
                     }),
             );
         }
@@ -1520,15 +1628,17 @@ impl QuotaGpuiApp {
     }
 }
 
-fn workspace_height(height: f32) -> f32 {
-    height - TITLE_HEIGHT - STATUS_HEIGHT
-}
 #[core::prelude::v1::test]
 fn flush_quota_workspace() {
     for (height, row) in [(760., 604. / 3.), (860., 704. / 3.), (540., 128.)] {
-        let body = workspace_height(height);
-        assert_eq!(body, height - 60.);
-        assert_eq!(lanes::row_height(body - DOCK - GAP, 3), row);
+        let plan = LayoutInput {
+            width: layout_plan::MIN_W,
+            height,
+            count: 3,
+            ..Default::default()
+        }
+        .plan();
+        assert_eq!(plan.lane_h, row);
     }
 }
 
@@ -1570,12 +1680,16 @@ impl Render for Section {
                     SectionKind::Kpi => kpi::strip(
                         &app.live,
                         &app.names,
-                        app.card_layout(window),
+                        kpi::CardLayout {
+                            capacity: app.plan.card_capacity,
+                            density: app.density,
+                            horizontal: app.mode == Mode::Off || app.view != QuotaView::Buckets,
+                        },
                         &app.lanes,
                         (app.mode != Mode::Off && app.view == QuotaView::Buckets)
                             .then_some((&*app.history, app.viewport)),
                         |slot| app.reorder(slot, cx),
-                        |i, mini| app.pace_button(i, mini, cx),
+                        |i| app.pace_button(i, cx),
                         app.rtt.is_some(),
                         &app.prefs.quota_alerts,
                         std::array::from_fn(|i| app.live.reset_radar.badge_label(i)),
@@ -1598,7 +1712,18 @@ impl Render for QuotaGpuiApp {
         if self.rail.advance(Instant::now()) {
             window.request_animation_frame();
         }
-        let dock = self.dock_drawer(window.viewport_size().height.into());
+        let wide = self.surface.read(cx).wide_axis();
+        let mut plan = self.layout_input(window, wide).plan();
+        if self.page == Page::Diagnostics && self.dev_hud {
+            plan.hud_w = layout_plan::HUD;
+        }
+        if self.page == Page::Quota && self.surface.read(cx).needs_layout(plan) {
+            self.surface.update(cx, |s, cx| {
+                s.set_layout(plan);
+                cx.notify();
+            });
+        }
+        self.plan = plan;
         let mut body = div()
             .relative()
             .flex()
@@ -1626,9 +1751,12 @@ impl Render for QuotaGpuiApp {
         }
         if self.dev_hud && matches!(self.page, Page::Quota | Page::Diagnostics) {
             body = body.child(
-                self.sections[3]
-                    .clone()
-                    .cached(StyleRefinement::default().flex_none().w(px(196.)).h_full()),
+                self.sections[3].clone().cached(
+                    StyleRefinement::default()
+                        .flex_none()
+                        .w(px(plan.hud_w))
+                        .h_full(),
+                ),
             );
         }
         if self.page == Page::Quota
@@ -1731,7 +1859,7 @@ impl Render for QuotaGpuiApp {
                         self.sections[7].clone().cached(
                             StyleRefinement::default()
                                 .flex_none()
-                                .w(window.pixel_snap(px(self.nav_width())))
+                                .w(window.pixel_snap(px(plan.nav_w)))
                                 .h_full(),
                         ),
                     )
@@ -1773,23 +1901,21 @@ impl Render for QuotaGpuiApp {
                                 )
                             })
                             .when(self.drawer(), |d| {
+                                let r = plan.drawer_rect;
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .h(px(DRAWER_HEIGHT))
-                                        .when(!dock, |d| {
+                                        .h(px(r.h))
+                                        .w(px(r.w))
+                                        .when(plan.drawer_mode == DrawerMode::Local, |d| {
                                             d.absolute()
-                                                .bottom(px(DOCK + GAP))
-                                                .left_0()
-                                                .right_0()
+                                                .left(px(r.x - plan.nav_w))
+                                                .top(px(r.y - TITLE_HEIGHT))
                                                 .occlude()
-                                                .bg(rgb(PANEL))
                                         })
-                                        .child(
-                                            self.sections[5]
-                                                .clone()
-                                                .cached(row_style(DRAWER_HEIGHT)),
-                                        ),
+                                        .overflow_hidden()
+                                        .bg(rgb(PANEL))
+                                        .child(self.sections[5].clone().cached(row_style(r.h))),
                                 )
                             }),
                     ),
@@ -1801,6 +1927,10 @@ impl Render for QuotaGpuiApp {
                         .absolute()
                         .inset_0()
                         .top(px(TITLE_HEIGHT))
+                        .when(menu == Menu::Pace, |d| {
+                            d.left(px(plan.nav_w + CARD_WIDTH))
+                                .bottom(px(STATUS_HEIGHT + DOCK + GAP + plan.drawer_rect.h))
+                        })
                         .occlude()
                         .on_mouse_down(
                             MouseButton::Left,

@@ -22,9 +22,16 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: node
+          workspaces: |
+            observe
+            node
       - name: Check formatting
-        run: cargo fmt -- --check
+        run: |
+          cargo fmt --manifest-path ../observe/Cargo.toml -- --check
+          cargo fmt -- --check
+      - name: Run observe unit tests
+        working-directory: observe
+        run: cargo test --locked
       - name: Run unit & integration tests
         run: cargo test --locked
 
@@ -39,7 +46,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: node
+          workspaces: |
+            observe
+            node
+      - name: Run observe unit tests
+        working-directory: observe
+        run: cargo test --locked
       - name: Run unit & integration tests
         run: cargo test --locked
 

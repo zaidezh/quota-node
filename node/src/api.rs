@@ -61,6 +61,16 @@ pub fn build_mesh_ws_router(ctx: ApiCtx) -> Router {
 }
 
 pub fn build_router(ctx: ApiCtx) -> Router {
+    let controls = Router::new()
+        .route("/api/node/diagnostics/status", get(crate::observe::status))
+        .route("/api/node/diagnostics/record", post(crate::observe::record))
+        .route("/api/node/diagnostics/export", post(crate::observe::export))
+        .with_state(ctx.clone());
+    base_router(ctx).merge(controls)
+}
+
+// Never expose local file export on a non-loopback listener.
+pub fn base_router(ctx: ApiCtx) -> Router {
     Router::new()
         // Telemetry & refresh endpoints consumed by the desktop UI
         .route("/live", get(get_live))
@@ -100,10 +110,12 @@ async fn read_snapshot(ctx: &ApiCtx, build: fn(&NodeState, f64) -> Value) -> Val
         match tokio::task::spawn_blocking(move || job.run()).await {
             Ok(Ok(output)) => Some(output),
             Ok(Err(e)) => {
+                crate::observe::warning("node.credits_error");
                 eprintln!("Cannot reconcile Codex credits: {e}");
                 None
             }
             Err(e) => {
+                crate::observe::warning("node.credits_error");
                 eprintln!("Credits ratio worker stopped: {e}");
                 None
             }
@@ -123,6 +135,7 @@ async fn get_live(State(ctx): State<ApiCtx>) -> Json<Value> {
     let start = Instant::now();
     let mut value = read_snapshot(&ctx, NodeState::build_live_json).await;
     value["reset_radar"] = ctx.reset_radar.live();
+    crate::observe::timing(quota_observe::flight::Metric::Live, start);
     ctx.latency.record(Route::Live, start.elapsed());
     Json(value)
 }
@@ -209,6 +222,7 @@ fn history_query(uri: &Uri) -> Result<(f64, bool), &'static str> {
 async fn get_history(State(ctx): State<ApiCtx>, uri: Uri) -> (StatusCode, Json<Value>) {
     let start = Instant::now();
     let result = history_response(&ctx, &uri).await;
+    crate::observe::timing(quota_observe::flight::Metric::History, start);
     ctx.latency.record(Route::History, start.elapsed());
     result
 }
@@ -314,6 +328,7 @@ async fn post_refresh(State(ctx): State<ApiCtx>) -> Json<Value> {
 async fn get_node_telemetry(State(ctx): State<ApiCtx>) -> Json<Value> {
     let start = Instant::now();
     let value = telemetry(&ctx).await;
+    crate::observe::timing(quota_observe::flight::Metric::Telemetry, start);
     ctx.latency.record(Route::Telemetry, start.elapsed());
     Json(value)
 }
@@ -475,6 +490,7 @@ async fn put_node_config(
     let toggled = apply_config(&ctx, &mut g, candidate);
     if let Some(enabled) = patch.eco_qos {
         if let Err(e) = ctx.process.set_eco(enabled) {
+            crate::observe::warning("node.eco_unavailable");
             eprintln!("[quota-node] EcoQoS unavailable: {e}");
             g.event("warning", None, "runtime", "EcoQoS unavailable", json!({}));
         }
@@ -781,6 +797,20 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
             json!({ "ok": true })
         }
         ("GET", "/api/node/telemetry") => get_node_telemetry(State(ctx.clone())).await.0,
+        ("GET", "/api/node/diagnostics/status") => crate::observe::status().await.0,
+        ("POST", "/api/node/diagnostics/record") => {
+            crate::observe::record(Json(req.body.unwrap_or(Value::Null)))
+                .await
+                .0
+        }
+        ("POST", "/api/node/diagnostics/export") => {
+            crate::observe::export(
+                State(ctx.clone()),
+                Json(req.body.unwrap_or_else(|| json!({}))),
+            )
+            .await
+            .0
+        }
         ("GET", "/api/node/diagnostics") => get_diagnostics(State(ctx.clone())).await.0,
         ("GET", s) if s == "/api/node/events" || s.starts_with("/api/node/events?") => {
             match s
@@ -852,7 +882,8 @@ where
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
         out.push('\n');
-        if wr.write_all(out.as_bytes()).await.is_err() {
+        if let Err(e) = wr.write_all(out.as_bytes()).await {
+            crate::observe::ipc_error(&e, false);
             break;
         }
         let _ = wr.flush().await;
@@ -870,6 +901,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
         match opts.create(&endpoint) {
             Ok(s) => Some(s),
             Err(e) => {
+                crate::observe::ipc_error(&e, false);
                 eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
                 None
             }
@@ -881,6 +913,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
             None => match ServerOptions::new().create(&endpoint) {
                 Ok(s) => s,
                 Err(e) => {
+                    crate::observe::ipc_error(&e, true);
                     eprintln!("[quota-node] named pipe bind warning on {endpoint}: {e}");
                     tokio::select! {
                         _ = shutdown.wait_for(|&stop| stop) => break,
@@ -915,6 +948,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(l) => l,
         Err(e) => {
+            crate::observe::ipc_error(&e, false);
             eprintln!("[quota-node] unix socket bind warning on {endpoint}: {e}");
             return;
         }
@@ -922,6 +956,7 @@ pub async fn serve_ipc(ctx: ApiCtx, endpoint: String) {
     let listener = match private_socket(listener, &path) {
         Ok(listener) => listener,
         Err(e) => {
+            crate::observe::ipc_error(&e, false);
             eprintln!("[quota-node] refusing IPC without socket mode 0600: {e}");
             let _ = std::fs::remove_file(&path);
             return;

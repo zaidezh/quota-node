@@ -27,21 +27,16 @@ pub(super) enum Menu {
 const CHART_SPANS: [usize; 3] = [2, 1, 1];
 const GAP_PX: f32 = 3.;
 const PAD_X: f32 = 2.5;
-const PAGER_HEIGHT: f32 = 15.;
+use layout_plan::{PAGER as PAGER_HEIGHT, SLIM, WIDE};
 const TRACK: f32 = (CARD_WIDTH - PAD_X * 2. - GAP_PX * 5.) / 6.;
 fn tile_width(span: usize) -> f32 {
     span as f32 * (TRACK + GAP_PX) - GAP_PX
 }
-fn tile_height(pager: bool) -> f32 {
-    (DOCK - 4. * GAP_PX - if pager { PAGER_HEIGHT + GAP_PX } else { 0. }) / 3.
-}
-const WIDE: f32 = 112.;
-const SLIM: f32 = 48.;
 const STEP: f32 = 1. / 200.;
 pub(super) struct Rail {
-    width: f32,
+    pub(super) width: f32,
     velocity: f32,
-    collapsed: bool,
+    pub(super) collapsed: bool,
     tick: Option<Instant>,
 }
 impl Default for Rail {
@@ -113,7 +108,9 @@ fn sidebar_spring_sleeps_after_settling() {
 fn tiled_dock_budget() {
     for pager in [true, false] {
         assert_eq!(
-            tile_height(pager) * 3. + 4. * GAP_PX + if pager { PAGER_HEIGHT + GAP_PX } else { 0. },
+            layout_plan::tile_height(pager) * 3.
+                + 4. * GAP_PX
+                + if pager { PAGER_HEIGHT + GAP_PX } else { 0. },
             DOCK
         );
     }
@@ -201,10 +198,6 @@ impl QuotaGpuiApp {
             .filter(|s| !s.is_empty())
             .unwrap_or(env!("CARGO_PKG_VERSION"))
     }
-    pub(super) fn nav_width(&self) -> f32 {
-        self.rail.width
-    }
-
     // GPUI 0.3 replays ordinary hitboxes on cached frames, but clears the
     // separate window_control_hitboxes list. Register just the four transparent
     // native targets on every frame, keeping the complete visual row cached.
@@ -357,15 +350,15 @@ impl QuotaGpuiApp {
                 )
                 .pl(px(9.))
                 .overflow_hidden()
-                .when(self.rail.width > 64., |d| {
+                .when(self.plan.nav_w > 64., |d| {
                     d.child(
                         div()
                             .flex_none()
-                            .opacity(((self.rail.width - 64.) / 48.).clamp(0., 1.))
+                            .opacity(((self.plan.nav_w - 64.) / 48.).clamp(0., 1.))
                             .child(label),
                     )
                 })
-                .when(self.rail.width < 100., |d| d.hint(&self.hints, label))
+                .when(self.plan.nav_w < 100., |d| d.hint(&self.hints, label))
                 .on_click(cx.listener(move |app, _, window, cx| app.choose(choice, window, cx)))
         };
         let page = |i: usize, icon| {
@@ -407,7 +400,9 @@ impl QuotaGpuiApp {
                 } else {
                     "\u{e76b}"
                 },
-                if self.rail.collapsed {
+                if self.plan.auto_collapsed_nav {
+                    "固定收起"
+                } else if self.rail.collapsed {
                     "展开导航"
                 } else {
                     "收起导航"
@@ -420,7 +415,7 @@ impl QuotaGpuiApp {
     fn dock(&self, window: &Window, cx: &Context<Self>) -> Div {
         let heat = self.view == QuotaView::Heatmap;
         let pager = self.lanes.order.len() > lanes::VISIBLE;
-        let height = tile_height(pager);
+        let height = self.plan.tile_h;
         let [mode, preset, toggle] = CHART_SPANS;
         let overlay = self.view == QuotaView::Overlay;
         let cell = |id: usize, span, label: &str, on: bool, choice: Choice, tip: &str| {
@@ -702,16 +697,22 @@ impl QuotaGpuiApp {
                 .child(self.button(82, "刷新诊断包", false, Choice::Fetch, cx)),
         }
     }
-    pub(super) fn pace_button(&self, i: usize, mini: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn pace_button(&self, i: usize, cx: &Context<Self>) -> Div {
         let enabled = self.rtt.is_some() && self.pending_pace.is_none();
         let mut label = crate::forecast::label(self.live.pace_window_sec.unwrap_or(300));
         if self.pending_pace.is_some() {
             label.push('…')
-        } else if !mini && enabled {
+        } else if enabled {
             label.push_str(" ▾")
         }
         let tag = div()
             .id(("pace-window", i))
+            .w(px(layout_plan::PACE))
+            .h(px(layout_plan::PACE_HEIGHT))
+            .line_height(px(layout_plan::PACE_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_none()
             .px(px(3.))
             .rounded(px(3.))
@@ -742,11 +743,13 @@ impl QuotaGpuiApp {
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL));
-        if menu == Menu::Pace {
+        if let Some(r) = self.plan.popup_rect.filter(|_| menu == Menu::Pace) {
             return popup
-                .left(px(self.nav_width() + 10.))
-                .top(px(TITLE_HEIGHT + TOOLBAR_HEIGHT + 6.))
-                .w(px(256.))
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .line_height(px(16.))
                 .p(px(12.))
                 .gap(px(8.))
                 .text_size(px(12.))
@@ -775,7 +778,7 @@ impl QuotaGpuiApp {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(196.))
+            .w(px(self.plan.hud_w))
             .overflow_hidden()
             .rounded(px(10.))
             .bg(rgb(PANEL))

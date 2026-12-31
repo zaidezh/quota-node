@@ -585,7 +585,10 @@ impl AppendOnlyStore {
                 }
                 fh.write_all(&self.pending_wal_bytes)?;
                 written += self.pending_wal_bytes.len();
-                fh.sync_data()?;
+                let start = std::time::Instant::now();
+                let synced = fh.sync_data();
+                crate::observe::timing(quota_observe::flight::Metric::WalSync, start);
+                synced?;
                 if need_header {
                     sync_dir(self.wal_path.parent().unwrap())?;
                 }
@@ -1801,6 +1804,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn flush_wal_syncs_only_pending_data() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(1001., PoolCode::Codex, "fixture", 100, 2., 700);
+        assert!(st.store.flush_wal().unwrap() > 0);
+        assert_eq!(st.store.flush_wal().unwrap(), 0);
+        drop(st);
+        assert_eq!(dir.boot().debits.len(), 1);
+    }
     #[test]
     fn post_rename_sync_failure_freezes_ingestion_and_tracks_new_length() {
         let dir = TestDir::new();

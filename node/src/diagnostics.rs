@@ -35,6 +35,8 @@ impl EventRing {
         summary: &str,
         detail: Value,
     ) {
+        let mut detail = detail;
+        quota_observe::redact::Redactor::default().sanitize(&mut detail);
         let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(seq) = log.latest.checked_add(1) else {
             return;
@@ -433,4 +435,19 @@ mod tests {
         assert_eq!(sanitize_path(&"文".repeat(600)).chars().count(), 256);
         assert_eq!(sanitize_text(&"文".repeat(600)).chars().count(), 512);
     }
+}
+
+#[test]
+fn nested_event_details_are_safe() {
+    let ring = EventRing::default();
+    ring.push(
+        "anchor",
+        None,
+        "local",
+        "accepted",
+        json!({"nested":[{"psk":"private-value","note":"Bearer private-value","count":4}]}),
+    );
+    let events = ring.query(None, 10, None, None);
+    assert!(!events.to_string().contains("private-value"));
+    assert_eq!(events["events"][0]["detail"]["nested"][0]["count"], 4);
 }

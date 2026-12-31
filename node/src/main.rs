@@ -4,8 +4,12 @@ mod compaction;
 mod config;
 mod credits_ratio;
 mod diagnostics;
+mod diagnostics_cli;
 mod fitting;
+mod local_cli;
 mod mesh;
+mod observe;
+use quota_observe::flight::Metric;
 mod pace;
 mod probe;
 mod process_telemetry;
@@ -90,15 +94,24 @@ fn reject_listener_aliases_and_unresolvable_binds() {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|s| s == "radar") {
-        if let Err(e) = radar_cli::run(&args[2..]).await {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("radar" | "diagnostics")
+    ) {
+        let result = if args[1] == "radar" {
+            radar_cli::run(&args[2..]).await
+        } else {
+            diagnostics_cli::run(&args[2..]).await
+        };
+        if let Err(e) = result {
             eprintln!("{e}");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
+    observe::init();
     let mut cfg_path = default_config_path();
     let mut stdio_peer_mode = false;
     let mut http_bind_override: Option<String> = None;
@@ -137,7 +150,7 @@ async fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[quota-node] FATAL: {e}");
-            std::process::exit(2);
+            observe::fatal(2);
         }
     };
     if let Some(hb) = http_bind_override {
@@ -150,31 +163,33 @@ async fn main() {
     if stdio_peer_mode {
         if let Err(e) = bridge_stdio(&cfg.ipc_endpoint).await {
             eprintln!("[quota-node] stdio bridge requires a running IPC daemon: {e}");
-            std::process::exit(3);
+            observe::fatal(3);
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
+    observe::set_stage(1);
     cfg.api_bind = cfg.api_bind.trim().to_owned();
     cfg.mesh_ws_bind = cfg.mesh_ws_bind.trim().to_owned();
     let (api_addrs, mesh_addrs) =
         validate_binds(&cfg.api_bind, &cfg.mesh_ws_bind).unwrap_or_else(|e| {
             eprintln!("[quota-node] FATAL: {e}");
-            std::process::exit(2);
+            observe::fatal(2);
         });
     let now_u = now_unix();
     let store = AppendOnlyStore::open(&cfg.data_path(), now_u, true).unwrap_or_else(|e| {
         eprintln!("[quota-node] FATAL: cannot open or lock data directory: {e}");
-        std::process::exit(3);
+        observe::fatal(3);
     });
     let mut node_state = NodeState::new(cfg.clone(), store, now_u);
     if let Err(e) = node_state.recover() {
         eprintln!("[quota-node] FATAL: storage recovery failed: {e}");
-        std::process::exit(4);
+        observe::fatal(4);
     }
 
     let process = Arc::new(process_telemetry::ProcessMonitor::default());
     if cfg.eco_qos {
         if let Err(e) = process.set_eco(true) {
+            observe::warning("node.eco_unavailable");
             eprintln!("[quota-node] EcoQoS unavailable: {e}");
             node_state.event(
                 "warning",
@@ -196,6 +211,10 @@ async fn main() {
 
     let (shutdown_tx, shutdown) = watch::channel(false);
     let mut workers = JoinSet::new();
+    workers.spawn(until_shutdown(
+        shutdown.clone(),
+        observe::monitor(process.clone()),
+    ));
 
     let (radar_refresh_tx, radar_refresh_rx) = mpsc::channel(1);
     workers.spawn(reset_radar::run_reset_radar_loop(
@@ -217,7 +236,10 @@ async fn main() {
             let mut last_save = std::time::Instant::now();
             loop {
                 iv.tick().await;
+                let waiting = std::time::Instant::now();
                 let mut g = st.write().await;
+                let held = std::time::Instant::now();
+                observe::timing(Metric::LockWait, waiting);
                 if g.shutting_down {
                     return;
                 }
@@ -227,12 +249,16 @@ async fn main() {
                 if last_save.elapsed() >= Duration::from_secs(60) {
                     last_save = std::time::Instant::now();
                     if let Err(e) = g.flush_traffic() {
+                        observe::warning("storage.ledger_error");
                         eprintln!("[quota-node] traffic ledger save failed: {e}");
                     }
                 }
-                if let Err(e) = g.store.flush_wal() {
+                let flushed = g.store.flush_wal();
+                drop(g);
+                observe::timing(Metric::LockHold, held);
+                if let Err(e) = flushed {
                     eprintln!("[quota-node] FATAL: persistence stopped: {e}");
-                    std::process::exit(5);
+                    observe::fatal(5);
                 }
             }
         }));
@@ -245,7 +271,7 @@ async fn main() {
 
     if probe_ready.wait_for(|&v| v >= 1).await.is_err() {
         eprintln!("[quota-node] probe startup failed");
-        std::process::exit(6);
+        observe::fatal(6);
     }
 
     workers.spawn(run_mesh_supervisor(
@@ -303,23 +329,35 @@ async fn main() {
                 workers.spawn(serve_http(listener, ws_app, shutdown.clone()));
             }
             Err(e) => {
+                observe::warning("mesh.bind_error");
                 eprintln!("[quota-node] WARN: failed to bind mesh_ws_bind {mesh_ws_bind}: {e}");
             }
         }
     }
 
     if !api_bind.is_empty() {
-        let app = build_router(ctx);
         let listener = tokio::net::TcpListener::bind(api_addrs.as_slice())
             .await
             .unwrap_or_else(|e| panic!("failed to bind {api_bind}: {e}"));
+        let app = if listener
+            .local_addr()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            build_router(ctx)
+        } else {
+            api::base_router(ctx)
+        };
         workers.spawn(serve_http(listener, app, shutdown));
     }
+    observe::set_stage(2);
     let _ = tokio::signal::ctrl_c().await;
+    observe::set_stage(3);
     if let Err(e) = shutdown_and_flush(&shared, shutdown_tx, workers).await {
         eprintln!("[quota-node] FATAL: shutdown failed: {e}");
-        std::process::exit(5);
+        observe::fatal(5);
     }
+    observe::shutdown();
+    std::process::ExitCode::SUCCESS
 }
 
 async fn until_shutdown(
@@ -344,6 +382,7 @@ async fn serve_http(
         })
         .await
     {
+        observe::warning("api.server_error");
         eprintln!("[quota-node] HTTP server stopped: {e}");
     }
 }
@@ -363,6 +402,7 @@ async fn shutdown_and_flush(
     let drain = async {
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
+                observe::warning("node.worker_error");
                 eprintln!("[quota-node] worker stopped: {e}");
             }
         }
@@ -374,8 +414,13 @@ async fn shutdown_and_flush(
         workers.shutdown().await;
     }
     compactions.wait_idle().await;
+    let waiting = std::time::Instant::now();
     let mut g = state.write().await;
+    let held = std::time::Instant::now();
+    observe::timing(Metric::LockWait, waiting);
     let flush = g.store.flush_wal().and(g.flush_traffic());
+    drop(g);
+    observe::timing(Metric::LockHold, held);
     match (flush, compactions.check_cleanup()) {
         (Ok(_), cleanup) => cleanup,
         (Err(wal), Ok(())) => Err(wal),

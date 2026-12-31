@@ -15,7 +15,7 @@ pub use buckets::{Density as BucketDensity, Options as BucketOptions};
 #[path = "chart_series.rs"]
 mod series;
 pub use buckets::{choose_bucket_sec, fmt_bucket_label};
-pub use viewport::{AxisMode, Viewport};
+pub use viewport::{AxisMode, Viewport, WEEK};
 use viewport::{Domain, countdown, show_now};
 
 use crate::lanes::{AXIS, GAP, LaneWindow, row_height};
@@ -158,7 +158,7 @@ pub struct Chart {
     source: Option<Arc<History>>,
 }
 
-const GAUGE: f32 = 8.;
+use crate::layout_plan::{GAUGE, axis_width};
 #[derive(Default, Clone, Copy)]
 struct LaneGeometry {
     plot_bounds: Rect,
@@ -205,16 +205,8 @@ impl LaneGeometry {
         Rect::new(g.x, y, g.w, (g.y + g.h - y).max(0.))
     }
 }
-fn axis_width(wide: bool) -> f32 {
-    if wide { 38. } else { 28. }
-}
 fn plot(area: Rect, bucket: bool, credit: bool, gauges: bool) -> Rect {
-    let left = axis_width(bucket && credit) + if bucket && gauges { GAUGE } else { 0. };
-    let right = if !bucket && credit {
-        axis_width(true)
-    } else {
-        0.
-    };
+    let (left, right) = crate::layout_plan::plot_insets(bucket, credit, gauges);
     Rect::new(
         area.x + left,
         area.y,
@@ -586,6 +578,9 @@ impl Chart {
             let r = self.lanes[i].geometry.plot_bounds;
             r.w > 0. && r.contains(p) && p.y < px(r.y + r.h)
         })
+    }
+    pub fn wide_axis(&self) -> bool {
+        self.wide_axis
     }
     pub fn gauges_visible(&self) -> bool {
         self.gauges
@@ -1969,6 +1964,49 @@ mod tests {
         assert!(super::series_break((0., 20.), (10., 25.), 1, false));
         assert!(super::series_break((0., 90.), (10., 20.), 0, false));
         assert!(!super::series_break((0., 90.), (9000., 90.), 0, false));
+    }
+    #[test]
+    fn planned_card_and_painted_lane_edges_match_across_docking() {
+        use crate::layout_plan::*;
+        for height in [540., 589., 635., 636., 672., 759., 760., 803., 804., 1440.] {
+            for wide_axis in [false, true] {
+                let p = LayoutInput {
+                    width: MIN_W,
+                    height,
+                    wide_axis,
+                    count: 3,
+                    drawer: true,
+                    hud: true,
+                    banner: true,
+                    ..Default::default()
+                }
+                .plan();
+                let y = TITLE_HEIGHT + BANNER_HEIGHT;
+                let docked = if p.drawer_mode == DrawerMode::Docked {
+                    p.drawer_rect.h
+                } else {
+                    0.
+                };
+                let x = p.nav_w + p.card_w;
+                let area = Rect::new(
+                    x,
+                    y,
+                    MIN_W - x - p.hud_w,
+                    height - y - STATUS_HEIGHT - docked - p.local_gap() - FADER,
+                );
+                let r = plot(area, true, wide_axis, true);
+                assert_eq!(r.w, p.plot_w);
+                if p.drawer_mode == DrawerMode::Local {
+                    assert_eq!(r.x, p.drawer_rect.x);
+                }
+                for slot in 0..3 {
+                    let lane = LaneGeometry::new(r, slot, 3, true, wide_axis, (0., 100.), (1., 2.));
+                    assert_eq!(lane.gauge_bounds.x, x);
+                    assert_eq!(lane.plot_bounds.h, p.lane_h);
+                    assert_eq!(lane.plot_bounds.y, y + slot as f32 * (p.lane_h + GAP));
+                }
+            }
+        }
     }
     #[test]
     fn equal_lanes_and_gauges_share_domains() {

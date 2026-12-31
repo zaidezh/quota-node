@@ -7,7 +7,7 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui_kit::*;
 use std::{f64::consts::PI, time::Instant};
 
-pub const HEIGHT: f32 = 64.;
+pub use crate::layout_plan::FADER as HEIGHT;
 const MID: f32 = HEIGHT / 2.;
 const CAPSULE: f32 = 17.;
 const DRUM: f32 = 13.;

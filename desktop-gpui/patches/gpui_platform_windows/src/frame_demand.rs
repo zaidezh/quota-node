@@ -60,6 +60,9 @@ impl Presentation {
         }
         let count = self.busy.get().saturating_add(1);
         self.busy.set(count);
+        if count == 3 {
+            log::warn!("Present busy, backing off for 100 ms");
+        }
         let slow = count > 2;
         let delay = if slow {
             Duration::from_millis(100)

@@ -999,6 +999,7 @@ mod occupancy {
         std::thread::Builder::new()
             .name("taskbar-occupancy".into())
             .spawn(move || {
+                crate::observe::taskbar_thread();
                 unsafe {
                     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
                         windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -1066,6 +1067,7 @@ mod occupancy {
                     s.pending_since.get_or_insert_with(Instant::now);
                     (s.pending_generation, s.published_generation)
                 };
+                let started = Instant::now();
                 let result = match &subscription {
                     Some(sub) => P::sample(sub, host),
                     None => connect(host, &signal).and_then(|sub| {
@@ -1075,10 +1077,15 @@ mod occupancy {
                     }),
                 };
                 let now = Instant::now();
+                crate::observe::shell(crate::observe::ShellEvent::Probe, now - started, None);
                 if let Err(error) = result {
                     // A stale root can outlive a provider even if the HWND
                     // never changes. Unsubscribe outside State, even on expiry.
-                    eprintln!("Taskbar UI Automation unavailable: {:?}", error.code());
+                    crate::observe::shell(
+                        crate::observe::ShellEvent::UiaError,
+                        now - started,
+                        Some(error.code().0),
+                    );
                     drop(subscription.take());
                     let mut s = signal.state.lock().unwrap();
                     if s.control == 0 {
@@ -2481,6 +2488,7 @@ fn menu(control: HWND, model: &Model, events: &Events, mut point: POINT) {
     }
 }
 pub(super) fn run(kind: Kind, shared: &Arc<Mailbox>, ready: Arc<AtomicBool>) {
+    crate::observe::taskbar_thread();
     unsafe {
         if kind == Kind::Bar {
             windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
@@ -2559,6 +2567,7 @@ pub(super) fn run(kind: Kind, shared: &Arc<Mailbox>, ready: Arc<AtomicBool>) {
                 }
                 CHANGED | OCCUPANCY => update = true,
                 RESTART => {
+                    crate::observe::shell(crate::observe::ShellEvent::ExplorerRestart, Duration::ZERO, None);
                     hover.dismiss(control);
                     if let Some(io) = &mut io {
                         io.restart()
