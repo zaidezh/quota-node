@@ -89,6 +89,58 @@ pub fn shutdown() {
         d.log.drain()
     }
 }
+// Keep just the slowest completed history job for this process, independent
+// of the warning limiter. Archive traversal includes the streaming merge and
+// is a subset of build_us. No history data or request parameters are retained.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct HistoryTiming {
+    pub permit_us: u64,
+    pub lock_us: u64,
+    pub snapshot_us: u64,
+    pub dispatch_us: u64,
+    pub build_us: u64,
+    pub archive_merge_us: u64,
+    pub encode_us: u64,
+    pub resume_us: u64,
+    pub total_us: u64,
+}
+
+type HistoryPeak = std::sync::Mutex<Option<(String, HistoryTiming)>>;
+static HISTORY_PEAK: HistoryPeak = std::sync::Mutex::new(None);
+
+impl HistoryTiming {
+    pub fn finish(self) {
+        if self.total_us > 500_000 && DIAG.get().is_some() {
+            self.keep_peak(&HISTORY_PEAK);
+        }
+    }
+
+    fn keep_peak(self, peak: &HistoryPeak) {
+        let mut slot = peak.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_none_or(|(_, old)| old.total_us < self.total_us)
+        {
+            *slot = Some((quota_observe::timestamp(), self));
+        }
+    }
+}
+
+#[test]
+fn history_peak_keeps_one_coherent_slow_request() {
+    let peak = HistoryPeak::default();
+    for (total_us, lock_us) in [(600000, 10), (1698010, 20), (750000, 30)] {
+        HistoryTiming {
+            total_us,
+            lock_us,
+            ..Default::default()
+        }
+        .keep_peak(&peak);
+    }
+    let (_, timing) = peak.into_inner().unwrap().unwrap();
+    assert_eq!((timing.total_us, timing.lock_us), (1698010, 20));
+}
+
 pub fn timing(metric: Metric, start: Instant) {
     if let Some(d) = DIAG.get() {
         if matches!(metric, Metric::Live | Metric::History | Metric::Telemetry) {
@@ -179,6 +231,13 @@ pub async fn status() -> Json<Value> {
         return failure("diagnostics unavailable");
     };
     let mut flight = d.flight.summary();
+    if let Some((ts, timing)) = HISTORY_PEAK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        flight["slow_history"] = json!({"ts":ts, "timing":timing});
+    }
     flight["log_dropped_count"] = d.log.dropped_count().into();
     Json(json!({
         "ok":true,"diag_dir":d.root,"node_session":d.session,

@@ -249,7 +249,7 @@ async fn history_response(ctx: &ApiCtx, uri: &Uri) -> (StatusCode, Json<Value>) 
 }
 
 async fn history(ctx: &ApiCtx, hours: f64, sparkline_only: bool) -> Result<Value, String> {
-    history_worker(ctx, hours, move |snapshot| {
+    history_worker(ctx, hours, move |snapshot, _| {
         if sparkline_only {
             snapshot.build_history_json_opts(true)
         } else {
@@ -262,23 +262,50 @@ async fn history(ctx: &ApiCtx, hours: f64, sparkline_only: bool) -> Result<Value
 async fn history_worker<T: Send + 'static>(
     ctx: &ApiCtx,
     hours: f64,
-    build: impl FnOnce(crate::state::HistorySnapshot) -> Result<T, String> + Send + 'static,
+    build: impl FnOnce(
+            crate::state::HistorySnapshot,
+            &mut crate::observe::HistoryTiming,
+        ) -> Result<T, String>
+        + Send
+        + 'static,
 ) -> Result<T, String> {
     // Bound snapshot work under the read lock as well as archive reads. The
     // worker owns the permit even if its caller is cancelled.
+    let start = Instant::now();
     let permit = ctx
         .history_workers
         .clone()
         .acquire_owned()
         .await
         .map_err(|e| format!("history worker unavailable: {e}"))?;
-    let snapshot = ctx.state.read().await.history_snapshot(hours, now_unix());
-    tokio::task::spawn_blocking(move || {
+    let admitted = Instant::now();
+    let state = ctx.state.read().await;
+    let locked = Instant::now();
+    let snapshot = state.history_snapshot(hours, now_unix());
+    drop(state);
+    let queued = Instant::now();
+    let (result, mut timing, done) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        build(snapshot)
+        let running = Instant::now();
+        let mut timing = crate::observe::HistoryTiming {
+            permit_us: (admitted - start).as_micros() as u64,
+            lock_us: (locked - admitted).as_micros() as u64,
+            snapshot_us: (queued - locked).as_micros() as u64,
+            dispatch_us: (running - queued).as_micros() as u64,
+            ..Default::default()
+        };
+        let result = build(snapshot, &mut timing);
+        let done = Instant::now();
+        timing.build_us = ((done - running).as_micros() as u64).saturating_sub(timing.encode_us);
+        (result, timing, done)
     })
     .await
-    .map_err(|e| format!("history worker failed: {e}"))?
+    .map_err(|e| format!("history worker failed: {e}"))?;
+    let resumed = Instant::now();
+    timing.resume_us = (resumed - done).as_micros() as u64;
+    timing.total_us = (resumed - start).as_micros() as u64;
+    timing.finish();
+    result
 }
 
 async fn get_peers(State(ctx): State<ApiCtx>) -> Json<Value> {
@@ -891,9 +918,10 @@ where
             Ok(req) => {
                 if let Some((hours, sparkline)) = ipc_history_query(&req) {
                     let start = Instant::now();
-                    let result =
-                        history_worker(&ctx, hours, move |snap| snap.history_ipc_bytes(sparkline))
-                            .await;
+                    let result = history_worker(&ctx, hours, move |snap, timing| {
+                        snap.timed_history_ipc_bytes(sparkline, timing)
+                    })
+                    .await;
                     crate::observe::timing(quota_observe::flight::Metric::History, start);
                     ctx.latency.record(Route::History, start.elapsed());
                     let mut bytes = result.unwrap_or_else(|error| {

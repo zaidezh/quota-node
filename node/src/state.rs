@@ -7185,8 +7185,21 @@ fn rebuild_codex_series(
 }
 
 impl HistorySnapshot {
+    #[cfg(test)]
     pub(crate) fn history_ipc_bytes(self, sparkline_only: bool) -> Result<Vec<u8>, String> {
-        self.prepare()?.build(sparkline_only)?.ipc_bytes()
+        self.timed_history_ipc_bytes(sparkline_only, &mut Default::default())
+    }
+
+    pub(crate) fn timed_history_ipc_bytes(
+        self,
+        sparkline_only: bool,
+        timing: &mut crate::observe::HistoryTiming,
+    ) -> Result<Vec<u8>, String> {
+        let output = self.prepare()?.build_timed(sparkline_only, timing)?;
+        let encode = std::time::Instant::now();
+        let bytes = output.ipc_bytes();
+        timing.encode_us = encode.elapsed().as_micros() as u64;
+        bytes
     }
 
     pub fn build_history_json(self) -> Result<Value, String> {
@@ -7204,6 +7217,14 @@ impl PreparedHistory {
     }
 
     fn build(self, sparkline_only: bool) -> Result<HistoryOutput, String> {
+        self.build_timed(sparkline_only, &mut Default::default())
+    }
+
+    fn build_timed(
+        self,
+        sparkline_only: bool,
+        timing: &mut crate::observe::HistoryTiming,
+    ) -> Result<HistoryOutput, String> {
         let mut series = BTreeMap::new();
         for point in self.series {
             if let Some(tick) = point["t"]
@@ -7362,12 +7383,15 @@ impl PreparedHistory {
         for d in self.uncompacted_debits {
             merge(&d)?;
         }
-        AppendOnlyStore::read_archived_debits_in_range(
+        let archive = std::time::Instant::now();
+        let result = AppendOnlyStore::read_archived_debits_in_range(
             &self.archive_dir,
             &self.blocks,
             self.attribution_ticks,
             merge,
-        )?;
+        );
+        timing.archive_merge_us = archive.elapsed().as_micros() as u64;
+        result?;
         // Within one plateau effective spending is monotonic under the final
         // confirmation cap. Check its last visible tick after merging
         // the WAL and archive, including any debits before the viewport.
