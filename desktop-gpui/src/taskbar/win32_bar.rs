@@ -1414,6 +1414,14 @@ mod occupancy {
             expect(10, "remove");
             expect(host, "install");
             expect(host, "measure");
+            // Fake reports "measure" before serve publishes the result.
+            // Until publication, refresh may still coalesce with the failed
+            // sample's retry. Wait for completion before testing reuse.
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while next.signal.state.lock().unwrap().pending_since.is_some() {
+                assert!(Instant::now() < deadline, "replacement was not published");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             // A subsequent request must reuse the replacement.
             next.refresh();
             expect(host, "measure");
