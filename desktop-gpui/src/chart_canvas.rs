@@ -155,7 +155,7 @@ pub struct Chart {
     x_labels: Vec<(f32, f32, ShapedLine)>,
     bounds: Option<Bounds<Pixels>>,
 
-    source: Option<Arc<History>>,
+    source: std::sync::Weak<History>,
 }
 
 use crate::layout_plan::{GAUGE, axis_width};
@@ -566,7 +566,29 @@ fn hatch(p: &mut Painter, r: Rect) {
         p.window.paint_path(path, rgba((PINK << 8) | 87))
     }
 }
+// Prepare from the same immutable history used by the chart. Live corrections
+// still use the latest signals on the UI thread at paint time.
+pub(crate) struct PreparedSeries {
+    source: std::sync::Weak<History>,
+    clean: series::Clean,
+}
+
+impl PreparedSeries {
+    pub(crate) fn new(history: &Arc<History>) -> Self {
+        Self {
+            source: Arc::downgrade(history),
+            clean: series::Clean::new(history),
+        }
+    }
+}
+
 impl Chart {
+    pub(crate) fn install(&mut self, data: PreparedSeries) {
+        self.source = data.source;
+        self.clean = data.clean;
+        self.bounds = None;
+    }
+
     pub fn set_window(&mut self, window: &LaneWindow) {
         if &self.window != window {
             self.bounds = None;
@@ -875,10 +897,7 @@ impl Chart {
         v: Viewport,
         bucket: bool,
     ) -> Rect {
-        let changed = self
-            .source
-            .as_ref()
-            .is_none_or(|h| !Arc::ptr_eq(h, history));
+        let changed = self.source.as_ptr() != Arc::as_ptr(history);
         let domains = v.domains(history);
         if !changed
             && self.pixel_grid == p.grid()
@@ -894,10 +913,9 @@ impl Chart {
             return self.area(b.into(), bucket);
         }
         if changed {
-            self.clean = series::Clean::new(history);
-            self.source = Some(history.clone());
+            self.install(PreparedSeries::new(history));
         }
-        if changed || self.signals != self.prepared_signals {
+        if self.bounds.is_none() || self.signals != self.prepared_signals {
             self.clean.reconcile(history, self.signals);
         }
         self.pixel_grid = p.grid();
@@ -2228,4 +2246,60 @@ fn overlay_and_split_geometry() {
             .iter()
             .all(|l| l.paths.iter().any(|p| p.1 & 255 == 191))
     );
+}
+
+#[cfg(test)]
+fn refresh_fixture(n: usize) -> Arc<History> {
+    let mut h = History::default();
+    for i in 0..n {
+        let t = i as f64 * 10.;
+        let value = Some(100. - (i % 5000) as f64 / 50.);
+        h.series.push(crate::ipc::Sample {
+            t,
+            kind: "agy_poll".into(),
+            gemini_weekly_pct: value,
+            claude_weekly_pct: value,
+            codex_smooth_pct: value,
+            ..Default::default()
+        });
+    }
+    Arc::new(h)
+}
+
+#[core::prelude::v1::test]
+fn staged_series_keeps_geometry_inputs_without_retaining_history() {
+    let h = refresh_fixture(1024);
+    let mut chart = Chart {
+        bounds: Some(Default::default()),
+        ..Default::default()
+    };
+    let data = std::thread::scope(|s| s.spawn(|| PreparedSeries::new(&h)).join().unwrap());
+    chart.install(data);
+    assert_eq!(chart.clean.pools, series::Clean::new(&h).pools);
+    assert!(chart.bounds.is_none());
+    assert_eq!(chart.source.as_ptr(), Arc::as_ptr(&h));
+    drop(h);
+    assert!(chart.source.upgrade().is_none());
+    assert_ne!(chart.source.as_ptr(), Arc::as_ptr(&refresh_fixture(1024)));
+}
+
+#[core::prelude::v1::test]
+#[ignore = "time history refresh work on the chart thread without opening a window"]
+fn profile_series_handoff() {
+    let h = refresh_fixture(47_000);
+    let mut chart = Chart::default();
+    chart.view.axis = AxisMode::Unified;
+    chart.domains = chart.view.domains(&h);
+    for staged in [false, true].into_iter().cycle().take(10) {
+        let prepared = staged.then(|| PreparedSeries::new(&h));
+        let start = std::time::Instant::now();
+        chart.install(prepared.unwrap_or_else(|| PreparedSeries::new(&h)));
+        chart.clean.reconcile(&h, chart.signals);
+        let setup = start.elapsed();
+        chart.geometry(&h, Rect::new(0., 0., 1190., 335.));
+        let elapsed = start.elapsed();
+        assert!(chart.samples.iter().all(|s| s.len() >= 47_000));
+        std::hint::black_box(&chart);
+        eprintln!("staged={staged} setup={setup:?} through_geometry={elapsed:?}");
+    }
 }

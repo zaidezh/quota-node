@@ -23,7 +23,7 @@ mod breakdown;
 #[path = "pages/mod.rs"]
 mod pages;
 use crate::chart_canvas::{
-    AxisMode, BucketDensity, BucketOptions, choose_bucket_sec, fmt_bucket_label,
+    AxisMode, BucketDensity, BucketOptions, PreparedSeries, choose_bucket_sec, fmt_bucket_label,
 };
 use crate::{chart_canvas::Viewport, ipc::Command};
 use ipc::diagnostics::{Action as DiagnosticAction, Reply as DiagnosticReply};
@@ -374,12 +374,13 @@ impl QuotaGpuiApp {
         });
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let heatmap = if let Update::History(hours @ (168 | 720), Some(history)) = &event {
+                let (heatmap, series) = if let Update::History(hours, Some(history)) = &event {
                     let data = history.clone();
-                    let days = usize::from(*hours) / 24;
-                    Some(
-                        cx.background_executor()
-                            .spawn(async move {
+                    let hours = *hours;
+                    cx.background_executor()
+                        .spawn(async move {
+                            let map = matches!(hours, 168 | 720).then(|| {
+                                let days = usize::from(hours) / 24;
                                 (
                                     Heatmap::aggregate(
                                         &data.bucket_events,
@@ -388,16 +389,17 @@ impl QuotaGpuiApp {
                                     ),
                                     heatmap_canvas::anomalies(&data, days),
                                 )
-                            })
-                            .await,
-                    )
+                            });
+                            (map, Some(PreparedSeries::new(&data)))
+                        })
+                        .await
                 } else {
-                    None
+                    (None, None)
                 };
                 if this
                     .update(cx, |app, cx| {
                         let _stage = ui_stall::enter(ui_stall::Stage::IpcApply);
-                        app.update(event, heatmap, cx);
+                        app.update(event, heatmap, series, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -447,7 +449,7 @@ impl QuotaGpuiApp {
                 Change::Scope(scope) => {
                     let v = chart_scope(scope);
                     if scope.pinned_frac.is_some() {
-                        surface.update(cx, |s, _| s.history(v, app.history.clone(), None));
+                        surface.update(cx, |s, _| s.history(v, app.history.clone(), None, None));
                     }
                     let was = (app.viewport.preset(), app.viewport.axis, app.bucket_step());
                     let old = app.policy();
@@ -944,6 +946,7 @@ impl QuotaGpuiApp {
         &mut self,
         event: Update,
         heatmap: Option<(Heatmap, Vec<(f64, String)>)>,
+        series: Option<PreparedSeries>,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -1123,6 +1126,7 @@ impl QuotaGpuiApp {
                         s.history(
                             self.viewport,
                             data.clone(),
+                            series,
                             heatmap.map(|(map, items)| {
                                 self.anomalies = items;
                                 map
@@ -1130,7 +1134,11 @@ impl QuotaGpuiApp {
                         );
                         cx.notify();
                     });
-                    self.history = data;
+                    // Release the previous event strings and indexes away from paint.
+                    let old = std::mem::replace(&mut self.history, data);
+                    cx.background_executor()
+                        .spawn(async move { drop(old) })
+                        .detach();
                 }
             }
             _ => {}

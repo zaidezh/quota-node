@@ -466,7 +466,16 @@ impl ChartSurface {
         }
     }
 
-    pub(super) fn history(&mut self, v: Viewport, data: Arc<History>, map: Option<Heatmap>) {
+    pub(super) fn history(
+        &mut self,
+        v: Viewport,
+        data: Arc<History>,
+        series: Option<PreparedSeries>,
+        map: Option<Heatmap>,
+    ) {
+        if let Some(series) = series {
+            self.chart.install(series);
+        }
         if self.drag.is_none() {
             self.vp = v;
         }
