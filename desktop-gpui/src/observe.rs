@@ -152,6 +152,18 @@ pub struct FrameWorker {
 }
 static STATS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 impl FrameWorker {
+    // Histogram overruns follow the animation mode. Keep the existing
+    // single-frame warning floor so 200 Hz jitter does not flood the log.
+    fn classify(&mut self, us: u32, budget: u32) -> Option<bool> {
+        self.late = if us > budget * 3 / 2 {
+            self.late.saturating_add(1)
+        } else {
+            0
+        };
+        let incident = us > (4 * budget).max(25000) || self.late == 3;
+        (incident || us > 16667).then_some(incident)
+    }
+
     pub fn drain(&mut self) {
         let Some(d) = DIAG.get() else { return };
         let mut changed = false;
@@ -168,17 +180,14 @@ impl FrameWorker {
             }
             self.recent.push_back(us);
             changed = true;
-            let over = us > budget;
-            self.late = if us > budget * 3 / 2 {
-                self.late.saturating_add(1)
-            } else {
-                0
-            };
-            d.flight
-                .record_frame(us, u32::from(budget == 5000), u16::from(over));
-            if us > (4 * budget).max(25000) || self.late == 3 {
+            d.flight.sample_animation_frame(us, budget);
+            if let Some(incident) = self.classify(us, budget) {
                 let fields = json!({"value_us":us,"budget_us":budget,"frames":self.late});
-                let id = d.flight.trigger_incident(PRESENT, PRESENT, fields.clone());
+                let id = if incident {
+                    d.flight.trigger_incident(PRESENT, PRESENT, fields.clone())
+                } else {
+                    None
+                };
                 d.log.emit(Level::Warn, PRESENT, None, id, fields);
             }
         }
@@ -321,6 +330,22 @@ pub fn gpui_snapshot(mode: Mode, online: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_warning_per_frame_with_mode_specific_escalation() {
+        let mut w = FrameWorker::default();
+        assert_eq!(w.classify(5001, 5000), None);
+        assert_eq!(w.classify(33305, 5000), Some(true));
+        assert_eq!(w.classify(5000, 5000), None);
+        assert_eq!(w.classify(18000, 16667), Some(false));
+        assert_eq!(w.classify(33305, 16667), Some(false));
+        assert_eq!(w.classify(33305, 16667), Some(false));
+        assert_eq!(w.classify(33305, 16667), Some(true));
+        assert_eq!(w.classify(16667, 16667), None);
+        assert_eq!(w.classify(10000, 5000), None);
+        assert_eq!(w.classify(10000, 5000), None);
+        assert_eq!(w.classify(10000, 5000), Some(true));
+    }
+
     #[test]
     fn snapshot_is_whitelisted_and_path_free() {
         let v = gpui_snapshot(Mode::Balanced, false);
