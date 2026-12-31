@@ -1013,9 +1013,49 @@ pub enum Update {
     Telemetry(Option<Telemetry>),
 }
 
+fn fetch_history(hours: u16) -> Option<Arc<History>> {
+    get::<History>(&format!("/history?hours={hours}"))
+        .ok()
+        .map(|mut h| {
+            h.series.retain(|s| s.t.is_finite());
+            h.series.sort_by(|a, b| a.t.total_cmp(&b.t));
+            h.index.get_or_init(|| {
+                EventIndex::with_aliases(&h.bucket_events, &chart_config().model_aliases)
+            });
+            Arc::new(h)
+        })
+}
+
+// A history timeout must not suspend live/telemetry polling. Only this
+// worker reads history, with one replaceable pending range. None cancels
+// publication on hide, refresh or disconnect without aborting a pipe read.
+fn history_worker(
+    replies: async_channel::Sender<Update>,
+    fetch: impl Fn(u16) -> Option<Arc<History>> + Send + 'static,
+) -> async_channel::Sender<Option<u16>> {
+    let (tx, jobs) = async_channel::bounded(1);
+    thread::spawn(move || {
+        while let Ok(request) = jobs.recv_blocking() {
+            let Some(hours) = request else { continue };
+            let data = fetch(hours);
+            if jobs.is_closed() {
+                break;
+            }
+            if !jobs.is_empty() {
+                continue;
+            }
+            if replies.send_blocking(Update::History(hours, data)).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Receiver<Update>) {
     let (control, commands) = mpsc::channel::<Command>();
     let (tx, rx) = async_channel::bounded(6);
+    let histories = history_worker(tx.clone(), fetch_history);
     // Serialize recording/status transitions without blocking Live during a ZIP export.
     let (diagnostics, actions) = mpsc::channel();
     let replies = tx.clone();
@@ -1061,6 +1101,7 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                         live = Instant::now();
                     }
                     if !policy.visible || policy.hours != p.hours {
+                        let _ = histories.force_send(None);
                         history = Instant::now();
                     }
                     if !policy.visible {
@@ -1158,6 +1199,7 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                         ),
                         _ => {
                             if matches!(cmd, Command::Refresh) {
+                                let _ = histories.force_send(None);
                                 history = now;
                             }
                             Update::Ack(result.is_ok_and(|v| v["ok"] != false && v != false))
@@ -1182,6 +1224,7 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                     .ok()
                     .map(|data| (Box::new(data), now.elapsed()));
                 if result.is_none() {
+                    let _ = histories.force_send(None);
                     history = live;
                     telemetry = live;
                     live = live.max(Instant::now() + Duration::from_millis(100));
@@ -1192,20 +1235,10 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                 Update::Telemetry(get("/api/node/telemetry").ok())
             } else if let Some(hours) = policy.hours {
                 history = now + Duration::from_secs(15);
-                let data = get::<History>(&format!("/history?hours={hours}"))
-                    .ok()
-                    .map(|mut h| {
-                        h.series.retain(|s| s.t.is_finite());
-                        h.series.sort_by(|a, b| a.t.total_cmp(&b.t));
-                        h.index.get_or_init(|| {
-                            EventIndex::with_aliases(
-                                &h.bucket_events,
-                                &chart_config().model_aliases,
-                            )
-                        });
-                        Arc::new(h)
-                    });
-                Update::History(hours, data)
+                if histories.force_send(Some(hours)).is_err() {
+                    break;
+                }
+                continue;
             } else {
                 continue;
             };
@@ -1219,6 +1252,40 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_history_allows_live_and_only_publishes_latest_range() {
+        let (tx, rx) = async_channel::bounded(6);
+        let (started, requests) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let jobs = history_worker(tx.clone(), move |hours| {
+            started.send(hours).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Some(Arc::new(History::default()))
+        });
+        let next = || requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        jobs.force_send(Some(168)).unwrap();
+        assert_eq!(next(), 168);
+        tx.try_send(Update::Live(None)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Update::Live(None))));
+        jobs.force_send(Some(24)).unwrap();
+        assert_eq!(jobs.force_send(Some(720)).unwrap(), Some(Some(24)));
+        release.send(()).unwrap();
+        assert_eq!(next(), 720);
+        assert!(rx.is_empty());
+        release.send(()).unwrap();
+        assert!(matches!(
+            rx.recv_blocking(),
+            Ok(Update::History(720, Some(_)))
+        ));
+        jobs.force_send(Some(168)).unwrap();
+        assert_eq!(next(), 168);
+        jobs.force_send(None).unwrap();
+        release.send(()).unwrap();
+        drop(tx);
+        drop(jobs);
+        assert!(rx.recv_blocking().is_err());
+    }
+
     #[test]
     fn manual_contract_and_ack_preserve_active_windows() {
         let old: ResetNoticeView = serde_json::from_str(r#"{"pool":"both"}"#).unwrap();
