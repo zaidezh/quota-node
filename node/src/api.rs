@@ -249,6 +249,21 @@ async fn history_response(ctx: &ApiCtx, uri: &Uri) -> (StatusCode, Json<Value>) 
 }
 
 async fn history(ctx: &ApiCtx, hours: f64, sparkline_only: bool) -> Result<Value, String> {
+    history_worker(ctx, hours, move |snapshot| {
+        if sparkline_only {
+            snapshot.build_history_json_opts(true)
+        } else {
+            snapshot.build_history_json()
+        }
+    })
+    .await
+}
+
+async fn history_worker<T: Send + 'static>(
+    ctx: &ApiCtx,
+    hours: f64,
+    build: impl FnOnce(crate::state::HistorySnapshot) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     // Bound snapshot work under the read lock as well as archive reads. The
     // worker owns the permit even if its caller is cancelled.
     let permit = ctx
@@ -260,11 +275,7 @@ async fn history(ctx: &ApiCtx, hours: f64, sparkline_only: bool) -> Result<Value
     let snapshot = ctx.state.read().await.history_snapshot(hours, now_unix());
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if sparkline_only {
-            snapshot.build_history_json_opts(true)
-        } else {
-            snapshot.build_history_json()
-        }
+        build(snapshot)
     })
     .await
     .map_err(|e| format!("history worker failed: {e}"))?
@@ -849,6 +860,17 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
     }
 }
 
+// Keep invalid queries on the standard error path. Successful history
+// requests can go straight from the blocking worker to the wire.
+fn ipc_history_query(req: &IpcRequest) -> Option<(f64, bool)> {
+    if !req.method.eq_ignore_ascii_case("GET")
+        || !(req.path == "/history" || req.path.starts_with("/history?"))
+    {
+        return None;
+    }
+    history_query(&req.path.parse::<Uri>().ok()?).ok()
+}
+
 async fn handle_ipc_stream<S>(stream: S, ctx: ApiCtx, named_pipe: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -867,6 +889,24 @@ where
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
             Ok(req) => {
+                if let Some((hours, sparkline)) = ipc_history_query(&req) {
+                    let start = Instant::now();
+                    let result =
+                        history_worker(&ctx, hours, move |snap| snap.history_ipc_bytes(sparkline))
+                            .await;
+                    crate::observe::timing(quota_observe::flight::Metric::History, start);
+                    ctx.latency.record(Route::History, start.elapsed());
+                    let mut bytes = result.unwrap_or_else(|error| {
+                        json!({"ok":false,"error":error}).to_string().into_bytes()
+                    });
+                    bytes.push(b'\n');
+                    if let Err(e) = wr.write_all(&bytes).await {
+                        crate::observe::ipc_error(&e, false);
+                        break;
+                    }
+                    let _ = wr.flush().await;
+                    continue;
+                }
                 // A disconnected Windows pipe cannot receive a reply. Cancel
                 // abandoned dashboard reads while queued behind state writers.
                 // Unix clients can half-close, and mutations must run to completion.
@@ -1267,7 +1307,18 @@ async fn sparkline_history_preserves_series_and_credits_over_http_and_ipc() {
             },
         )
         .await;
-        for actual in [http, ipc] {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut client, server) = tokio::io::duplex(1024);
+        let worker = tokio::spawn(handle_ipc_stream(server, ctx.clone(), true));
+        let request = json!({"method":"GET","path":path}).to_string() + "\n";
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let mut response: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(response["ok"], true);
+        drop(lines);
+        worker.await.unwrap();
+        for actual in [http, ipc, response["data"].take()] {
             let mut expected = ctx
                 .state
                 .read()

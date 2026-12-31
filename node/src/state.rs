@@ -636,6 +636,10 @@ impl CodexCredits {
     }
 
     fn anchor(&mut self, tick: i64, a: &AnchorRecord) {
+        self.observe_balance(tick, a.credits);
+    }
+
+    fn observe_balance(&mut self, tick: i64, credits: Option<f64>) {
         if self.latest_tick == Some(tick) {
             self.floor = self.previous;
             if self.floor.is_none() {
@@ -649,7 +653,7 @@ impl CodexCredits {
             self.previous = self.floor;
             self.latest_tick = Some(tick);
         }
-        let drop = CodexCreditsFloor::observe(&mut self.floor, tick, a.credits);
+        let drop = CodexCreditsFloor::observe(&mut self.floor, tick, credits);
         if self.floor.is_some() {
             self.first.get_or_insert(tick as f64 / 10.);
         }
@@ -1587,6 +1591,8 @@ pub(crate) enum PingPhase {
 
 #[derive(Clone, Copy)]
 struct CachedOfficialStep {
+    // Index, not an address: appends may reallocate; replacement clears the cache.
+    source: usize,
     ts_sec: f64,
     rem_pct: f64,
     reset_ts_sec: i64,
@@ -1607,10 +1613,21 @@ struct CachedOfficialSteps {
 }
 
 impl CachedOfficialSteps {
+    fn matches(&self, pool: PoolCode, now: f64) -> bool {
+        let visible = |ts: f64| {
+            if pool == PoolCode::Codex {
+                deciseconds(ts) <= skew_end_ds(now)
+            } else {
+                ts <= now + MAX_FUTURE_SKEW_SEC
+            }
+        };
+        self.last_included_ts.is_none_or(visible) && !self.next_future_ts.is_some_and(visible)
+    }
+
     // Strictly later ticks cannot change a prior winner. Keep the incarnation
     // cutoff even for rejected votes. Ties, clock skew and shared snapshots
     // fall back to full resolution with the original visibility predicate.
-    fn try_append(&mut self, anchor: &AnchorRecord) -> bool {
+    fn try_append(&mut self, anchor: &AnchorRecord, source: usize) -> bool {
         let tick = deciseconds(anchor.ts_sec);
         if self.next_future_ts.is_some()
             || self
@@ -1656,6 +1673,7 @@ impl CachedOfficialSteps {
             (transition.base, None)
         };
         steps.push(CachedOfficialStep {
+            source,
             ts_sec: floor.map_or(anchor.ts_sec, |f| f.latest_ds as f64 / 10.),
             rem_pct: floor.map_or(anchor.rem_pct, |f| f.rem_pct),
             reset_ts_sec: anchor.reset_ts_sec,
@@ -4251,7 +4269,7 @@ impl NodeState {
             && !slot
                 .as_mut()
                 .and_then(Arc::get_mut)
-                .is_some_and(|cache| cache.try_append(anchor))
+                .is_some_and(|cache| cache.try_append(anchor, self.persisted_anchors.len() - 1))
         {
             *slot = None;
         }
@@ -4879,9 +4897,7 @@ impl NodeState {
         };
         let mut slot = self.official_steps_cache[pool as usize].lock().unwrap();
         if let Some(entry) = slot.as_ref() {
-            if entry.last_included_ts.is_none_or(visible)
-                && !entry.next_future_ts.is_some_and(visible)
-            {
+            if entry.matches(pool, now) {
                 return Arc::clone(entry);
             }
         }
@@ -4932,7 +4948,13 @@ impl NodeState {
                     low_water = anchor.rem_pct;
                 }
             }
+            // All winners borrow elements of the same contiguous input slice.
+            let source = (std::ptr::from_ref(anchor).addr()
+                - self.persisted_anchors.as_ptr().addr())
+                / size_of::<AnchorRecord>();
+            debug_assert!(std::ptr::eq(&self.persisted_anchors[source], anchor));
             steps.push(CachedOfficialStep {
+                source,
                 ts_sec: floor.map_or(anchor.ts_sec, |f| f.latest_ds as f64 / 10.),
                 rem_pct: floor.map_or(anchor.rem_pct, |f| f.rem_pct),
                 reset_ts_sec: anchor.reset_ts_sec,
@@ -5311,6 +5333,23 @@ impl NodeState {
         &self,
         end: i64,
     ) -> impl DoubleEndedIterator<Item = (CodexFloor, &AnchorRecord)> {
+        // Codex resolution is causal. Later ticks cannot change the winners
+        // through end, including when a ratio rebuild stops at an older drop.
+        if let Ok(slot) = self.official_steps_cache[PoolCode::Codex as usize].try_lock() {
+            if let Some(cache) = slot
+                .as_ref()
+                .filter(|c| c.next_future_ts.is_none_or(|ts| deciseconds(ts) > end))
+            {
+                let n = cache
+                    .steps
+                    .partition_point(|s| s.floor.unwrap().latest_ds <= end);
+                return cache.steps[..n]
+                    .iter()
+                    .map(|s| (s.floor.unwrap(), &self.persisted_anchors[s.source]))
+                    .collect::<Vec<_>>()
+                    .into_iter();
+            }
+        }
         resolve_codex_timeline(
             self.persisted_anchors
                 .iter()
@@ -5867,6 +5906,29 @@ impl NodeState {
             .collect()
     }
 
+    // Copy only the numeric chart inputs. Do not pin the live Arcs across
+    // worker execution: that would force the next append to invalidate them.
+    fn warm_history(&self, now: f64) -> Option<Vec<HistoryReading>> {
+        let mut pools = Vec::with_capacity(3);
+        for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+            let slot = self.official_steps_cache[pool as usize].try_lock().ok()?;
+            let cache = slot.as_ref()?;
+            if !cache.matches(pool, now) {
+                return None;
+            }
+            pools.push(cache.steps.clone());
+        }
+        let mut readings = Vec::with_capacity(pools.iter().map(|s| s.len()).sum());
+        for steps in pools {
+            readings.extend(
+                steps.iter().map(|step| {
+                    HistoryReading::new(&self.persisted_anchors[step.source], step.floor)
+                }),
+            );
+        }
+        Some(readings)
+    }
+
     pub fn history_snapshot(&self, hours: f64, now_u: f64) -> HistorySnapshot {
         let fitter = self.effective_fitter_at(now_u);
         let end = skew_end_ds(now_u);
@@ -5877,14 +5939,23 @@ impl NodeState {
                 .by_time
                 .last_key_value()
                 .is_none_or(|(&tick, _)| tick <= end);
+        let deferred = self
+            .has_deferred_calibration(now_u)
+            .then(|| DeferredHistory::capture(self, &fitter, now_u));
+        let anchors = if deferred.is_none() {
+            self.warm_history(now_u)
+        } else {
+            None
+        };
+        let anchors = anchors
+            .map(HistoryAnchors::Resolved)
+            .unwrap_or_else(|| HistoryAnchors::Raw(self.persisted_anchors.clone()));
         HistorySnapshot {
             daemon_gen: self.daemon_gen,
             pace_window_sec: self.config.effective_pace_window_sec(),
             codex_state_rev: self.codex_state_rev,
             pending: visible.then(|| balance.effective_pending()),
-            deferred: self
-                .has_deferred_calibration(now_u)
-                .then(|| DeferredHistory::capture(self, &fitter, now_u)),
+            deferred,
             hours,
             now_u,
             node_id: self.config.node_id.clone(),
@@ -5899,7 +5970,7 @@ impl NodeState {
             debits: self.debits.clone(),
             uncompacted_debits: self.uncompacted_debits.clone(),
             series: self.series.clone(),
-            persisted_anchors: self.persisted_anchors.clone(),
+            anchors,
         }
     }
 }
@@ -5908,10 +5979,10 @@ impl HistorySnapshot {
     fn prepare(self) -> Result<PreparedHistory, String> {
         let (hours, now_u) = (self.hours, self.now_u);
         let mut kappa = self.kappa_ubp_per_ktok;
-        if let Some(deferred) = self.deferred {
+        if let (Some(deferred), HistoryAnchors::Raw(raw)) = (self.deferred, &self.anchors) {
             let view = deferred.resolve(
                 CalibrationSource {
-                    anchors: &self.persisted_anchors,
+                    anchors: raw,
                     wal: &self.uncompacted_debits,
                     archive_dir: &self.archive_dir,
                     blocks: &self.blocks,
@@ -5950,37 +6021,28 @@ impl HistorySnapshot {
         // one older baseline per pool. Only visible ticks reach the chart.
         let context_start = first.saturating_sub(72_000);
         let mut first_pool_tick = [i64::MAX; 3];
-        let mut baseline: [Option<&AnchorRecord>; 3] = [None; 3];
-        let mut persisted_anchors = Vec::new();
-        // Rank and filter before selecting the baseline. A stale shard poll
-        // must not displace the last valid opening just outside the window.
-        let winners = history_winners(self.persisted_anchors.iter().filter(|a| {
-            deciseconds(a.ts_sec) <= skew_end
-                && (a.pool == PoolCode::Codex || a.ts_sec <= now_u + MAX_FUTURE_SKEW_SEC)
-        }));
-        // A sub-tick viewport can be empty even though the live endpoint exists.
+        // Both paths preserve order within each pool. AGY also needs the
+        // rounded-tick upper bound in addition to its raw-time live predicate.
+        let live_end = skew_end_ds(now_u);
+        let mut winners = match self.anchors {
+            HistoryAnchors::Resolved(readings) => readings,
+            HistoryAnchors::Raw(raw) => history_winners(raw.iter().filter(|a| {
+                deciseconds(a.ts_sec) <= live_end
+                    && (a.pool == PoolCode::Codex || a.ts_sec <= now_u + MAX_FUTURE_SKEW_SEC)
+            }))
+            .into_iter()
+            .map(|w| HistoryReading::new(w.anchor, w.floor))
+            .collect(),
+        };
         let mut credits = CodexCredits::default();
         let mut tip = None;
-        let mut observe = |floor: CodexFloor, anchor: &AnchorRecord| {
-            credits.anchor(floor.latest_ds, anchor);
-            tip = Some(floor);
-        };
-        let live_end = skew_end_ds(now_u);
-        if live_end == skew_end {
-            for w in &winners {
-                if let Some(floor) = w.floor {
-                    observe(floor, w.anchor);
-                }
-            }
-        } else {
-            for (floor, anchor) in resolve_codex_timeline(
-                self.persisted_anchors
-                    .iter()
-                    .filter(|a| deciseconds(a.ts_sec) <= live_end),
-            ) {
-                observe(floor, anchor);
+        for w in &winners {
+            if let Some(floor) = w.floor {
+                credits.observe_balance(floor.latest_ds, w.auxiliary);
+                tip = Some(floor);
             }
         }
+        winners.retain(|w| w.tick <= skew_end);
         let pending = match (self.pending, tip) {
             (Some(amount), _) => amount,
             (None, Some(floor)) => projected_spend(
@@ -6006,43 +6068,43 @@ impl HistorySnapshot {
             .filter_map(|w| w.floor)
             .find(|f| f.latest_ds <= first)
             .map(|f| f.start_ds);
-        let from = winners.partition_point(|w| {
-            deciseconds(w.anchor.ts_sec) < context_start.saturating_sub(864_000)
-        });
-        for w in &winners[from..] {
-            let a = w.anchor;
-            let (tick, idx) = (deciseconds(a.ts_sec), a.pool as usize);
-            if tick >= context_start {
-                first_pool_tick[idx] = first_pool_tick[idx].min(tick);
-            } else {
-                baseline[idx] = Some(a);
+        let mut baseline = [None; 3];
+        for w in &winners {
+            let idx = w.pool as usize;
+            if w.tick >= context_start {
+                first_pool_tick[idx] = first_pool_tick[idx].min(w.tick);
+            } else if w.tick >= context_start.saturating_sub(864_000) {
+                baseline[idx] = Some(w.tick);
             }
         }
-        for a in baseline.into_iter().flatten() {
-            first_pool_tick[a.pool as usize] = deciseconds(a.ts_sec);
+        for (first, base) in first_pool_tick.iter_mut().zip(baseline) {
+            if let Some(tick) = base {
+                *first = tick;
+            }
         }
         // Keep the opening of the active Codex plateau even when the baseline
         // itself is a repeated poll or a stale higher reading.
         let mut initial_cycles = [None; 3];
         let mut initial_codex_floor = None;
         let mut initial_codex_credits = None;
-        for ResolvedAnchor { anchor: a, floor } in winners {
-            let (tick, idx) = (deciseconds(a.ts_sec), a.pool as usize);
+        winners.retain(|a| {
+            let (tick, idx, floor) = (a.tick, a.pool as usize, a.floor);
             let start = first_pool_tick[idx];
             if tick >= start {
-                persisted_anchors.push((a.clone(), floor));
-                continue;
+                return true;
             }
             if start == i64::MAX && a.pool != PoolCode::Codex {
-                continue;
+                return false;
             }
-            let sample = history_sample(tick, a, floor, initial_codex_floor);
+            let sample = history_sample(a, initial_codex_floor);
             if a.pool == PoolCode::Codex {
                 initial_codex_floor = floor;
-                CodexCreditsFloor::observe(&mut initial_codex_credits, tick, a.credits);
+                CodexCreditsFloor::observe(&mut initial_codex_credits, tick, a.auxiliary);
             }
             initial_cycles[idx] = Some(HistoryCycle::start(initial_cycles[idx], sample));
-        }
+            false
+        });
+        let persisted_anchors = winners;
         let mut first_tick = first_pool_tick.into_iter().fold(first, i64::min);
         // Only the plateau reaching the viewport can need older debits.
         // Repeated confirmations preserve its original opening tick.
@@ -6056,7 +6118,7 @@ impl HistorySnapshot {
         discarded.boundaries.push(first);
         discarded
             .boundaries
-            .extend(persisted_anchors.iter().map(|(a, _)| deciseconds(a.ts_sec)));
+            .extend(persisted_anchors.iter().map(|a| a.tick));
         // A delayed debit in any pool can leave a chart sample between
         // two older Codex debits that have fallen outside the event limit.
         discarded
@@ -6070,7 +6132,7 @@ impl HistorySnapshot {
         discarded.boundaries.sort_unstable();
         discarded.boundaries.dedup();
         let mut floors: Vec<_> = initial_codex_floor.into_iter().collect();
-        for floor in persisted_anchors.iter().filter_map(|(_, f)| *f) {
+        for floor in persisted_anchors.iter().filter_map(|a| a.floor) {
             if let Some(last) = floors.last_mut().filter(|f| f.start_ds == floor.start_ds) {
                 *last = floor;
             } else {
@@ -6122,7 +6184,6 @@ impl HistorySnapshot {
                         .as_f64()
                         .is_some_and(|t| visible.contains(&deciseconds(t)))
                 })
-                .map(Arc::unwrap_or_clone)
                 .collect(),
             persisted_anchors,
             initial_cycles,
@@ -6403,7 +6464,38 @@ pub struct HistorySnapshot {
     debits: VecDeque<DebitRow>,
     uncompacted_debits: Vec<ColumnarDebitRecord>,
     series: VecDeque<Arc<Value>>,
-    persisted_anchors: Vec<AnchorRecord>,
+    anchors: HistoryAnchors,
+}
+
+enum HistoryAnchors {
+    Raw(Vec<AnchorRecord>),
+    Resolved(Vec<HistoryReading>),
+}
+
+struct HistoryReading {
+    tick: i64,
+    pool: PoolCode,
+    rem_pct: f64,
+    reset_ts_sec: i64,
+    // Only Gemini needs the short window, only Codex uses a credit balance.
+    auxiliary: Option<f64>,
+    floor: Option<CodexFloor>,
+}
+impl HistoryReading {
+    fn new(a: &AnchorRecord, floor: Option<CodexFloor>) -> Self {
+        Self {
+            tick: deciseconds(a.ts_sec),
+            pool: a.pool,
+            rem_pct: a.rem_pct,
+            reset_ts_sec: a.reset_ts_sec,
+            auxiliary: if floor.is_some() {
+                a.credits
+            } else {
+                a.window_5h_pct
+            },
+            floor,
+        }
+    }
 }
 
 struct PreparedHistory {
@@ -6425,8 +6517,8 @@ struct PreparedHistory {
     debits: Vec<DebitRow>,
     uncompacted_debits: Vec<ColumnarDebitRecord>,
     wal_truncated: bool,
-    series: Vec<Value>,
-    persisted_anchors: Vec<(AnchorRecord, Option<CodexFloor>)>,
+    series: Vec<Arc<Value>>,
+    persisted_anchors: Vec<HistoryReading>,
     initial_cycles: [Option<HistoryCycle>; 3],
     initial_codex_floor: Option<CodexFloor>,
     initial_codex_credits: Option<CodexCreditsFloor>,
@@ -6556,12 +6648,8 @@ struct HistorySample {
     first_dated_rise: bool,
 }
 
-fn history_sample(
-    tick: i64,
-    a: &AnchorRecord,
-    floor: Option<CodexFloor>,
-    previous: Option<CodexFloor>,
-) -> HistorySample {
+fn history_sample(a: &HistoryReading, previous: Option<CodexFloor>) -> HistorySample {
+    let (tick, floor) = (a.tick, a.floor);
     // A first dated rise splits attribution, but both intervals use the
     // resolved floor until a genuine rollover changes it.
     let first_dated_rise = previous.zip(floor).is_some_and(|(prev, cur)| {
@@ -6800,13 +6888,72 @@ fn unlinked_events(
     }
 }
 
-fn history_point(tick: i64, kind: &str) -> Value {
-    json!({
-        "t": tick as f64 / 10.0, "kind": kind,
-        "codex_smooth_pct": null, "codex_server_pct": null, "codex_anchor_ts": null,
-        "codex_credits": null, "codex_credits_ts": null,
-        "gemini_weekly_pct": null, "gemini_5h_pct": null, "claude_weekly_pct": null,
-    })
+// Match the sorted JSON keys of the original Value response. Keep the
+// dense chart numeric until serialization instead of allocating a map per tick.
+#[derive(Default, Serialize)]
+struct HistoryPoint {
+    claude_weekly_pct: Option<f64>,
+    codex_anchor_ts: Option<f64>,
+    codex_credits: Option<f64>,
+    codex_credits_ts: Option<f64>,
+    codex_server_pct: Option<f64>,
+    codex_smooth_pct: Option<f64>,
+    gemini_5h_pct: Option<f64>,
+    gemini_weekly_pct: Option<f64>,
+    kind: Cow<'static, str>,
+    t: f64,
+}
+
+impl HistoryPoint {
+    fn fold(&mut self, later: Self) {
+        self.kind = later.kind;
+        self.claude_weekly_pct = later.claude_weekly_pct.or(self.claude_weekly_pct);
+        self.codex_anchor_ts = later.codex_anchor_ts.or(self.codex_anchor_ts);
+        self.codex_credits = later.codex_credits.or(self.codex_credits);
+        self.codex_credits_ts = later.codex_credits_ts.or(self.codex_credits_ts);
+        self.codex_server_pct = later.codex_server_pct.or(self.codex_server_pct);
+        self.codex_smooth_pct = later.codex_smooth_pct.or(self.codex_smooth_pct);
+        self.gemini_5h_pct = later.gemini_5h_pct.or(self.gemini_5h_pct);
+        self.gemini_weekly_pct = later.gemini_weekly_pct.or(self.gemini_weekly_pct);
+    }
+}
+
+fn history_point(tick: i64, kind: &'static str) -> HistoryPoint {
+    HistoryPoint {
+        t: tick as f64 / 10.,
+        kind: Cow::Borrowed(kind),
+        ..Default::default()
+    }
+}
+
+#[derive(Serialize)]
+struct HistoryOutput {
+    bucket_events: Vec<Value>,
+    codex_credits: Option<f64>,
+    codex_credits_mode: bool,
+    codex_state_rev: u64,
+    daemon_gen: u64,
+    event_limit: usize,
+    has_unlinked: bool,
+    hours: f64,
+    recent_debits: Vec<Value>,
+    series: Vec<HistoryPoint>,
+    t: f64,
+    truncated: bool,
+}
+impl HistoryOutput {
+    fn ipc_bytes(self) -> Result<Vec<u8>, String> {
+        #[derive(Serialize)]
+        struct Reply {
+            data: HistoryOutput,
+            ok: bool,
+        }
+        serde_json::to_vec(&Reply {
+            data: self,
+            ok: true,
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn codex_series_pct(rem: f64) -> f64 {
@@ -6844,7 +6991,7 @@ fn codex_history_debits<'a>(
 
 #[expect(clippy::too_many_arguments)]
 fn rebuild_codex_series(
-    series: &mut BTreeMap<i64, Value>,
+    series: &mut BTreeMap<i64, HistoryPoint>,
     floors: &[CodexFloor],
     anchor_ticks: impl Iterator<Item = i64>,
     credit_levels: BTreeMap<i64, f64>,
@@ -6856,21 +7003,16 @@ fn rebuild_codex_series(
     if visible.is_empty() {
         return;
     }
-    // Always replace arrival-order balances, including those on AGY samples.
+    // Arrival-order Codex fields were discarded when importing RAM points.
     series.retain(|_, point| {
-        point["codex_smooth_pct"] = Value::Null;
-        point["codex_server_pct"] = Value::Null;
-        point["codex_anchor_ts"] = Value::Null;
-        point["codex_credits"] = Value::Null;
-        point["codex_credits_ts"] = Value::Null;
-        if point["kind"] == "server_step" {
-            if point["gemini_weekly_pct"].is_null()
-                && point["gemini_5h_pct"].is_null()
-                && point["claude_weekly_pct"].is_null()
+        if point.kind == "server_step" {
+            if point.gemini_weekly_pct.is_none()
+                && point.gemini_5h_pct.is_none()
+                && point.claude_weekly_pct.is_none()
             {
                 return false;
             }
-            point["kind"] = json!("agy_poll");
+            point.kind = Cow::Borrowed("agy_poll");
         }
         true
     });
@@ -6904,8 +7046,8 @@ fn rebuild_codex_series(
         let point = series
             .entry(tick)
             .or_insert_with(|| history_point(tick, "server_step"));
-        point["codex_credits"] = json!(value);
-        point["codex_credits_ts"] = json!(orig_ts as f64 / 10.);
+        point.codex_credits = Some(value);
+        point.codex_credits_ts = Some(orig_ts as f64 / 10.);
         if orig_ts > viewport_end {
             // Sample the quota at the true observation before folding it too.
             series
@@ -6973,21 +7115,21 @@ fn rebuild_codex_series(
                 .entry(tick)
                 .or_insert_with(|| history_point(tick, "codex_debit"));
             if tick == start {
-                point["kind"] = json!("server_step");
+                point.kind = Cow::Borrowed("server_step");
             }
             while let Some(t) = anchor_ticks.next_if(|&t| t <= tick) {
                 anchor_ds = Some(t);
             }
-            point["codex_anchor_ts"] = json!(anchor_ds.unwrap_or(start) as f64 / 10.);
-            point["codex_server_pct"] = json!(floor.rem_pct.round());
-            point["codex_smooth_pct"] = json!(codex_series_pct(rem as f64 / UBP_PER_PCT as f64));
+            point.codex_anchor_ts = Some(anchor_ds.unwrap_or(start) as f64 / 10.);
+            point.codex_server_pct = Some(floor.rem_pct.round());
+            point.codex_smooth_pct = Some(codex_series_pct(rem as f64 / UBP_PER_PCT as f64));
             // The folded right edge must show the confirmed balance when
             // spending in the skew window exhausts the remaining quota.
             if tick > viewport_end && Some(tick) == last_debit && is_codex_ubp_exhausted(rem) {
                 if let Some((_, &(balance, orig_ts))) = display_credit_levels.last_key_value() {
                     if orig_ts <= tick {
-                        point["codex_credits"] = json!(balance);
-                        point["codex_credits_ts"] = json!(orig_ts as f64 / 10.);
+                        point.codex_credits = Some(balance);
+                        point.codex_credits_ts = Some(orig_ts as f64 / 10.);
                     }
                 }
             }
@@ -6997,6 +7139,10 @@ fn rebuild_codex_series(
 }
 
 impl HistorySnapshot {
+    pub(crate) fn history_ipc_bytes(self, sparkline_only: bool) -> Result<Vec<u8>, String> {
+        self.prepare()?.build(sparkline_only)?.ipc_bytes()
+    }
+
     pub fn build_history_json(self) -> Result<Value, String> {
         self.build_history_json_opts(false)
     }
@@ -7008,15 +7154,28 @@ impl HistorySnapshot {
 
 impl PreparedHistory {
     fn build_history_json_opts(self, sparkline_only: bool) -> Result<Value, String> {
+        serde_json::to_value(self.build(sparkline_only)?).map_err(|e| e.to_string())
+    }
+
+    fn build(self, sparkline_only: bool) -> Result<HistoryOutput, String> {
         let mut series = BTreeMap::new();
-        for mut point in self.series {
+        for point in self.series {
             if let Some(tick) = point["t"]
                 .as_f64()
                 .map(deciseconds)
                 .filter(|t| self.ticks.contains(t))
             {
-                point["t"] = json!(tick as f64 / 10.);
-                series.insert(tick, point);
+                series.insert(
+                    tick,
+                    HistoryPoint {
+                        kind: Cow::Owned(point["kind"].as_str().unwrap_or_default().to_owned()),
+                        t: tick as f64 / 10.,
+                        gemini_weekly_pct: point["gemini_weekly_pct"].as_f64(),
+                        gemini_5h_pct: point["gemini_5h_pct"].as_f64(),
+                        claude_weekly_pct: point["claude_weekly_pct"].as_f64(),
+                        ..Default::default()
+                    },
+                );
             }
         }
         // Restore official points evicted by debit traffic. Combine simultaneous
@@ -7035,16 +7194,16 @@ impl PreparedHistory {
         // The snapshot already excluded stale cycles across the prefix,
         // baseline and visible ticks, including the attribution samples.
         let mut previous_floor = self.initial_codex_floor;
-        for (a, floor) in &self.persisted_anchors {
-            let ts = deciseconds(a.ts_sec);
+        for a in &self.persisted_anchors {
+            let (ts, floor) = (a.tick, a.floor);
             let idx = a.pool as usize;
             if !sparkline_only || floor.is_some() {
-                official[idx].push(history_sample(ts, a, *floor, previous_floor));
+                official[idx].push(history_sample(a, previous_floor));
             }
-            if let Some(floor) = *floor {
+            if let Some(floor) = floor {
                 previous_floor = Some(floor);
                 let before = credits;
-                CodexCreditsFloor::observe(&mut credits, ts, a.credits);
+                CodexCreditsFloor::observe(&mut credits, ts, a.auxiliary);
                 if let (Some(prev), Some(cur)) = (before, credits) {
                     if prev.balance_x100 != cur.balance_x100 {
                         credit_levels.insert(prev.low_ts_ds, prev.rounded());
@@ -7092,12 +7251,12 @@ impl PreparedHistory {
             let point = series
                 .entry(ts)
                 .or_insert_with(|| history_point(ts, "agy_poll"));
-            let rem = json!((a.rem_pct * 10000.0).round() / 10000.0);
+            let rem = Some((a.rem_pct * 10000.0).round() / 10000.0);
             if a.pool == PoolCode::Gemini {
-                point["gemini_weekly_pct"] = rem;
-                point["gemini_5h_pct"] = json!(a.window_5h_pct);
+                point.gemini_weekly_pct = rem;
+                point.gemini_5h_pct = a.auxiliary;
             } else {
-                point["claude_weekly_pct"] = rem;
+                point.claude_weekly_pct = rem;
             }
         }
 
@@ -7214,28 +7373,23 @@ impl PreparedHistory {
                 .entry(viewport_end)
                 .or_insert_with(|| history_point(viewport_end, "server_step"));
             for point in tail.into_values() {
-                if let Value::Object(fields) = point {
-                    for (key, value) in fields {
-                        if key != "t" && !value.is_null() {
-                            edge[key] = value;
-                        }
-                    }
-                }
+                edge.fold(point);
             }
         }
-        // Archived and recent debits feed the same Codex series in both modes.
-        // Sparkline callers can stop before attribution and event serialization.
-        let mut history = json!({
-            "t": self.now_u, "hours": self.hours,
-            "daemon_gen": self.daemon_gen,
-            "codex_state_rev": self.codex_state_rev,
-            "codex_credits_mode": self.codex_credits_mode,
-            "codex_credits": self.codex_credits,
-            "has_unlinked": false,
-            "truncated": truncated, "event_limit": HISTORY_EVENT_LIMIT,
-            "recent_debits": [], "bucket_events": [],
-        });
-        history["series"] = Value::Array(series.into_values().collect());
+        let mut history = HistoryOutput {
+            t: self.now_u,
+            hours: self.hours,
+            daemon_gen: self.daemon_gen,
+            codex_state_rev: self.codex_state_rev,
+            codex_credits_mode: self.codex_credits_mode,
+            codex_credits: self.codex_credits,
+            has_unlinked: false,
+            truncated,
+            event_limit: HISTORY_EVENT_LIMIT,
+            recent_debits: Vec::new(),
+            bucket_events: Vec::new(),
+            series: series.into_values().collect(),
+        };
         if sparkline_only {
             return Ok(history);
         }
@@ -7291,9 +7445,9 @@ impl PreparedHistory {
             }
             event["t"] = json!(end_sec);
         }
-        history["has_unlinked"] = json!(has_unlinked);
-        history["recent_debits"] = Value::Array(recent_debits);
-        history["bucket_events"] = Value::Array(bucket_events);
+        history.has_unlinked = has_unlinked;
+        history.recent_debits = recent_debits;
+        history.bucket_events = bucket_events;
         Ok(history)
     }
 }
@@ -8342,6 +8496,137 @@ mod attribution_tests {
     }
 
     #[test]
+    fn history_warm_and_raw_match_across_corrections_skew_and_replacement() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let pools = [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude];
+        for i in 0..80 {
+            for pool in pools {
+                let mut a = reading(pool, 1000. + i as f64 * 15., 90. - (i % 30) as f64);
+                a.source_version = Some((if i % 5 == 3 { 1 } else { 2 }, i));
+                a.credits = Some(400. - i as f64);
+                st.retain_anchor(&a);
+            }
+        }
+        st.record_local_debit(2100., PoolCode::Codex, "fixture", 500, 3., 100);
+        let check = |st: &mut NodeState, now: f64| {
+            st.build_live_json(now);
+            for (hours, small) in [(0., false), (168., true), (0.05, false), (0.000001, false)] {
+                let warm = st.history_snapshot(hours, now);
+                assert!(matches!(warm.anchors, HistoryAnchors::Resolved(_)));
+                let mut raw = st.history_snapshot(hours, now);
+                raw.anchors = HistoryAnchors::Raw(st.persisted_anchors.clone());
+                let expected = raw.build_history_json_opts(small).unwrap();
+                let bytes = warm.history_ipc_bytes(small).unwrap();
+                assert_eq!(
+                    bytes,
+                    serde_json::to_vec(&json!({"data":expected,"ok":true})).unwrap()
+                );
+            }
+            for end in [9999, 10000, 15000, skew_end_ds(now), i64::MAX] {
+                let expected = resolve_codex_timeline(
+                    st.persisted_anchors
+                        .iter()
+                        .filter(|a| deciseconds(a.ts_sec) <= end),
+                );
+                let actual = st.visible_codex_anchors(end).collect::<Vec<_>>();
+                assert_eq!(actual.len(), expected.len());
+                for ((floor, a), (other, b)) in actual.into_iter().zip(expected) {
+                    assert!(std::ptr::eq(a, b));
+                    assert_eq!(floor.latest_ds, other.latest_ds);
+                    assert_eq!(floor.rem_pct, other.rem_pct);
+                }
+            }
+        };
+        check(&mut st, 2200.04);
+        let saved = st.history_snapshot(168., 2200.04);
+        let original = st
+            .history_snapshot(168., 2200.04)
+            .history_ipc_bytes(false)
+            .unwrap();
+        for pool in pools {
+            st.retain_anchor(&reading(pool, 2200. + MAX_FUTURE_SKEW_SEC + 0.04, 15.));
+        }
+        assert!(matches!(
+            st.history_snapshot(168., 2199.).anchors,
+            HistoryAnchors::Raw(_)
+        ));
+        check(&mut st, 2199.);
+        check(&mut st, 2200.);
+        check(&mut st, 2200.05);
+        st.retain_anchor(&reading(PoolCode::Gemini, 1105., 25.));
+        assert!(matches!(
+            st.history_snapshot(168., 2200.05).anchors,
+            HistoryAnchors::Raw(_)
+        ));
+        check(&mut st, 2200.05);
+        let mut replacement = st.persisted_anchors.clone();
+        replacement.reverse();
+        st.replace_persisted_anchors(replacement);
+        assert!(st.warm_history(2200.).is_none());
+        check(&mut st, 2200.);
+        assert_eq!(saved.history_ipc_bytes(false).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "run alone in release mode to measure history IPC time and peak process commit"]
+    fn profile_history_ipc() {
+        use crate::process_telemetry::ProcessMonitor;
+        use std::time::Instant;
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.daemon_gen = 1234567890123456;
+        let now = 1_000_000.;
+        for i in 0..60_000 {
+            let t = now - (60_000 - i) as f64 * 10.;
+            for pool in [PoolCode::Codex, PoolCode::Gemini, PoolCode::Claude] {
+                st.retain_anchor(&reading(pool, t, 90. - (i % 500) as f64 * 0.01));
+            }
+        }
+        st.build_live_json(now);
+        for _ in 0..5 {
+            let start = Instant::now();
+            let count = st.credit_winners(deciseconds(now - 30.)).count();
+            eprintln!("credit_winners={count} time={:?}", start.elapsed());
+        }
+        let monitor = ProcessMonitor::default();
+        let commit = || monitor.sample().commit_bytes.unwrap_or_default();
+        let baseline = commit();
+        let mut digest = None;
+        for _ in 0..5 {
+            let (done, stop) = std::sync::mpsc::channel();
+            let peak = std::thread::scope(|scope| {
+                let sampler = scope.spawn(move || {
+                    let mut peak = commit();
+                    while matches!(
+                        stop.recv_timeout(std::time::Duration::from_millis(2)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        peak = peak.max(commit());
+                    }
+                    peak
+                });
+                let start = Instant::now();
+                let snap = st.history_snapshot(168., now);
+                let capture = start.elapsed();
+                let prepared = snap.prepare().unwrap();
+                let prepare = start.elapsed() - capture;
+                let bytes = prepared.build(false).unwrap().ipc_bytes().unwrap();
+                let elapsed = start.elapsed();
+                let hash = blake3::hash(&bytes);
+                assert_eq!(*digest.get_or_insert(hash), hash);
+                eprintln!("capture={capture:?} prepare={prepare:?} total={elapsed:?} bytes={} digest={hash}",bytes.len());
+                done.send(()).unwrap();
+                sampler.join().unwrap()
+            });
+            eprintln!(
+                "peak_delta_mib={:.2}",
+                peak.saturating_sub(baseline) as f64 / 1048576.
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "manual release benchmark with synthetic anchors"]
     fn profile_anchor_snapshots() {
         use std::time::Instant;
@@ -8502,8 +8787,7 @@ mod attribution_tests {
         history_winners(anchors.iter())
             .into_iter()
             .map(|w| {
-                let sample =
-                    history_sample(deciseconds(w.anchor.ts_sec), w.anchor, w.floor, previous);
+                let sample = history_sample(&HistoryReading::new(w.anchor, w.floor), previous);
                 previous = w.floor;
                 sample
             })
@@ -10792,9 +11076,10 @@ mod attribution_tests {
             history = Some(HistoryCycle::start(
                 history,
                 history_sample(
-                    deciseconds(t),
-                    st.persisted_anchors.last().unwrap(),
-                    st.pending_balance[0].codex_floor,
+                    &HistoryReading::new(
+                        st.persisted_anchors.last().unwrap(),
+                        st.pending_balance[0].codex_floor,
+                    ),
                     previous,
                 ),
             ));
@@ -11701,9 +11986,7 @@ mod attribution_tests {
             history = Some(HistoryCycle::start(
                 history,
                 history_sample(
-                    deciseconds(t),
-                    &a,
-                    st.pending_balance[0].codex_floor,
+                    &HistoryReading::new(&a, st.pending_balance[0].codex_floor),
                     previous,
                 ),
             ));
