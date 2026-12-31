@@ -6868,12 +6868,42 @@ impl<'a> From<&'a DebitRow> for HistoryDebit<'a> {
     }
 }
 
+type HistoryRow<'a> = ((i64, u64), HistoryDebit<'a>);
+
+// Stable ordering keeps RAM display fields ahead of matching WAL/archive
+// records. Compact in bounded batches, independent of archive block order.
+fn compact_history_rows(
+    rows: &mut Vec<HistoryRow<'_>>,
+    floors: &[CodexFloor],
+    discarded: &mut DiscardedCodex,
+) -> bool {
+    rows.sort_by_key(|r| r.0);
+    rows.dedup_by_key(|r| r.0);
+    let excess = rows.len().saturating_sub(HISTORY_EVENT_LIMIT);
+    for ((tick, ordinal), row) in rows.drain(..excess) {
+        if row.pool == PoolCode::Codex {
+            discarded.add(
+                floors,
+                tick,
+                ordinal,
+                (row.delta_bp * UBP_PER_BP as f64).round() as i64,
+            );
+        }
+    }
+    excess != 0
+}
+
+fn serialize_model<S: serde::Serializer>(model: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(model)
+}
+
 // Preserve the original sorted JSON keys and omit unlinked on actual debits.
 #[derive(Serialize)]
 struct BucketEvent {
     bp: f64,
     dur: f64,
-    model: String,
+    #[serde(serialize_with = "serialize_model")]
+    model: Arc<str>,
     pool: &'static str,
     t: f64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -6888,7 +6918,7 @@ fn unlinked_events(
     samples: &[HistorySample],
     mut initial_cycle: Option<HistoryCycle>,
     initial_codex_floor: Option<CodexFloor>,
-    rows: &BTreeMap<(i64, u64), HistoryDebit<'_>>,
+    rows: &[HistoryRow<'_>],
     kappa_ubp_per_ktok: &HashMap<String, i64>,
     truncated: bool,
     ticks: &std::ops::RangeInclusive<i64>,
@@ -6968,15 +6998,14 @@ fn unlinked_events(
             let (cur, after) = pair[1];
             // Missing history can neither lend nor borrow. Keep complete
             // context intervals even when their endpoints precede the chart.
-            if prev >= cur
-                || (truncated && rows.first_key_value().is_none_or(|((t, _), _)| prev <= *t))
-            {
+            if prev >= cur || (truncated && rows.first().is_none_or(|((t, _), _)| prev <= *t)) {
                 continue;
             }
             let drop_bp = (before - after) * 100.0;
             let mut local_bp = 0.0;
-            for (&(ts, _), d) in rows
-                .range((prev, 0)..(cur, 0))
+            for ((ts, _), d) in rows[rows.partition_point(|((tick, _), _)| *tick < prev)
+                ..rows.partition_point(|((tick, _), _)| *tick < cur)]
+                .iter()
                 .filter(|(_, d)| d.pool == pool)
             {
                 // Use the current fit only for attribution, preserving the displayed debit.
@@ -6986,7 +7015,7 @@ fn unlinked_events(
                 let bp = d.delta_bp.max(fitted_bp);
                 local_bp += bp;
                 if !codex {
-                    credits.push((ts, bp));
+                    credits.push((*ts, bp));
                 }
             }
             intervals.push(DropInterval {
@@ -7090,11 +7119,17 @@ impl HistoryOutput {
             data: HistoryOutput,
             ok: bool,
         }
-        serde_json::to_vec(&Reply {
-            data: self,
-            ok: true,
-        })
-        .map_err(|e| e.to_string())
+        let mut bytes =
+            Vec::with_capacity(self.series.len() * 260 + self.bucket_events.len() * 96 + 8192);
+        serde_json::to_writer(
+            &mut bytes,
+            &Reply {
+                data: self,
+                ok: true,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(bytes)
     }
 }
 
@@ -7114,14 +7149,16 @@ fn codex_exhausted(base: f64, pending: i128) -> bool {
 // Include each discarded interval at its last debit. The partition boundaries
 // guarantee the same balance at every retained poll as individual replay.
 fn codex_history_debits<'a>(
-    rows: &'a BTreeMap<(i64, u64), HistoryDebit<'_>>,
+    rows: &'a [HistoryRow<'_>],
     discarded: &'a DiscardedCodex,
     start: i64,
     end: i64,
 ) -> impl Iterator<Item = (i64, i128)> + 'a {
-    rows.range((start, 0)..=(end, u64::MAX))
+    rows[rows.partition_point(|((tick, _), _)| *tick < start)
+        ..rows.partition_point(|((tick, _), _)| *tick <= end)]
+        .iter()
         .filter(|(_, row)| row.pool == PoolCode::Codex)
-        .map(|(&(tick, _), row)| (tick, (row.delta_bp * UBP_PER_BP as f64).round() as i128))
+        .map(|((tick, _), row)| (*tick, (row.delta_bp * UBP_PER_BP as f64).round() as i128))
         .chain(
             discarded
                 .intervals
@@ -7138,7 +7175,7 @@ fn rebuild_codex_series(
     anchor_ticks: impl Iterator<Item = i64>,
     credit_levels: BTreeMap<i64, f64>,
     discarded: &DiscardedCodex,
-    rows: &BTreeMap<(i64, u64), HistoryDebit<'_>>,
+    rows: &[HistoryRow<'_>],
     visible: &std::ops::RangeInclusive<i64>,
     viewport_end: i64,
 ) {
@@ -7429,13 +7466,25 @@ impl PreparedHistory {
         // Keep only the newest keys while streaming blocks in arbitrary order.
         let mut truncated = self.wal_truncated;
         let mut discarded = self.discarded;
-        let mut rows = BTreeMap::new();
-        for row in &self.debits {
-            rows.insert(
+        const BATCH: usize = HISTORY_EVENT_LIMIT + HISTORY_EVENT_LIMIT / 2;
+        let estimate = self
+            .blocks
+            .iter()
+            .filter(|b| {
+                b.max_ts_ds >= *self.attribution_ticks.start()
+                    && b.min_ts_ds <= *self.attribution_ticks.end()
+            })
+            .fold(self.debits.len() + self.uncompacted_debits.len(), |n, b| {
+                n.saturating_add(b.records)
+            });
+        let mut rows = Vec::with_capacity(estimate.min(BATCH));
+        rows.extend(self.debits.iter().rev().map(|row| {
+            (
                 (deciseconds(row.t), row.event_ordinal),
                 HistoryDebit::from(row),
-            );
-        }
+            )
+        }));
+        let mut cutoff = None;
         let mut merge = |d: &ColumnarDebitRecord| -> Result<(), String> {
             let origin = self
                 .interner
@@ -7446,34 +7495,33 @@ impl PreparedHistory {
                 .model_name(d.model_id)
                 .ok_or_else(|| format!("unresolved history model ID {}", d.model_id))?;
             let key = (d.ts_ds, d.event_ordinal);
-            if rows.len() == HISTORY_EVENT_LIMIT
-                && rows.first_key_value().is_some_and(|(k, _)| key < *k)
-            {
+            if rows.len() == BATCH {
+                truncated |= compact_history_rows(&mut rows, &floors, &mut discarded);
+                if rows.len() == HISTORY_EVENT_LIMIT {
+                    cutoff = Some(rows[0].0);
+                }
+            }
+            if cutoff.is_some_and(|first| key < first) {
                 truncated = true;
                 if d.pool == PoolCode::Codex {
                     discarded.add(&floors, d.ts_ds, d.event_ordinal, d.actual_ubp);
                 }
                 return Ok(());
             }
-            rows.entry(key).or_insert_with(|| HistoryDebit {
-                t: d.ts_ds as f64 / 10.0,
-                ts: None,
-                origin_node: origin,
-                channel: debit_channel(d.pool),
-                model,
-                pool: d.pool,
-                delta_bp: d.actual_ubp as f64 / UBP_PER_BP as f64,
-                equiv_out_tokens: d.equiv_out_tokens,
-                elapsed_sec: d.elapsed_ds as f64 / 10.0,
-            });
-            if rows.len() > HISTORY_EVENT_LIMIT {
-                truncated = true;
-                let ((tick, ordinal), row) = rows.pop_first().unwrap();
-                if row.pool == PoolCode::Codex {
-                    let amount = (row.delta_bp * UBP_PER_BP as f64).round() as i64;
-                    discarded.add(&floors, tick, ordinal, amount);
-                }
-            }
+            rows.push((
+                key,
+                HistoryDebit {
+                    t: d.ts_ds as f64 / 10.0,
+                    ts: None,
+                    origin_node: origin,
+                    channel: debit_channel(d.pool),
+                    model,
+                    pool: d.pool,
+                    delta_bp: d.actual_ubp as f64 / UBP_PER_BP as f64,
+                    equiv_out_tokens: d.equiv_out_tokens,
+                    elapsed_sec: d.elapsed_ds as f64 / 10.0,
+                },
+            ));
             Ok(())
         };
         for d in self.uncompacted_debits {
@@ -7486,6 +7534,9 @@ impl PreparedHistory {
             self.attribution_ticks,
             merge,
         );
+        if result.is_ok() {
+            truncated |= compact_history_rows(&mut rows, &floors, &mut discarded);
+        }
         timing.archive_merge_us = archive.elapsed().as_micros() as u64;
         result?;
         // Within one plateau effective spending is monotonic under the final
@@ -7586,18 +7637,18 @@ impl PreparedHistory {
             );
         }
         let has_unlinked = !bucket_events.is_empty();
-        let rows = rows.split_off(&(*self.ticks.start(), 0));
+        let rows = &rows[rows.partition_point(|((tick, _), _)| *tick < *self.ticks.start())..];
         let end_ts = rfc3339_ds(viewport_end);
         let recent_debits: Vec<Value> = rows
             .iter()
             .rev()
             .take(80)
-            .map(|(&(tick, _), d)| {
+            .map(|((tick, _), d)| {
                 let ts = if d.t > end_sec {
                     Cow::Borrowed(end_ts.as_str())
                 } else {
                     d.ts.map(Cow::Borrowed)
-                        .unwrap_or_else(|| Cow::Owned(rfc3339_ds(tick)))
+                        .unwrap_or_else(|| Cow::Owned(rfc3339_ds(*tick)))
                 };
                 json!({
                     "ts": ts,
@@ -7612,13 +7663,19 @@ impl PreparedHistory {
             })
             .collect();
         bucket_events.reserve_exact(rows.len());
-        bucket_events.extend(rows.into_values().map(|d| BucketEvent {
-            t: d.t.min(end_sec),
-            pool: d.pool.as_str(),
-            model: d.model.to_owned(),
-            bp: (d.delta_bp * 100.0).round() / 100.0,
-            dur: (d.elapsed_sec * 10.0).round() / 10.0,
-            unlinked: false,
+        let mut models = HashMap::<&str, Arc<str>>::new();
+        bucket_events.extend(rows.iter().map(|(_, d)| {
+            BucketEvent {
+                t: d.t.min(end_sec),
+                pool: d.pool.as_str(),
+                model: models
+                    .entry(d.model)
+                    .or_insert_with(|| Arc::from(d.model))
+                    .clone(),
+                bp: (d.delta_bp * 100.0).round() / 100.0,
+                dur: (d.elapsed_sec * 10.0).round() / 10.0,
+                unlinked: false,
+            }
         }));
         if has_unlinked {
             bucket_events.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
@@ -13415,6 +13472,49 @@ mod attribution_tests {
     }
 
     #[test]
+    fn history_batches_keep_ram_priority_and_count_discarded_overlap_once() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        st.record_local_debit(100., PoolCode::Codex, "test", 1000, 1., 0);
+        let debit = st.debits.back().unwrap();
+        let make = |ordinal: u64, ram: bool| {
+            let mut d = HistoryDebit::from(debit);
+            d.ts = ram.then_some("preferred");
+            d.delta_bp = 1.;
+            ((1000, ordinal), d)
+        };
+        let floor = CodexFloor {
+            start_ds: 900,
+            latest_ds: 1100,
+            confirmed_ds: 950,
+            rem_pct: 99.,
+            cycle_base: 0,
+            new_cycle: false,
+            bind_next_reset: false,
+        };
+        let mut discarded = DiscardedCodex::default();
+        let limit = HISTORY_EVENT_LIMIT as u64;
+        let mut rows = vec![make(limit, true)];
+        rows.extend((1..=limit).rev().map(|i| make(i, false)));
+        assert!(!compact_history_rows(&mut rows, &[floor], &mut discarded));
+        for high in [limit + 1, limit + 2] {
+            rows.extend([make(high, false), make(1, false), make(limit, false)]);
+            assert!(compact_history_rows(&mut rows, &[floor], &mut discarded));
+            assert_eq!(rows.len(), HISTORY_EVENT_LIMIT);
+            assert_eq!(rows[0].0, (1000, high - limit + 1));
+            assert_eq!(rows.last().unwrap().0, (1000, high));
+            assert_eq!(
+                rows.iter().find(|r| r.0 == (1000, limit)).unwrap().1.ts,
+                Some("preferred")
+            );
+        }
+        assert_eq!(
+            discarded.intervals.values().next().unwrap().sum_ubp,
+            2 * i128::from(UBP_PER_BP)
+        );
+    }
+
+    #[test]
     fn scheduled_reset_separates_falling_samples_and_excludes_late_credit() {
         let dir = crate::regression::TestDir::new();
         let mut st = dir.boot();
@@ -13422,7 +13522,7 @@ mod attribution_tests {
             st.record_local_debit(190., pool, "test", 1000, 1., 0);
             let mut d = st.debits.back().unwrap().clone();
             d.delta_bp = 100.;
-            let rows = BTreeMap::from([((1900, d.event_ordinal), HistoryDebit::from(&d))]);
+            let rows = Vec::from([((1900, d.event_ordinal), HistoryDebit::from(&d))]);
             // Exercise a visible drop at each pool's official resolution.
             let step = if pool == PoolCode::Codex { 1. } else { 0.5 };
             let mid = 90. - step;
@@ -13468,7 +13568,7 @@ mod attribution_tests {
             ),
             None,
             None,
-            &BTreeMap::from([((1750, debit.event_ordinal), HistoryDebit::from(&debit))]),
+            &Vec::from([((1750, debit.event_ordinal), HistoryDebit::from(&debit))]),
             &HashMap::new(),
             false,
             &(0..=2000),
@@ -13492,7 +13592,7 @@ mod attribution_tests {
             .debits
             .iter()
             .map(|d| ((deciseconds(d.t), d.event_ordinal), HistoryDebit::from(d)))
-            .collect();
+            .collect::<Vec<_>>();
         let mut events = Vec::new();
         unlinked_events(
             pool,
