@@ -336,11 +336,20 @@ struct TickLabel {
     track: Track,
     index: usize,
     bounds: Rect,
-    target: f64,
+    visual_unix: f64,
+    mark_unix: f64,
     text: String,
     light: f32,
     rank: u8,
 }
+impl TickLabel {
+    // Calendar conversion is needed only on activation. Use the painted
+    // drum position even if the viewport has advanced before the click.
+    fn target(&self) -> f64 {
+        tick_target(self.track, self.visual_unix, self.mark_unix)
+    }
+}
+
 #[derive(Default)]
 pub struct Faders {
     // Paint-only state. A hover must never drive apply() or change the viewport.
@@ -473,7 +482,8 @@ impl Faders {
                         track,
                         index: i,
                         bounds: Rect::new(x - label.radius, y, 2. * label.radius, CAPSULE),
-                        target: tick_target(track, d.visual_unix, label.line.unix),
+                        visual_unix: d.visual_unix,
+                        mark_unix: label.line.unix,
                         text: label.line.label.clone(),
                         light: label.light,
                         rank: label.rank,
@@ -513,7 +523,7 @@ impl Faders {
             Button::Tick(n) => {
                 let tick = &self.ticks[n];
                 if tick.track == Track::Time
-                    && let Some(t) = local_time(tick.target)
+                    && let Some(t) = local_time(tick.target())
                 {
                     return format!(
                         "点击跳转到 {:02}:{:02} · 右键或 Shift+左键 −1 分钟 · 滚轮调分钟",
@@ -565,7 +575,7 @@ impl Faders {
         let timestamp = |date: chrono::DateTime<Local>| date.timestamp() as f64 + (t - t.floor());
         let raw = match button {
             Button::Tick(n) if matches!(action, DateAction::Click { reverse: false }) => {
-                self.ticks[n].target
+                self.ticks[n].target()
             }
             Button::Hour(_) => seconds(3600.),
             Button::Minute(_) => seconds(60.),
@@ -1552,7 +1562,7 @@ mod tests {
         let p = pt(r.x + r.w / 2., r.y + r.h / 2.);
         let key = f.date_at(p).unwrap();
         assert_eq!(super::Button::date(key), super::Button::Tick(n));
-        let t = tick.target;
+        let t = tick.target();
         let stamp = super::local_time(t).unwrap().format("%H:%M").to_string();
         assert!(f.button_hint(key).contains(&stamp));
         assert!(f.is_hovering_date(p) && f.cursor_detent(p).is_none());
@@ -1666,6 +1676,45 @@ mod tests {
         }
     }
     #[test]
+    fn deferred_ticks_use_painted_time_even_after_motion() {
+        let mut f = hover_pair();
+        let painted = f.drums.each_ref().map(|d| d.visual_unix);
+        for d in &mut f.drums {
+            d.visual_unix += 3600.;
+        }
+        assert!(f.ticks.iter().any(|t| t.track == super::Track::Date));
+        for t in &f.ticks {
+            assert_eq!(
+                t.target(),
+                super::tick_target(t.track, painted[t.index], t.mark_unix)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "compare calendar work over one second of Fluid animation"]
+    fn profile_fader_ticks() {
+        let mut f = hover_pair();
+        for eager in [true, false, true, false] {
+            let start = Instant::now();
+            for _ in 0..200 {
+                f.prepare_ticks(Default::default());
+                if eager {
+                    for t in &f.ticks {
+                        std::hint::black_box(t.target());
+                    }
+                }
+                std::hint::black_box(&f.ticks);
+            }
+            eprintln!(
+                "eager={eager} labels={} elapsed={:?}",
+                f.ticks.len(),
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
     fn projected_dates_select_the_painted_tick() {
         let h = History {
             t: Some(1800000037.),
@@ -1678,10 +1727,10 @@ mod tests {
         let label = pair
             .ticks
             .iter()
-            .find(|l| l.index == 0 && l.target < v.range(&h).0)
+            .find(|l| l.index == 0 && l.target() < v.range(&h).0)
             .unwrap();
         let r = label.bounds;
-        let target = label.target;
+        let target = label.target();
         let p = pt(r.x + r.w / 2., r.y + r.h / 2.);
         assert!(pair.adjust_date(p, super::DateAction::Click { reverse: false }, &mut v, &h));
         assert_eq!(v.range(&h).0, target);
