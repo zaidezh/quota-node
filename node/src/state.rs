@@ -518,6 +518,7 @@ fn resolve_ordered_codex<'a>(
 // strictly before every outstanding vote, keeping ties in the mutable tail.
 #[derive(Default)]
 struct RecoveryIndex {
+    sealed_before: Option<i64>,
     scanned: usize,
     tail: Vec<usize>,
     incarnations: HashMap<String, Option<u32>>,
@@ -528,6 +529,8 @@ struct RecoveryIndex {
 
 impl RecoveryIndex {
     fn seal_before(&mut self, anchors: &[AnchorRecord], limit: i64) {
+        debug_assert!(self.sealed_before.is_none_or(|t| t <= limit));
+        self.sealed_before = Some(limit);
         let mut sealed = Vec::new();
         self.tail
             .extend((self.scanned..anchors.len()).filter(|&i| anchors[i].is_codex_vote()));
@@ -556,6 +559,15 @@ fn resolve_replay<'a>(
     let Some(index) = recovery else {
         return resolve_codex_timeline(anchors.iter().filter(|a| deciseconds(a.ts_sec) <= end));
     };
+    resolve_tail(index, anchors, end, &mut index.incarnations.clone())
+}
+
+fn resolve_tail<'a>(
+    index: &RecoveryIndex,
+    anchors: &'a [AnchorRecord],
+    end: i64,
+    incarnations: &mut HashMap<String, Option<u32>>,
+) -> Vec<(CodexFloor, &'a AnchorRecord)> {
     let mut ordered: Vec<_> = index
         .tail
         .iter()
@@ -568,7 +580,7 @@ fn resolve_replay<'a>(
         .filter(|a| deciseconds(a.ts_sec) <= end)
         .collect();
     ordered.sort_by_key(|a| (deciseconds(a.ts_sec), a.origin_node.as_str()));
-    resolve_ordered_codex(&ordered, index.floor, &mut index.incarnations.clone())
+    resolve_ordered_codex(&ordered, index.floor, incarnations)
 }
 
 #[derive(Clone, Copy)]
@@ -1603,6 +1615,14 @@ struct CachedOfficialStep {
     floor: Option<CodexFloor>,
 }
 
+// All winners borrow elements of the same contiguous input slice.
+fn anchor_index(anchors: &[AnchorRecord], anchor: &AnchorRecord) -> usize {
+    let source =
+        (std::ptr::from_ref(anchor).addr() - anchors.as_ptr().addr()) / size_of::<AnchorRecord>();
+    debug_assert!(std::ptr::eq(&anchors[source], anchor));
+    source
+}
+
 struct CachedOfficialSteps {
     pace: pace::Series,
     incarnations: HashMap<String, Option<u32>>,
@@ -1625,6 +1645,34 @@ impl CachedOfficialSteps {
             }
         };
         self.last_included_ts.is_none_or(visible) && !self.next_future_ts.is_some_and(visible)
+    }
+
+    fn repair_codex_tail(&mut self, index: &RecoveryIndex, anchors: &[AnchorRecord]) -> bool {
+        let Some(limit) = index.sealed_before else {
+            return false;
+        };
+        if self.next_future_ts.is_some() {
+            return false;
+        }
+        let Some(steps) = Arc::get_mut(&mut self.steps) else {
+            return false;
+        };
+        let prefix = steps.partition_point(|s| s.floor.unwrap().latest_ds < limit);
+        steps.truncate(prefix);
+        self.incarnations.clone_from(&index.incarnations);
+        for (floor, anchor) in resolve_tail(index, anchors, i64::MAX, &mut self.incarnations) {
+            steps.push(CachedOfficialStep {
+                source: anchor_index(anchors, anchor),
+                ts_sec: floor.latest_ds as f64 / 10.,
+                rem_pct: floor.rem_pct,
+                reset_ts_sec: anchor.reset_ts_sec,
+                cycle_base: floor.cycle_base,
+                floor: Some(floor),
+            });
+        }
+        let ts = anchors.last().unwrap().ts_sec;
+        self.last_included_ts = Some(self.last_included_ts.map_or(ts, |last| last.max(ts)));
+        true
     }
 
     // Strictly later ticks cannot change a prior winner. Keep the incarnation
@@ -1771,6 +1819,9 @@ pub struct NodeState {
     anchor_version_index: AnchorVersionIndex,
     // Includes dormant votes beyond the live tip. Compaction retains every vote.
     max_codex_vote_ds: Option<i64>,
+    // The live checkpoint retains vote indices only. Debit recovery always
+    // uses the current archive and WAL, never the startup debit index.
+    live_replay: Arc<RecoveryIndex>,
     // Skip WAL and archive scans on ordinary live broadcasts.
     max_debit_ds: Option<i64>,
     pub series: VecDeque<Arc<Value>>,
@@ -1868,6 +1919,7 @@ impl NodeState {
             official_steps_cache: Default::default(),
             anchor_version_index: HashMap::new(),
             max_codex_vote_ds: None,
+            live_replay: Default::default(),
             max_debit_ds: None,
             series: VecDeque::with_capacity(8192),
             cloud_bursts: Default::default(),
@@ -2355,6 +2407,8 @@ impl NodeState {
                 }
             }
         }
+        index.debits.clear();
+        self.live_replay = Arc::new(index);
         self.prune_rates(self.boot_unix);
         self.live_events_enabled = true;
         Ok(())
@@ -2612,6 +2666,33 @@ impl NodeState {
         self.record_anchor_at(anchor, broadcast, persist, now)
     }
 
+    // Seal only ticks strictly older than the correction, current tip and
+    // provisional calibration. The ten-second margin amortizes short bursts
+    // of out-of-order polls. It is not an admission or retention cutoff.
+    fn live_vote_index(&mut self, tick: i64) -> Option<Arc<RecoveryIndex>> {
+        let max = self.max_codex_vote_ds?;
+        let late = tick <= max;
+        if !late && self.persisted_anchors.len() - self.live_replay.scanned < 256 {
+            return None;
+        }
+        let idx = PoolCode::Codex as usize;
+        let tip = self.pending_balance[idx].codex_floor?.latest_ds;
+        let cal = self.last_same_tick_cal[idx]
+            .as_ref()
+            .map_or(tip, |c| c.anchor_ts_ds);
+        let required = tick.min(tip).min(cal);
+        if self.live_replay.sealed_before.is_some_and(|t| t > required) {
+            // An older correction needs the original unsealed input.
+            self.live_replay = Default::default();
+        }
+        let index = Arc::get_mut(&mut self.live_replay)?;
+        let limit = required.min(max.saturating_sub(100));
+        if index.sealed_before.is_none_or(|t| t < limit) {
+            index.seal_before(&self.persisted_anchors, limit);
+        }
+        late.then(|| Arc::clone(&self.live_replay))
+    }
+
     fn record_anchor_at(
         &mut self,
         anchor: AnchorRecord,
@@ -2638,7 +2719,13 @@ impl NodeState {
             prior.last_rank_rem_pct,
             prior.reset_ts_sec,
         );
-        let accepted = self.record_anchor_indexed(anchor, broadcast, persist, now_u, None);
+        let replay = if persist && pool == PoolCode::Codex {
+            self.live_vote_index(deciseconds(anchor.ts_sec))
+        } else {
+            None
+        };
+        let accepted =
+            self.record_anchor_indexed(anchor, broadcast, persist, now_u, replay.as_deref());
         if accepted && self.live_events_enabled {
             // Replayed, deferred and losing peer votes must never verify a forecast.
             let current = &self.pools[pool as usize];
@@ -3328,10 +3415,11 @@ impl NodeState {
         let mut debits = Vec::new();
         let mut restored = BTreeMap::<i64, i128>::new();
         let mut seen = HashSet::new();
+        let recovery_debits = recovery.filter(|_| !persist);
         let mut restore = |d: &ColumnarDebitRecord| {
             if d.pool != PoolCode::Codex
                 || d.event_ordinal >= late.event_ordinal
-                || (recovery.is_none() && !seen.insert(d.event_ordinal))
+                || (recovery_debits.is_none() && !seen.insert(d.event_ordinal))
             {
                 return;
             }
@@ -3347,7 +3435,7 @@ impl NodeState {
         } else {
             start
         };
-        if let Some(index) = recovery {
+        if let Some(index) = recovery_debits {
             for (_, d) in index.debits.range((from, 0)..) {
                 restore(d);
             }
@@ -3382,6 +3470,9 @@ impl NodeState {
         // Replaying old corrections must not resurrect expired rate entries.
         // Future peer ticks cannot advance the local retention window.
         credits.prune_drops(now_u.min(floor.latest_ds as f64 / 10.));
+        credits
+            .ratio
+            .reuse_prefix(&mut self.codex_credits.ratio, late_ds);
         self.codex_credits = credits;
         self.pools[idx] =
             PoolGauge::from_anchor(&latest, floor.rem_pct, pending.effective_pending());
@@ -4238,6 +4329,7 @@ impl NodeState {
             .collect();
         self.store.metrics.total_anchors_in_ram = anchors.len();
         self.persisted_anchors = anchors;
+        self.live_replay = Default::default();
         self.official_steps_cache = Default::default();
     }
 
@@ -4251,6 +4343,13 @@ impl NodeState {
             // floor rebuild are one mutation, regardless of the suffix length.
             self.codex_state_rev = self.codex_state_rev.saturating_add(1);
             let tick = deciseconds(anchor.ts_sec);
+            if self
+                .live_replay
+                .sealed_before
+                .is_some_and(|limit| tick < limit)
+            {
+                self.live_replay = Default::default();
+            }
             self.max_codex_vote_ds = self.max_codex_vote_ds.max(Some(tick));
             if let Some((inc, _)) = anchor.source_version {
                 let origin = self
@@ -4269,10 +4368,11 @@ impl NodeState {
             .get_mut()
             .unwrap();
         if anchor.eligible()
-            && !slot
-                .as_mut()
-                .and_then(Arc::get_mut)
-                .is_some_and(|cache| cache.try_append(anchor, self.persisted_anchors.len() - 1))
+            && !slot.as_mut().and_then(Arc::get_mut).is_some_and(|cache| {
+                cache.try_append(anchor, self.persisted_anchors.len() - 1)
+                    || (anchor.pool == PoolCode::Codex
+                        && cache.repair_codex_tail(&self.live_replay, &self.persisted_anchors))
+            })
         {
             *slot = None;
         }
@@ -4951,11 +5051,7 @@ impl NodeState {
                     low_water = anchor.rem_pct;
                 }
             }
-            // All winners borrow elements of the same contiguous input slice.
-            let source = (std::ptr::from_ref(anchor).addr()
-                - self.persisted_anchors.as_ptr().addr())
-                / size_of::<AnchorRecord>();
-            debug_assert!(std::ptr::eq(&self.persisted_anchors[source], anchor));
+            let source = anchor_index(&self.persisted_anchors, anchor);
             steps.push(CachedOfficialStep {
                 source,
                 ts_sec: floor.map_or(anchor.ts_sec, |f| f.latest_ds as f64 / 10.),
@@ -8540,6 +8636,141 @@ mod attribution_tests {
                     .unwrap();
                 assert_eq!(history["daemon_gen"], gen);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "release profile of late Codex polls and the following live request"]
+    fn profile_late_codex_live() {
+        use std::time::Instant;
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        let now = 1_000_000.;
+        let poll = |t: f64| {
+            let mut a = reading(PoolCode::Codex, t, 41.);
+            a.credits = Some(if t < now - 1000. { 2500. } else { 2400. });
+            a
+        };
+        for i in 0..143_000 {
+            st.record_anchor(poll(now - 143_000. + i as f64), true, true);
+        }
+        for pool in [PoolCode::Gemini, PoolCode::Claude] {
+            for i in 0..25_000 {
+                st.retain_anchor(&reading(pool, now - 25_000. + i as f64, 60.));
+            }
+        }
+        assert_eq!(st.persisted_anchors.len(), 193_000);
+        st.daemon_gen = 1;
+        let live = |st: &NodeState, t| {
+            let start = Instant::now();
+            let job = st.ratio_rebuild(t);
+            let rebuilt = job.is_some();
+            if let Some(job) = job {
+                st.publish_ratio(t, job.run().unwrap());
+            }
+            let ratio = start.elapsed();
+            let mut value = st.build_live_json(t);
+            let elapsed = start.elapsed();
+            value["updated_at"] = Value::Null;
+            let hash = blake3::hash(&serde_json::to_vec(&value).unwrap());
+            eprintln!("ratio={ratio:?} rebuilt={rebuilt} live={elapsed:?} hash={hash}");
+        };
+        live(&st, now);
+        for (i, offsets) in [
+            vec![-0.4],
+            vec![-0.2],
+            vec![-0.4, -0.3],
+            vec![-0.1, -0.1],
+            vec![0.],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let t = now + i as f64 * 30.;
+            st.record_anchor(poll(t), true, true);
+            let start = Instant::now();
+            for offset in offsets {
+                st.record_anchor(poll(t + offset), true, true);
+            }
+            eprintln!("offsets={offsets:?} ingest={:?}", start.elapsed());
+            live(&st, t + 1.);
+        }
+    }
+
+    #[test]
+    fn late_codex_tail_matches_unindexed_replay_and_preserves_prior_ratio() {
+        let dirs = [TestDir::new(), TestDir::new()];
+        let mut fast = dirs[0].boot();
+        let mut full = dirs[1].boot();
+        full.daemon_gen = fast.daemon_gen;
+        full.incarnation = fast.incarnation;
+        let now = 2000.;
+        let poll = |t, credits| {
+            let mut a = reading(PoolCode::Codex, t, 41.);
+            a.credits = Some(credits);
+            a
+        };
+        let render = |s: &NodeState| {
+            if let Some(job) = s.ratio_rebuild(now) {
+                s.publish_ratio(now, job.run().unwrap());
+            }
+            let mut live = s.build_live_json(now);
+            live["updated_at"] = Value::Null;
+            live
+        };
+        for s in [&mut fast, &mut full] {
+            for i in 0..600 {
+                s.record_anchor_at(
+                    poll(1000. + i as f64, if i < 200 { 2500. } else { 2400. }),
+                    true,
+                    true,
+                    now,
+                );
+            }
+            s.record_local_debit(1598.7, PoolCode::Codex, "fixture", 1234, 1., 0);
+            assert!(s.ratio_rebuild(now).is_some());
+            render(s);
+        }
+        for (i, (t, credits)) in [
+            (1598.9, 2400.),
+            (1598.9, 2400.),
+            (1598.6, 2400.),
+            (1599., 2400.),
+            (1600., 2399.),
+            (1599.9, 2398.),
+            (1100.2, 2499.),
+            (1600.2, 2397.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = poll(t, credits);
+            let got = fast.record_anchor_at(a.clone(), true, true, now);
+            let expected = full.record_anchor_indexed(a, true, true, now, None);
+            assert_eq!(got, expected, "{i}");
+            if i == 0 {
+                assert!(fast.live_replay.tail.len() < 20);
+                assert!(fast.official_steps_cache[PoolCode::Codex as usize]
+                    .get_mut()
+                    .unwrap()
+                    .is_some());
+                assert!(fast.ratio_rebuild(now).is_none());
+            }
+            if i == 4 || i == 6 {
+                assert!(fast.ratio_rebuild(now).is_some());
+            }
+            full.official_steps_cache = Default::default();
+            assert_eq!(fast.fitter, full.fitter, "{i}");
+            assert_eq!(render(&fast), render(&full), "{i}");
+            assert_eq!(
+                fast.history_snapshot(1., now)
+                    .history_ipc_bytes(false)
+                    .unwrap(),
+                full.history_snapshot(1., now)
+                    .history_ipc_bytes(false)
+                    .unwrap(),
+                "{i}"
+            );
         }
     }
 

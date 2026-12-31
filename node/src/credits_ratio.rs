@@ -255,6 +255,18 @@ fn profile<'a>(node: &NodeState, fit: &'a ConsensusFitter, id: u16) -> Option<&'
 }
 
 impl RatioCache {
+    // RatioInputs reads winners only through the last drop. A later vote
+    // cannot change that prefix. Existing debit, projection and fit checks
+    // still apply to both published and in-flight snapshots.
+    pub(crate) fn reuse_prefix(&mut self, previous: &mut Self, corrected: i64) {
+        if self.last_drop.is_some_and(|t| t < corrected)
+            && self.last_drop == previous.last_drop
+            && self.prior_drop == previous.prior_drop
+        {
+            std::mem::swap(self, previous);
+        }
+    }
+
     pub fn checkpoint(&self) -> Self {
         Self {
             last_drop: self.last_drop,
