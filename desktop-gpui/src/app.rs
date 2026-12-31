@@ -136,6 +136,7 @@ enum Choice {
     RadarPreview,
     Onboard(pages::onboarding::Action),
     Radar(pages::radar::Action),
+    Updater(pages::updater::Action),
     Setting(usize),
     Refresh,
     Pause,
@@ -240,6 +241,7 @@ pub struct QuotaGpuiApp {
     inputs: Inputs,
     network: pages::mesh::Network,
     compacting: bool,
+    updater: pages::updater::Panel,
     radar_edit: Option<String>,
     setting: usize,
     paused: bool,
@@ -638,6 +640,7 @@ impl QuotaGpuiApp {
             inputs: Inputs::default(),
             network: Default::default(),
             compacting: false,
+            updater: Default::default(),
             radar_edit: None,
             setting: 0,
             paused: false,
@@ -950,6 +953,7 @@ impl QuotaGpuiApp {
         cx: &mut Context<Self>,
     ) {
         match event {
+            Update::Updater { requested, result } => self.receive_update(requested, result),
             Update::Radar(result) => match result {
                 Ok(full) => self.radar = Some(full),
                 Err(e) => {
@@ -1029,6 +1033,7 @@ impl QuotaGpuiApp {
                 self.publish_shell();
             }
             Update::Live(None) => {
+                self.updater.status = None;
                 if self.pending_pace.take().is_some() {
                     self.notice = "节点离线，窗口未确认";
                     self.feedback = self.notice.into();
@@ -1163,6 +1168,12 @@ impl QuotaGpuiApp {
         }
         self.menu = None;
         let choice = match choice {
+            Choice::Updater(pages::updater::Action::Show) => {
+                self.query = "软件更新".into();
+                self.setting = 9;
+                self.settings_scroll.set_offset(Default::default());
+                Choice::Page(Page::Settings)
+            }
             Choice::Page(Page::Quota) if self.view == QuotaView::Heatmap => {
                 Choice::View(self.last_chart)
             }
@@ -1181,6 +1192,7 @@ impl QuotaGpuiApp {
                 self.page = p;
                 self.radar_edit = None;
                 if p == Page::Settings {
+                    self.update_action(pages::updater::Action::Read);
                     let _ = self.control.send(Command::RadarRead);
                 }
                 self.searching = false;
@@ -1290,6 +1302,7 @@ impl QuotaGpuiApp {
             ),
             Choice::RadarPreview => self.radar_preview = !self.radar_preview,
             Choice::Onboard(a) => self.onboard(a, window, cx),
+            Choice::Updater(a) => self.update_action(a),
             Choice::Radar(a) => self.radar_action(a, window, cx),
             Choice::Setting(i) => {
                 self.radar_edit = None;

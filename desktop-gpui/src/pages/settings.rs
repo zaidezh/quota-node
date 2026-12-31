@@ -305,6 +305,7 @@ impl QuotaGpuiApp {
             };
         }
         match item.id {
+            "updater" => self.update_controls(cx),
             "reset_radar" => self.radar_controls(cx),
             "onboarding" => r.child(b(
                 0,
@@ -686,6 +687,7 @@ impl EntityInputHandler for QuotaGpuiApp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Field {
+    Mirror,
     Pace,
     Alias(usize),
     Proxy,
@@ -823,6 +825,7 @@ impl QuotaGpuiApp {
         self.inputs.active = None;
         self.composition.clear();
         match f {
+            Field::Mirror => self.update_action(super::updater::Action::SaveMirror),
             Field::Pace => {
                 if let Some(v) = pace(
                     self.inputs

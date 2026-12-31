@@ -5,6 +5,7 @@ const CAPTION_WIDTH: f32 = 46.;
 const REFRESH_WIDTH: f32 = 46.;
 const REFRESH_GAP: f32 = 10.;
 const IDENTITY_WIDTH: f32 = 360.;
+const UPDATE_WIDTH: f32 = 168.;
 const LABELS: [&str; 6] = ["额度", "网络·传输", "引擎·存储", "任务栏", "设置", "诊断"];
 const WINDOWS: [(u16, &str); 6] = [
     (3, "3h"),
@@ -198,6 +199,20 @@ impl QuotaGpuiApp {
             .filter(|s| !s.is_empty())
             .unwrap_or(env!("CARGO_PKG_VERSION"))
     }
+    fn update_badge(&self) -> Option<(&'static str, &str)> {
+        self.rtt?;
+        self.updater.status.as_ref()?.badge()
+    }
+
+    fn identity_width(&self) -> f32 {
+        IDENTITY_WIDTH
+            + if self.update_badge().is_some() {
+                UPDATE_WIDTH
+            } else {
+                0.
+            }
+    }
+
     // GPUI 0.3 replays ordinary hitboxes on cached frames, but clears the
     // separate window_control_hitboxes list. Register just the four transparent
     // native targets on every frame, keeping the complete visual row cached.
@@ -220,7 +235,7 @@ impl QuotaGpuiApp {
                     .absolute()
                     .inset_0()
                     .flex()
-                    .pl(px(IDENTITY_WIDTH))
+                    .pl(px(self.identity_width()))
                     .child(
                         div()
                             .flex_1()
@@ -256,7 +271,7 @@ impl QuotaGpuiApp {
                 .child(glyph)
         };
         let identity = div()
-            .w(px(IDENTITY_WIDTH))
+            .w(px(self.identity_width()))
             .flex_none()
             .flex()
             .items_center()
@@ -290,6 +305,23 @@ impl QuotaGpuiApp {
                         "离线".into()
                     }),
             )
+            .when_some(self.update_badge(), |d, (label, version)| {
+                d.child(
+                    self.button(
+                        9800,
+                        format!("{label} v{version}"),
+                        true,
+                        Choice::Updater(pages::updater::Action::Show),
+                        cx,
+                    )
+                    .ml(px(8.))
+                    .rounded_full()
+                    .max_w(px(UPDATE_WIDTH - 8.))
+                    .truncate()
+                    .text_color(rgb(COLORS[1]))
+                    .hover(|s| s.bg(rgb(ACTIVE_BG))),
+                )
+            })
             .child(div().ml(px(14.)).child(title))
             .when(self.dev_mode, |d| {
                 d.child(div().ml(px(8.)).text_color(rgb(ACCENT)).child("DEV"))

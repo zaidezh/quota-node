@@ -1,6 +1,7 @@
 #[path = "event_index.rs"]
 mod event_index;
 pub mod diagnostics;
+pub mod updater;
 use event_index::EventIndex;
 pub(crate) use event_index::family_color;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -721,6 +722,7 @@ pub fn pool_names() -> [String; 3] {
 struct Response<T> {
     ok: bool,
     data: Option<T>,
+    error: Option<String>,
 }
 
 fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
@@ -728,10 +730,13 @@ fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let response: Response<T> = serde_json::from_slice(line).map_err(|_| io::ErrorKind::InvalidData)?;
-    response
-        .data
-        .filter(|_| response.ok)
-        .ok_or(io::ErrorKind::InvalidData.into())
+    if !response.ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            response.error.unwrap_or_else(|| "节点拒绝操作".into()),
+        ));
+    }
+    response.data.ok_or(io::ErrorKind::InvalidData.into())
 }
 
 fn request(path: &str) -> String {
@@ -934,6 +939,7 @@ pub fn put_eco_qos(enabled: bool) -> Result<(), String> {
 }
 
 pub enum Command {
+    Updater(updater::Request),
     RadarRead,
     RadarEnable(&'static str),
     RadarSave(ResetRadarConfig),
@@ -990,7 +996,8 @@ impl Command {
                 ("DELETE", delete_path.as_str(), Value::Null)
             }
             Self::CompactArchive => ("POST", "/api/node/archive/compact", Value::Null),
-            Self::Diagnostics(_)
+            Self::Updater(_)
+            | Self::Diagnostics(_)
             | Self::RadarEnable(_)
             | Self::RadarRead
             | Self::RadarSave(_)
@@ -1012,6 +1019,10 @@ impl Command {
     }
 }
 pub enum Update {
+    Updater {
+        requested: bool,
+        result: updater::Reply,
+    },
     Saved(Command, bool),
     Radar(Result<Box<ResetRadarFull>, String>),
     RadarSaved(Result<(), String>),
@@ -1100,6 +1111,7 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
         let mut live = Instant::now();
         let mut history = live;
         let mut telemetry = live;
+        let mut updates = updater::Poll::default();
         loop {
             let now = Instant::now();
             // Check pending changes between individual requests, including long history reads.
@@ -1116,9 +1128,18 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                 if policy.hours.is_some() {
                     due = due.min(history);
                 }
+                if let Some(at) = updates.due {
+                    due = due.min(at);
+                }
                 commands.recv_timeout(due.saturating_duration_since(now))
             };
             match next {
+                Ok(Command::Updater(request)) => {
+                    if tx.send_blocking(updates.exchange(request, true)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 Ok(Command::Diagnostics(action)) => {
                     if diagnostics.send(action).is_err() {
                         break;
@@ -1254,7 +1275,10 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                     live = live.max(Instant::now() + Duration::from_millis(100));
                     defer_polls_on_failure(&histories, &mut history, &mut telemetry, live, error);
                 }
+                updates.connection(result.is_ok());
                 Update::Live(result.ok().map(|data| (Box::new(data), now.elapsed())))
+            } else if updates.due.is_some_and(|at| now >= at) {
+                updates.exchange(updater::Request::Status, false)
             } else if policy.visible && now >= telemetry {
                 telemetry = now + Duration::from_secs(5);
                 Update::Telemetry(get("/api/node/telemetry").ok())

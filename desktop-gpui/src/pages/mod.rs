@@ -7,6 +7,7 @@ pub(super) mod onboarding;
 pub(super) mod radar;
 pub(super) mod settings;
 mod settings_index;
+pub(super) mod updater;
 
 pub(super) fn stamp(t: f64) -> String {
     chrono::DateTime::from_timestamp(t as i64, 0).map_or("—".into(), |dt| {

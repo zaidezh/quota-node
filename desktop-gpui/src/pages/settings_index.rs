@@ -499,6 +499,14 @@ pub static ITEMS: &[Item] = &[
     ),
     item!(
         9,
+        "updater",
+        "软件更新",
+        "检查更新 更新通道 稳定版 测试版 beta stable update ed25519 签名 自定义镜像源 自动检查 后台静默检查更新 检查间隔 跳过版本 下载 重启 升级 发行说明",
+        "仅安装通过官方签名和完整性校验的版本",
+        Control::Custom
+    ),
+    item!(
+        9,
         "export",
         "导出便携 JSON",
         "剪贴板 文件",
@@ -520,22 +528,6 @@ pub static ITEMS: &[Item] = &[
         "重置",
         "重置客户端全部偏好，保留后端配置",
         Control::Custom
-    ),
-    item!(
-        9,
-        "auto_check_updates",
-        "自动检查更新",
-        "升级 关 开",
-        "保存版本检查偏好",
-        options!(backup_updates.auto_check_updates,"关"=>false,"开"=>true)
-    ),
-    item!(
-        9,
-        "update_channel",
-        "更新通道",
-        "版本 稳定版 测试版",
-        "选择接收的版本类型",
-        options!(backup_updates.update_channel,"稳定版"=>"stable","测试版"=>"beta")
     ),
     item!(
         9,
@@ -569,6 +561,25 @@ pub fn search(query: &str) -> Vec<&'static Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_controls_are_searchable() {
+        for q in [
+            "更新",
+            "检查更新",
+            "通道",
+            "稳定版",
+            "测试版",
+            "beta",
+            "stable",
+            "update",
+            "ed25519",
+            "签名",
+            "镜像",
+            "自动检查",
+        ] {
+            assert!(search(q).iter().any(|i| i.id == "updater"), "{q}");
+        }
+    }
     #[test]
     fn queries() {
         for (q, id) in [
