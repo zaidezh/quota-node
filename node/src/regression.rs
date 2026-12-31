@@ -64,6 +64,7 @@ pub(crate) fn reading(pool: PoolCode, ts_sec: f64, rem_pct: f64) -> AnchorRecord
 pub(crate) fn test_api(state: NodeState) -> ApiCtx {
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     ApiCtx {
+        updater: crate::updater::Service::new(&state.config),
         reset_radar: state.reset_radar.clone(),
         radar_refresh_tx: mpsc::channel(1).0,
         config_writer: Default::default(),
@@ -5208,6 +5209,7 @@ async fn simultaneous_inbound_websockets_relay_both_ways_and_cleanup() {
     let state = Arc::new(RwLock::new(node));
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        updater: crate::updater::Service::new(&state.read().await.config),
         reset_radar: state.read().await.reset_radar.clone(),
         radar_refresh_tx: mpsc::channel(1).0,
         config_writer: Default::default(),
@@ -5876,6 +5878,7 @@ async fn shutdown_waits_for_archive_cleanup_even_after_request_cancellation() {
         let state = Arc::new(RwLock::new(st));
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let ctx = ApiCtx {
+            updater: crate::updater::Service::new(&state.read().await.config),
             reset_radar: state.read().await.reset_radar.clone(),
             radar_refresh_tx: mpsc::channel(1).0,
             config_writer: Default::default(),
@@ -5936,6 +5939,7 @@ async fn shutdown_drains_active_http_and_persists_every_admitted_debit() {
     let state = Arc::new(RwLock::new(dir.boot()));
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let ctx = ApiCtx {
+        updater: crate::updater::Service::new(&state.read().await.config),
         reset_radar: state.read().await.reset_radar.clone(),
         radar_refresh_tx: mpsc::channel(1).0,
         config_writer: Default::default(),

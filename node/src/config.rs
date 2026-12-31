@@ -165,9 +165,75 @@ impl ResetRadarConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdaterConfig {
+    pub auto_check: bool,
+    pub channel: UpdateChannel,
+    pub check_interval_hours: u32,
+    pub repo: String,
+    pub mirror_base_url: Option<String>,
+    pub skipped_version: Option<String>,
+}
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: false,
+            channel: UpdateChannel::Stable,
+            check_interval_hours: 12,
+            repo: "zaidezh/quota-node".into(),
+            mirror_base_url: None,
+            skipped_version: None,
+        }
+    }
+}
+impl UpdaterConfig {
+    pub fn normalize(&mut self) -> Result<(), String> {
+        self.check_interval_hours = self.check_interval_hours.clamp(1, 168);
+        let (owner, name) = self.repo.split_once('/').ok_or("invalid_repo")?;
+        if !crate::updater::verify::basename(name)
+            || owner.len() > 39
+            || !crate::updater::verify::basename(owner)
+            || owner.contains(['.', '_'])
+            || owner.ends_with('-')
+        {
+            return Err("invalid_repo".into());
+        }
+        if let Some(v) = &self.skipped_version {
+            crate::updater::verify::version(v).map_err(|e| e.to_string())?;
+        }
+        if let Some(base) = &self.mirror_base_url {
+            let url = reqwest::Url::parse(base).map_err(|_| "invalid_mirror")?;
+            if !(url.scheme() == "https"
+                || (cfg!(test)
+                    && url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
+                || url.host().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err("invalid_mirror".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub updater: UpdaterConfig,
     pub reset_radar: ResetRadarConfig,
     pub node_id: String,
     pub display_name: String,
@@ -231,6 +297,7 @@ impl Default for NodeConfig {
             claude_auto_start_cycle: false,
             eco_qos: false,
             data_dir,
+            updater: Default::default(),
             reset_radar: Default::default(),
             default_proxy: "system".to_string(),
             peer_sync_mode: "low_bw".to_string(),
@@ -324,6 +391,7 @@ pub fn load_or_create_config(path: &Path) -> Result<NodeConfig, String> {
             })
             .and_then(|mut cfg| {
                 cfg.reset_radar.normalize()?;
+                cfg.updater.normalize()?;
                 Ok(cfg)
             }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

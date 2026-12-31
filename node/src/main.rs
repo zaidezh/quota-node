@@ -9,6 +9,8 @@ mod fitting;
 mod local_cli;
 mod mesh;
 mod observe;
+mod update_cli;
+mod updater;
 use quota_observe::flight::Metric;
 mod pace;
 mod probe;
@@ -115,9 +117,11 @@ async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if matches!(
         args.get(1).map(String::as_str),
-        Some("radar" | "diagnostics")
+        Some("radar" | "diagnostics" | "update")
     ) {
-        let result = if args[1] == "radar" {
+        let result = if args[1] == "update" {
+            update_cli::run(&args[2..]).await
+        } else if args[1] == "radar" {
             radar_cli::run(&args[2..]).await
         } else {
             diagnostics_cli::run(&args[2..]).await
@@ -316,7 +320,13 @@ async fn main() -> std::process::ExitCode {
     let api_bind = cfg.api_bind.clone();
     let mesh_ws_bind = cfg.mesh_ws_bind.clone();
     let ipc_endpoint = cfg.ipc_endpoint.clone();
+    let updater = updater::Service::new(&cfg);
+    workers.spawn(until_shutdown(
+        shutdown.clone(),
+        updater.clone().background(),
+    ));
     let ctx = ApiCtx {
+        updater: updater.clone(),
         reset_radar,
         radar_refresh_tx,
         config_writer: Default::default(),
@@ -381,7 +391,7 @@ async fn main() -> std::process::ExitCode {
         workers.spawn(serve_http(listener, app, shutdown));
     }
     observe::set_stage(2);
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {_=tokio::signal::ctrl_c()=>{},_=updater.shutdown.notified()=>{}}
     observe::set_stage(3);
     if let Err(e) = shutdown_and_flush(&shared, shutdown_tx, workers).await {
         eprintln!("[quota-node] FATAL: shutdown failed: {e}");

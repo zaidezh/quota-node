@@ -1026,6 +1026,7 @@ dependencies = [
  "quota-observe",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

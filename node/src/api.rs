@@ -30,6 +30,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 
 #[derive(Clone)]
 pub struct ApiCtx {
+    pub updater: Arc<crate::updater::Service>,
     pub reset_radar: Arc<crate::reset_radar::ResetRadarService>,
     pub radar_refresh_tx: mpsc::Sender<()>,
     pub config_writer: Arc<tokio::sync::Mutex<()>>,
@@ -62,11 +63,35 @@ pub fn build_mesh_ws_router(ctx: ApiCtx) -> Router {
 
 pub fn build_router(ctx: ApiCtx) -> Router {
     let controls = Router::new()
+        .route(
+            "/api/node/update/status",
+            get(|State(ctx): State<ApiCtx>| async move {
+                Json(crate::updater::dispatch(&ctx, "status", Value::Null).await)
+            }),
+        )
+        .route("/api/node/update/{op}", post(update_post))
         .route("/api/node/diagnostics/status", get(crate::observe::status))
         .route("/api/node/diagnostics/record", post(crate::observe::record))
         .route("/api/node/diagnostics/export", post(crate::observe::export))
         .with_state(ctx.clone());
     base_router(ctx).merge(controls)
+}
+
+async fn update_post(
+    State(ctx): State<ApiCtx>,
+    Path(op): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    if headers.contains_key("origin")
+        || !matches!(
+            op.as_str(),
+            "config" | "check" | "download" | "cancel" | "apply"
+        )
+    {
+        return Json(json!({"ok":false,"error":"invalid_update_request"}));
+    }
+    Json(crate::updater::dispatch(&ctx, &op, body.map_or(Value::Null, |v| v.0)).await)
 }
 
 // Never expose local file export on a non-loopback listener.
@@ -786,6 +811,17 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
         }
     }
     match (m.as_str(), p) {
+        ("GET", "/api/node/update/status") => {
+            crate::updater::dispatch(ctx, "status", Value::Null).await
+        }
+        ("POST", path) if path.starts_with("/api/node/update/") && !path.ends_with("/status") => {
+            crate::updater::dispatch(
+                ctx,
+                &path["/api/node/update/".len()..],
+                req.body.unwrap_or_default(),
+            )
+            .await
+        }
         ("GET", "/api/node/reset-radar") => get_radar(State(ctx.clone())).await.0,
         ("POST", "/api/node/reset-radar/refresh") => refresh_radar(State(ctx.clone())).await.0,
         ("POST", "/api/node/reset-radar/notices") => {
@@ -1944,5 +1980,105 @@ async fn reset_radar_http_and_ipc_contract() {
         stop.send_replace(true);
         worker.await.unwrap();
         server.await.unwrap();
+    }
+}
+#[cfg(test)]
+#[tokio::test]
+async fn updater_local_contract() {
+    for ipc in [true, false] {
+        let dir = crate::regression::TestDir::new();
+        let mut state = dir.boot();
+        state.config.data_dir = dir.0.to_string_lossy().into_owned();
+        let mut ctx = crate::regression::test_api(state);
+        ctx.config_path = dir.0.join("node.toml");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let app = build_router(ctx.clone());
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap()
+        });
+        let request = |op: &'static str, body: Value| {
+            let path = format!("/api/node/update/{op}");
+            let method = if op == "status" { "GET" } else { "POST" };
+            let url = format!("{root}{path}");
+            let ctx = ctx.clone();
+            async move {
+                if ipc {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let (mut client, server) = tokio::io::duplex(8192);
+                    let task = tokio::spawn(handle_ipc_stream(server, ctx, false));
+                    let frame = json!({"method":method,"path":path,"body":body});
+                    client
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    client.shutdown().await.unwrap();
+                    let line = BufReader::new(client)
+                        .lines()
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    task.await.unwrap();
+                    let mut reply: Value = serde_json::from_str(&line).unwrap();
+                    if reply["ok"] == true {
+                        reply["data"].take()
+                    } else {
+                        reply
+                    }
+                } else {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
+                        .request(method.parse().unwrap(), url)
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json::<Value>()
+                        .await
+                        .unwrap()
+                }
+            }
+        };
+        let initial = request("status", Value::Null).await;
+        assert_eq!(initial["config"]["auto_check"], false);
+        assert_eq!(initial["config"]["channel"], "stable");
+        assert_eq!(initial["state"], "idle");
+        assert_eq!(
+            request("config", json!({"repo":"../bad"})).await["ok"],
+            false
+        );
+        assert_eq!(
+            request("config", json!({"mirror_base_url":"http://example.com"})).await["ok"],
+            false
+        );
+        let saved = request(
+            "config",
+            json!({"channel":"beta","check_interval_hours":500,"skipped_version":"1.0.0"}),
+        )
+        .await;
+        assert_eq!(saved["config"]["check_interval_hours"], 168);
+        let cfg = crate::config::load_or_create_config(&ctx.config_path).unwrap();
+        assert_eq!(json!(cfg.updater), saved["config"]);
+        for op in ["download", "apply"] {
+            assert_eq!(request(op, json!({})).await["ok"], false);
+        }
+        assert_eq!(request("cancel", json!({})).await["state"], "idle");
+        if initial["pubkey_configured"] == false {
+            let check = request("check", json!({})).await;
+            assert_eq!(check["last_error"], "release_public_key_not_configured");
+        }
+        stop.send(()).unwrap();
+        worker.await.unwrap();
     }
 }

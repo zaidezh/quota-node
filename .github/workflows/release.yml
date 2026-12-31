@@ -1,0 +1,162 @@
+name: Signed release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.validate.outputs.commit }}
+    steps:
+      - name: Validate tag syntax
+        run: |
+          n='(0|[1-9][0-9]*)'
+          [[ "$TAG" =~ ^v$n\.$n\.$n(-(alpha|beta|rc)\.$n)?$ ]] || { echo 'Invalid release tag'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - id: validate
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("node/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$TAG" == "v$version" ]] || { echo 'Tag does not match quota-node version'; exit 1; }
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+          - os: ubuntu-latest
+            target: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+      - name: Test node and observe
+        run: |
+          cargo test --locked --manifest-path observe/Cargo.toml
+          cargo test --locked --manifest-path node/Cargo.toml
+        shell: bash
+      - name: Test desktop
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path desktop-gpui/Cargo.toml
+      - name: Configure reproducible paths
+        shell: pwsh
+        run: |
+          $flags = @("-Cstrip=symbols","-Cdebuginfo=0")
+          foreach ($path in @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:USERPROFILE, $HOME, $env:RUNNER_TEMP, (rustc --print sysroot))) {
+            if ($path) { $flags += "--remap-path-prefix=$path=/src" }
+          }
+          "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" >> $env:GITHUB_ENV
+      - name: Build and pack Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release --manifest-path node/Cargo.toml
+          mkdir out
+          cp node/target/release/quota-node out/
+          out/quota-node update pack --out "out/quota-node-$TAG-$TARGET.tar.zst" out/quota-node > "out/$TARGET.json"
+      - name: Build and pack Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release --manifest-path node/Cargo.toml
+          cargo build --locked --release --manifest-path desktop-gpui/Cargo.toml
+          New-Item -ItemType Directory out
+          $node = 'node/target/release/quota-node.exe'
+          $gui = 'desktop-gpui/target/release/quota-gpui.exe'
+          $base = "out/quota-node-$env:TAG-$env:TARGET"
+          & $node update pack --out "$base.tar.zst" $node $gui > "out/$env:TARGET.json"
+          Compress-Archive -Path $node,$gui,scripts/install-windows.ps1 -DestinationPath "$base.zip"
+      - name: Reject embedded build paths
+        shell: python
+        run: |
+          import os, pathlib
+          binaries = ["node/target/release/quota-node.exe", "desktop-gpui/target/release/quota-gpui.exe"] if os.name == "nt" else ["out/quota-node"]
+          for binary in binaries:
+              data = pathlib.Path(binary).read_bytes().lower()
+              for var in ("GITHUB_WORKSPACE", "USERPROFILE", "HOME", "RUNNER_TEMP"):
+                  path = os.environ.get(var)
+                  if not path:
+                      continue
+                  for spelling in (path, path.replace(chr(92), "/")):
+                      for encoding in ("utf-8", "utf-16le"):
+                          if spelling.lower().encode(encoding) in data:
+                              raise SystemExit(f"Unmapped {var} in {binary}")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-x86_64'
+          merge-multiple: true
+          path: out
+      - name: Generate manifest
+        working-directory: out
+        run: |
+          chmod +x quota-node
+          channel=stable
+          if [[ "$TAG" == *-* ]]; then channel=beta; fi
+          jq -n --arg version "${TAG#v}" --arg channel "$channel" --arg date "$(date -u +%FT%TZ)" \
+            --slurpfile linux linux-x86_64.json --slurpfile win windows-x86_64.json \
+            '{schema_version:1,version:$version,channel:$channel,published_at:$date,notes:("Quota Node v"+$version),min_updater_version:null,assets:{"linux-x86_64":$linux[0],"windows-x86_64":$win[0]}}' > quota-node-release.json
+          for asset in *.tar.zst; do
+            expected=$(jq -r --arg name "$asset" '.assets[] | select(.filename==$name) | .sha256' quota-node-release.json)
+            echo "$expected  $asset" | sha256sum --check
+          done
+      - name: Sign with release secret
+        working-directory: out
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          : "${RELEASE_ED25519_PRIVATE_KEY:?Missing RELEASE_ED25519_PRIVATE_KEY}"
+          ./quota-node update sign --manifest quota-node-release.json --key-env RELEASE_ED25519_PRIVATE_KEY --out quota-node-release.json.sig
+      - name: Require pinned key and verify signature
+        working-directory: out
+        run: |
+          ./quota-node update verify --manifest quota-node-release.json --sig quota-node-release.json.sig
+          sha256sum *.tar.zst *.zip quota-node-release.json{,.sig} > SHA256SUMS.txt
+      - name: Create release
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED: ${{ needs.validate.outputs.commit }}
+        run: |
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" == "$EXPECTED" ]]
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" \
+            *.tar.zst *.zip SHA256SUMS.txt quota-node-release.json{,.sig}

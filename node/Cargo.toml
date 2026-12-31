@@ -14,6 +14,7 @@ strip = true
 panic = "abort"
 
 [dependencies]
+ring = "0.17"
 quota-observe = { path = "../observe" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "io-std", "process", "signal", "macros"] }
 axum = { version = "0.8", features = ["ws"] }
