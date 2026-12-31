@@ -408,6 +408,12 @@ impl AppendOnlyStore {
     }
 
     fn replace_wal(&mut self, bytes: &[u8]) -> io::Result<()> {
+        Self::validate_replacement(bytes, &self.debit_relay_upgrades)?;
+        let staged = StagedFile::write(&self.wal_path, bytes, &self.compactions)?;
+        self.publish_wal(staged, bytes.len() as u64)
+    }
+
+    fn validate_replacement(bytes: &[u8], upgrades: &BTreeMap<u64, u8>) -> io::Result<()> {
         let mut remaining = bytes
             .strip_prefix(WAL_MAGIC)
             .ok_or_else(|| invalid("invalid replacement WAL magic"))?;
@@ -418,7 +424,7 @@ impl AppendOnlyStore {
                 .ok_or_else(|| invalid("incomplete replacement WAL"))?;
             if let Some((ord, ttl)) = Self::relay_upgrade(body)? {
                 // The target may be in a published archive outside this WAL.
-                if self.debit_relay_upgrades.get(&ord) != Some(&ttl) {
+                if upgrades.get(&ord) != Some(&ttl) {
                     return Err(invalid("unexpected replacement relay upgrade"));
                 }
             } else if let Some(event) = parse_body(body, None, &mut dict)
@@ -429,10 +435,13 @@ impl AppendOnlyStore {
             remaining = &remaining[used..];
         }
         next_ordinal(&ordered)?;
-        let staged = StagedFile::write(&self.wal_path, bytes, &self.compactions)?;
+        Ok(())
+    }
+
+    fn publish_wal(&mut self, staged: StagedFile, size: u64) -> io::Result<()> {
         fs::rename(&staged.path, &self.wal_path)?;
         // The destination has changed even if directory durability is uncertain.
-        self.metrics.wal_size_bytes = bytes.len() as u64;
+        self.metrics.wal_size_bytes = size;
         let result = self
             .check_fault("directory sync")
             .and_then(|_| sync_dir(self.wal_path.parent().unwrap()));
@@ -1174,6 +1183,10 @@ pub struct CompactionTracker {
     cancel: AtomicBool,
     idle: Notify,
     #[cfg(test)]
+    pub wal_pause: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    #[cfg(test)]
+    pub wal_staged: Notify,
+    #[cfg(test)]
     pub before_readback: std::sync::OnceLock<(Notify, std::sync::Barrier)>,
 }
 
@@ -1246,6 +1259,88 @@ impl CompactionGuard {
     }
 }
 
+pub(crate) struct WalRewrite {
+    path: PathBuf,
+    tracker: Arc<CompactionTracker>,
+    curves: Vec<CurveRecord>,
+    debit_relay_upgrades: BTreeMap<u64, u8>,
+    pending_records: usize,
+}
+
+pub(crate) struct StagedWal {
+    file: StagedFile,
+    size: u64,
+    pending_records: usize,
+}
+
+impl StagedWal {
+    pub(crate) fn matches(&self, store: &AppendOnlyStore) -> bool {
+        self.pending_records == store.pending_records
+    }
+}
+
+impl WalRewrite {
+    pub(crate) fn stage(
+        self,
+        interner: &StringInterner,
+        anchors: &[AnchorRecord],
+        remaining_debits: &[ColumnarDebitRecord],
+    ) -> io::Result<StagedWal> {
+        let mut new_wal = WAL_MAGIC.to_vec();
+        for (id, name) in interner.all_nodes() {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::encode_dict_body(true, id, &name),
+            )?;
+        }
+        for (id, name) in interner.all_models() {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::encode_dict_body(false, id, &name),
+            )?;
+        }
+        for c in &self.curves {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::encode_curve_body(c),
+            )?;
+        }
+        for a in anchors {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::encode_anchor_body(a),
+            )?;
+        }
+        for r in remaining_debits {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::encode_debit_body(r),
+            )?;
+        }
+        // Retained anchors already contain their grants. Immutable debit
+        // blocks may still need an override, even on anchor-only compaction.
+        for (&ord, &ttl) in &self.debit_relay_upgrades {
+            AppendOnlyStore::try_frame_record(
+                &mut new_wal,
+                &AppendOnlyStore::relay_upgrade_body(ord, ttl),
+            )?;
+        }
+        AppendOnlyStore::validate_replacement(&new_wal, &self.debit_relay_upgrades)?;
+        let file = StagedFile::write(&self.path, &new_wal, &self.tracker)?;
+        #[cfg(test)]
+        if let Some(rx) = self.tracker.wal_pause.lock().unwrap().take() {
+            self.tracker.wal_staged.notify_one();
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+        Ok(StagedWal {
+            file,
+            size: new_wal.len() as u64,
+            pending_records: self.pending_records,
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct StagedArchive {
     pub max_archived_ord: u64,
     pub first_ord: u64,
@@ -1318,6 +1413,20 @@ impl AppendOnlyStore {
         })
     }
 
+    // The WAL gate stays held from capture to publication. Admissions only
+    // append frames during that interval, so a changed count invalidates the
+    // entire image (including dictionary, curve and relay-only updates).
+    pub(crate) fn wal_rewrite(&self) -> WalRewrite {
+        WalRewrite {
+            path: self.wal_path.clone(),
+            tracker: self.compactions.clone(),
+            curves: self.curves.clone(),
+            debit_relay_upgrades: self.debit_relay_upgrades.clone(),
+            pending_records: self.pending_records,
+        }
+    }
+
+    #[cfg(test)]
     pub fn compact_anchors_only(
         &mut self,
         interner: &StringInterner,
@@ -1340,34 +1449,28 @@ impl AppendOnlyStore {
         remaining_debits: &[ColumnarDebitRecord],
     ) -> io::Result<Vec<ArchiveBlockInfo>> {
         self.flush_wal()?;
-        let mut new_wal = WAL_MAGIC.to_vec();
-        for (id, name) in interner.all_nodes() {
-            Self::try_frame_record(&mut new_wal, &Self::encode_dict_body(true, id, &name))?;
+        let wal = self
+            .wal_rewrite()
+            .stage(interner, anchors, remaining_debits)?;
+        self.publish_compaction(prepared, wal)
+    }
+
+    pub(crate) fn publish_compaction(
+        &mut self,
+        prepared: StagedArchive,
+        wal: StagedWal,
+    ) -> io::Result<Vec<ArchiveBlockInfo>> {
+        if !wal.matches(self) {
+            return Err(invalid("stale WAL replacement"));
         }
-        for (id, name) in interner.all_models() {
-            Self::try_frame_record(&mut new_wal, &Self::encode_dict_body(false, id, &name))?;
-        }
-        for c in &self.curves {
-            Self::try_frame_record(&mut new_wal, &Self::encode_curve_body(c))?;
-        }
-        for a in anchors {
-            Self::try_frame_record(&mut new_wal, &Self::encode_anchor_body(a))?;
-        }
-        for r in remaining_debits {
-            Self::try_frame_record(&mut new_wal, &Self::encode_debit_body(r))?;
-        }
-        // Retained anchors already contain their grants. Immutable debit
-        // blocks may still need an override, even on anchor-only compaction.
-        for (&ord, &ttl) in &self.debit_relay_upgrades {
-            Self::try_frame_record(&mut new_wal, &Self::relay_upgrade_body(ord, ttl))?;
-        }
+        self.flush_wal()?;
         let mut infos = Vec::new();
         for (info, staged) in prepared.chunks {
             staged.publish(&self.archive_dir.join(&info.file_name))?;
             self.cache_block(info.clone());
             infos.push(info);
         }
-        self.replace_wal(&new_wal)?;
+        self.publish_wal(wal.file, wal.size)?;
         Ok(infos)
     }
 

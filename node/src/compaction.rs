@@ -49,31 +49,6 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
         if let Err(e) = g.store.flush_wal() {
             return Json(json!({ "ok": false, "error": format!("wal flush failed: {e}") }));
         }
-        if g.uncompacted_debits.is_empty() {
-            let anchors = g.compacted_anchors(now_unix());
-            // Compaction retains admitted readings verbatim in arrival order.
-            if anchors.len() != g.persisted_anchors.len() {
-                let interner = g.interner.clone();
-                if let Err(e) = g.store.compact_anchors_only(&interner, &anchors) {
-                    return Json(
-                        json!({"ok": false, "error": format!("anchor compaction failed: {e}")}),
-                    );
-                }
-                g.replace_persisted_anchors(anchors);
-                g.event(
-                    "compaction",
-                    None,
-                    "storage",
-                    "Compacted anchors",
-                    json!({}),
-                );
-            }
-            return Json(json!({
-                "ok": true,
-                "block": null,
-                "storage": g.store.metrics,
-            }));
-        }
         (
             g.uncompacted_debits.clone(),
             g.store.archive_dir.clone(),
@@ -82,9 +57,14 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
     };
 
     // Step 2: Run CPU-heavy Zstd columnar compression OFF the async lock (P1-29).
+    let anchors_only = recs.is_empty();
     let prepared = match tokio::task::spawn_blocking(move || {
         crate::process_telemetry::background_work(|| {
-            guard.stage_archive_blocks(&day_tag, &recs, &archive_dir)
+            if anchors_only {
+                Ok((crate::storage::StagedArchive::default(), guard))
+            } else {
+                guard.stage_archive_blocks(&day_tag, &recs, &archive_dir)
+            }
         })
     })
     .await
@@ -108,51 +88,121 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
         }
     };
 
-    // Step 3: Re-acquire write lock briefly to commit block & rewrite WAL preserving any newly arrived debits!
+    // Serialize, validate and sync a private WAL image off the state lock.
+    // Keep the append gate across staging, but let readers and admissions run.
     let _permit = gate.lock().await;
-    let mut g = state.write().await;
-    if g.shutting_down {
-        return Json(json!({"ok":false,"error":"shutting down"}));
-    }
-    if g.uncompacted_debits.first().map(|d| d.event_ordinal) != Some(prepared.0.first_ord) {
-        return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
-    }
-    let max_ord = prepared.0.max_archived_ord;
-    let remaining_debits: Vec<_> = g
-        .uncompacted_debits
-        .iter()
-        .filter(|r| r.event_ordinal > max_ord)
-        .cloned()
-        .collect();
-    let interner_snap = g.interner.clone();
-    let anchors_snap = g.compacted_anchors(now_unix());
-    match g.store.commit_prepared_block(
-        prepared.0,
-        &interner_snap,
-        &anchors_snap,
-        &remaining_debits,
-    ) {
-        Ok(info) => {
-            g.uncompacted_debits = remaining_debits;
-            g.replace_persisted_anchors(anchors_snap);
-            g.event(
-                "compaction",
-                None,
-                "storage",
-                "Committed archive blocks",
-                json!({"blocks":info.len()}),
-            );
-            Json(json!({
-                "ok": true,
-                "block": info.last(), "blocks":info,
-                "storage": g.store.metrics,
-            }))
+    let suffix = |g: &NodeState, max_ord| {
+        g.uncompacted_debits
+            .iter()
+            .filter(|r| r.event_ordinal > max_ord)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut prepared = prepared;
+    let mut retried = false;
+    loop {
+        let (rewrite, interner, anchors, remaining) = {
+            let g = state.read().await;
+            if g.shutting_down {
+                return Json(json!({"ok":false,"error":"shutting down"}));
+            }
+            if !anchors_only
+                && g.uncompacted_debits.first().map(|d| d.event_ordinal)
+                    != Some(prepared.0.first_ord)
+            {
+                return Json(json!({"ok":false,"error":"compaction snapshot superseded"}));
+            }
+            let anchors = g.compacted_anchors(now_unix());
+            if anchors_only && anchors.len() == g.persisted_anchors.len() {
+                return Json(json!({"ok":true,"block":null,"storage":g.store.metrics}));
+            }
+            (
+                g.store.wal_rewrite(),
+                g.interner.clone(),
+                anchors,
+                suffix(&g, prepared.0.max_archived_ord),
+            )
+        };
+        // Move the archive and tracker guard with the worker on cancellation.
+        let staged = match tokio::task::spawn_blocking(move || {
+            let result = rewrite.stage(&interner, &anchors, &remaining);
+            (result, anchors, remaining, prepared)
+        })
+        .await
+        {
+            Ok((Ok(wal), anchors, remaining, prepared)) => (wal, anchors, remaining, prepared),
+            Ok((Err(e), ..)) => {
+                return Json(
+                    json!({"ok":false,"error":format!("archive commit failed: {e}"),"storage":state.read().await.store.metrics}),
+                )
+            }
+            Err(e) => return Json(json!({"ok":false,"error":format!("WAL worker stopped: {e}")})),
+        };
+        let mut g = state.write().await;
+        if g.shutting_down {
+            return Json(json!({"ok":false,"error":"shutting down"}));
         }
-        Err(e) => Json(json!({
-            "ok": false,
-            "error": format!("archive commit failed: {e}"),
-            "storage": g.store.metrics,
-        })),
+        // Keep staged files ahead of the guard in tuple drop order until
+        // the last await, including when shutdown cancels this request.
+        let (wal, mut anchors_snap, mut remaining_debits, prepared_archive) = staged;
+        if !wal.matches(&g.store) && !retried {
+            // One admission during a long rewrite is common. Retry off-lock
+            // once, bounding work even on a continuously busy node.
+            drop(g);
+            prepared = prepared_archive;
+            retried = true;
+            continue;
+        }
+        let (archive, _guard) = prepared_archive;
+        let result = if wal.matches(&g.store) {
+            g.store.publish_compaction(archive, wal)
+        } else {
+            // A concurrent writer changed the input. Rebuild from current state
+            // under the original transaction lock rather than lose a suffix.
+            drop(wal);
+            remaining_debits = suffix(&g, archive.max_archived_ord);
+            anchors_snap = g.compacted_anchors(now_unix());
+            let interner = g.interner.clone();
+            g.store
+                .commit_prepared_block(archive, &interner, &anchors_snap, &remaining_debits)
+        };
+        return match result {
+            Ok(info) => {
+                g.uncompacted_debits = remaining_debits;
+                // Compaction only filters anchors in arrival order. When none
+                // were removed, keep the existing index and warm official steps.
+                if anchors_snap.len() != g.persisted_anchors.len() {
+                    g.replace_persisted_anchors(anchors_snap);
+                }
+                if anchors_only {
+                    g.event(
+                        "compaction",
+                        None,
+                        "storage",
+                        "Compacted anchors",
+                        json!({}),
+                    );
+                    return Json(json!({"ok":true,"block":null,"storage":g.store.metrics}));
+                }
+                g.event(
+                    "compaction",
+                    None,
+                    "storage",
+                    "Committed archive blocks",
+                    json!({"blocks":info.len()}),
+                );
+                Json(json!({
+                    "ok": true,
+                    "block": info.last(), "blocks":info,
+                    "storage": g.store.metrics,
+                }))
+            }
+            Err(e) => Json(json!({
+                "ok": false,
+                "error": format!("archive commit failed: {e}"),
+                "storage": g.store.metrics,
+            })),
+        };
     }
 }
 
@@ -160,6 +210,51 @@ pub async fn compact(state: &RwLock<NodeState>, automatic: bool) -> Json<Value> 
 mod tests {
     use super::*;
     use crate::regression::TestDir;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "release benchmark for reader stalls during automatic WAL replacement"]
+    async fn profile_compaction_readers() {
+        use crate::{
+            codec::PoolCode,
+            regression::{reading, synthetic_debit},
+        };
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        for i in 0..192_000 {
+            let mut a = reading(PoolCode::Codex, 1000. + i as f64, 90.);
+            a.event_ordinal = node.store.alloc_ordinal();
+            node.store.stage_anchor(&a);
+            node.persisted_anchors.push(a);
+        }
+        for i in 0..84 {
+            node.record_debit(
+                "local",
+                "fixture",
+                synthetic_debit(200000. + i as f64, PoolCode::Codex, 95),
+            )
+            .unwrap();
+        }
+        node.store.flush_wal().unwrap();
+        let size = node.store.metrics.wal_size_bytes;
+        let state = Arc::new(RwLock::new(node));
+        let other = state.clone();
+        let start = Instant::now();
+        let worker = tokio::spawn(async move { compact(&other, true).await });
+        let mut worst = Duration::ZERO;
+        while !worker.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let wait = Instant::now();
+            drop(state.read().await);
+            worst = worst.max(wait.elapsed());
+        }
+        let result = worker.await.unwrap().0;
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(state.read().await.uncompacted_debits.is_empty());
+        eprintln!(
+            "wal={size} max_read_wait={worst:?} total={:?}",
+            start.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn automatic_transaction_archives_and_recovers_threshold_batch() {
@@ -186,6 +281,86 @@ mod tests {
         let cold = dir.boot();
         assert_eq!(cold.fitter, expected);
         assert!(cold.uncompacted_debits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wal_staging_allows_readers_and_preserves_concurrent_admissions() {
+        use crate::{codec::PoolCode, regression::synthetic_debit};
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        node.record_debit(
+            "local",
+            "first",
+            synthetic_debit(1000., PoolCode::Codex, 95),
+        )
+        .unwrap();
+        let tracker = node.compactions.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *tracker.wal_pause.lock().unwrap() = Some(rx);
+        let state = Arc::new(RwLock::new(node));
+        let other = state.clone();
+        let worker = tokio::spawn(async move { compact(&other, false).await });
+        tokio::time::timeout(Duration::from_secs(10), tracker.wal_staged.notified())
+            .await
+            .unwrap();
+        {
+            let mut g = state
+                .try_write()
+                .expect("WAL staging must not hold the state lock");
+            assert!(g.store.metrics.archive_blocks.is_empty());
+            g.record_debit(
+                "new-source",
+                "second",
+                synthetic_debit(1001., PoolCode::Claude, 97),
+            )
+            .unwrap();
+        }
+        tx.send(()).unwrap();
+        let result = worker.await.unwrap().0;
+        assert_eq!(result["ok"], true, "{result}");
+        let suffix = state.read().await.uncompacted_debits.clone();
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].actual_ubp, 97);
+        drop(state);
+        tracker.wait_idle().await;
+        tracker.check_cleanup().unwrap();
+        let cold = dir.boot();
+        assert_eq!(cold.uncompacted_debits, suffix);
+        assert_eq!(cold.debits.len(), 2);
+        assert_eq!(cold.debits.back().unwrap().model, "second");
+        assert_eq!(cold.store.metrics.archive_blocks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_wal_staging_leaves_old_log_recoverable() {
+        use crate::{codec::PoolCode, regression::synthetic_debit};
+        let dir = TestDir::new();
+        let mut node = dir.boot();
+        node.record_debit(
+            "local",
+            "fixture",
+            synthetic_debit(1000., PoolCode::Codex, 95),
+        )
+        .unwrap();
+        let tracker = node.compactions.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *tracker.wal_pause.lock().unwrap() = Some(rx);
+        let state = Arc::new(RwLock::new(node));
+        let other = state.clone();
+        let worker = tokio::spawn(async move { compact(&other, false).await });
+        tokio::time::timeout(Duration::from_secs(10), tracker.wal_staged.notified())
+            .await
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(tracker.is_active());
+        tx.send(()).unwrap();
+        tracker.wait_idle().await;
+        tracker.check_cleanup().unwrap();
+        drop(state);
+        let cold = dir.boot();
+        assert_eq!(cold.uncompacted_debits.len(), 1);
+        assert!(cold.store.metrics.archive_blocks.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
