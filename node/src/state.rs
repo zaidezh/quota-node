@@ -7320,15 +7320,25 @@ fn rebuild_codex_series(
 impl HistorySnapshot {
     #[cfg(test)]
     pub(crate) fn history_ipc_bytes(self, sparkline_only: bool) -> Result<Vec<u8>, String> {
-        self.timed_history_ipc_bytes(sparkline_only, &mut Default::default())
+        self.timed_history_ipc_bytes(sparkline_only, &mut Default::default(), || false)
     }
 
     pub(crate) fn timed_history_ipc_bytes(
         self,
         sparkline_only: bool,
         timing: &mut crate::observe::HistoryTiming,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Vec<u8>, String> {
-        let output = self.prepare()?.build_timed(sparkline_only, timing)?;
+        let check = || {
+            if cancelled() {
+                Err("history client disconnected".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let output = self.prepare()?.build_timed(sparkline_only, timing, check)?;
+        check()?;
         let encode = std::time::Instant::now();
         let bytes = output.ipc_bytes();
         timing.encode_us = encode.elapsed().as_micros() as u64;
@@ -7350,14 +7360,16 @@ impl PreparedHistory {
     }
 
     fn build(self, sparkline_only: bool) -> Result<HistoryOutput, String> {
-        self.build_timed(sparkline_only, &mut Default::default())
+        self.build_timed(sparkline_only, &mut Default::default(), || Ok(()))
     }
 
     fn build_timed(
         self,
         sparkline_only: bool,
         timing: &mut crate::observe::HistoryTiming,
+        check: impl Fn() -> Result<(), String>,
     ) -> Result<HistoryOutput, String> {
+        check()?;
         let mut series = BTreeMap::new();
         for point in self.series {
             if let Some(tick) = point["t"]
@@ -7528,17 +7540,23 @@ impl PreparedHistory {
             merge(&d)?;
         }
         let archive = std::time::Instant::now();
-        let result = AppendOnlyStore::read_archived_debits_in_range(
-            &self.archive_dir,
-            &self.blocks,
-            self.attribution_ticks,
-            merge,
-        );
+        // A blocking task outlives its async caller. Stop between blocks
+        // without interrupting validation of a block already being decoded.
+        let result = self.blocks.iter().try_for_each(|block| {
+            check()?;
+            AppendOnlyStore::read_archived_debits_in_range(
+                &self.archive_dir,
+                std::slice::from_ref(block),
+                self.attribution_ticks.clone(),
+                &mut merge,
+            )
+        });
         if result.is_ok() {
             truncated |= compact_history_rows(&mut rows, &floors, &mut discarded);
         }
         timing.archive_merge_us = archive.elapsed().as_micros() as u64;
         result?;
+        check()?;
         // Within one plateau effective spending is monotonic under the final
         // confirmation cap. Check its last visible tick after merging
         // the WAL and archive, including any debits before the viewport.
@@ -9075,6 +9093,22 @@ mod attribution_tests {
                 "peak_delta_mib={:.2}",
                 peak.saturating_sub(baseline) as f64 / 1048576.
             );
+        }
+        // Simulate a client leaving after the first ten of 231 blocks.
+        for _ in 0..5 {
+            let start = Instant::now();
+            let checks = std::cell::Cell::new(0);
+            let mut timing = crate::observe::HistoryTiming::default();
+            let error = st
+                .history_snapshot(168., now)
+                .timed_history_ipc_bytes(false, &mut timing, || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 13
+                })
+                .unwrap_err();
+            assert_eq!(error, "history client disconnected");
+            assert_eq!(timing.encode_us, 0);
+            eprintln!("cancelled={:?}", start.elapsed());
         }
         for _ in 0..5 {
             let start = Instant::now();
@@ -13469,6 +13503,40 @@ mod attribution_tests {
         assert_eq!(st.fitter.profiles["test"].clean_solo_windows, 1);
         poll(&mut st, pool, 1120., 90., 0);
         assert_eq!(st.calibration[0], Some((1120., 90., 10_400)));
+    }
+
+    #[test]
+    fn disconnected_history_stops_before_next_archive_open() {
+        let dir = TestDir::new();
+        let mut st = dir.boot();
+        for name in ["outside", "missing"] {
+            let tick = if name == "outside" {
+                20_000_000
+            } else {
+                10_000
+            };
+            st.store.metrics.archive_blocks.push(ArchiveBlockInfo {
+                file_name: name.into(),
+                day_tag: String::new(),
+                records: 1,
+                min_ts_ds: tick,
+                max_ts_ds: tick,
+                compressed_bytes: 1,
+                raw_json_est_bytes: 0,
+                ratio: 0.,
+            });
+        }
+        let run = |cancel: bool| {
+            let checks = std::cell::Cell::new(0);
+            st.history_snapshot(1., 1000.)
+                .timed_history_ipc_bytes(false, &mut Default::default(), || {
+                    checks.set(checks.get() + 1);
+                    cancel && checks.get() == 4
+                })
+                .unwrap_err()
+        };
+        assert_eq!(run(true), "history client disconnected");
+        assert!(run(false).contains("history archive missing"));
     }
 
     #[test]

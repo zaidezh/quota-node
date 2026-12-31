@@ -294,7 +294,11 @@ async fn history_worker<T: Send + 'static>(
             dispatch_us: (running - queued).as_micros() as u64,
             ..Default::default()
         };
+        #[cfg(windows)]
+        let cpu = crate::observe::worker_cpu_us();
         let result = build(snapshot, &mut timing);
+        #[cfg(windows)]
+        timing.record_cpu(cpu);
         let done = Instant::now();
         timing.build_us = ((done - running).as_micros() as u64).saturating_sub(timing.encode_us);
         (result, timing, done)
@@ -918,10 +922,27 @@ where
             Ok(req) => {
                 if let Some((hours, sparkline)) = ipc_history_query(&req) {
                     let start = Instant::now();
-                    let result = history_worker(&ctx, hours, move |snap, timing| {
-                        snap.timed_history_ipc_bytes(sparkline, timing)
-                    })
-                    .await;
+                    // Dropping the receiver also signals an already running
+                    // spawn_blocking job, which cannot be aborted by Tokio.
+                    let (worker, guard) = tokio::sync::oneshot::channel::<()>();
+                    let request = history_worker(&ctx, hours, move |snap, timing| {
+                        snap.timed_history_ipc_bytes(sparkline, timing, || worker.is_closed())
+                    });
+                    tokio::pin!(request);
+                    let result = tokio::select! {
+                        biased;
+                        next = lines.get_mut().fill_buf(), if named_pipe => {
+                            match next {
+                                Ok(bytes) if !bytes.is_empty() => request.await,
+                                _ => {
+                                    crate::observe::history_abandoned();
+                                    return;
+                                }
+                            }
+                        }
+                        result = &mut request => result,
+                    };
+                    drop(guard);
                     crate::observe::timing(quota_observe::flight::Metric::History, start);
                     ctx.latency.record(Route::History, start.elapsed());
                     let mut bytes = result.unwrap_or_else(|error| {
@@ -1042,6 +1063,27 @@ async fn disconnected_dashboard_polls_leave_the_state_queue() {
 }
 
 #[tokio::test]
+async fn disconnected_history_releases_permit_while_waiting_for_state() {
+    use crate::regression::{test_api, TestDir};
+    use tokio::io::AsyncWriteExt;
+    let dir = TestDir::new();
+    let ctx = test_api(dir.boot());
+    let held = ctx.state.write().await;
+    let (mut client, server) = tokio::io::duplex(1024);
+    client
+        .write_all(b"{\"method\":\"GET\",\"path\":\"/history?hours=168\"}\n")
+        .await
+        .unwrap();
+    let mut session = Box::pin(handle_ipc_stream(server, ctx.clone(), true));
+    assert!(futures_util::poll!(&mut session).is_pending());
+    assert_eq!(ctx.history_workers.available_permits(), 1);
+    drop(client);
+    assert!(futures_util::poll!(&mut session).is_ready());
+    assert_eq!(ctx.history_workers.available_permits(), 2);
+    drop(held);
+}
+
+#[tokio::test]
 async fn dashboard_pipe_preserves_pipelined_requests() {
     use crate::regression::{test_api, TestDir};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1049,8 +1091,20 @@ async fn dashboard_pipe_preserves_pipelined_requests() {
     let ctx = test_api(dir.boot());
     let (mut client, server) = tokio::io::duplex(1024);
     let task = tokio::spawn(handle_ipc_stream(server, ctx, true));
-    client.write_all(b"{\"method\":\"GET\",\"path\":\"/live\"}\n{\"method\":\"GET\",\"path\":\"/api/node/telemetry\"}\n").await.unwrap();
+    client
+        .write_all(
+            concat!(
+                "{\"method\":\"GET\",\"path\":\"/history?hours=168\"}\n",
+                "{\"method\":\"GET\",\"path\":\"/live\"}\n",
+                "{\"method\":\"GET\",\"path\":\"/api/node/telemetry\"}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
     let mut lines = BufReader::new(client).lines();
+    let line = lines.next_line().await.unwrap().unwrap();
+    assert!(serde_json::from_str::<Value>(&line).unwrap()["data"]["series"].is_array());
     for key in ["codex", "process"] {
         let line = lines.next_line().await.unwrap().unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();

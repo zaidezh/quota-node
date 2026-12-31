@@ -99,6 +99,10 @@ pub(crate) struct HistoryTiming {
     pub snapshot_us: u64,
     pub dispatch_us: u64,
     pub build_us: u64,
+    // Same blocking thread throughout build + encode. Windows CPU accounting
+    // is quantized, so use cumulative deltas for short requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_cpu_us: Option<u64>,
     pub archive_merge_us: u64,
     pub encode_us: u64,
     pub resume_us: u64,
@@ -108,7 +112,53 @@ pub(crate) struct HistoryTiming {
 type HistoryPeak = std::sync::Mutex<Option<(String, HistoryTiming)>>;
 static HISTORY_PEAK: HistoryPeak = std::sync::Mutex::new(None);
 
+static HISTORY_ABANDONED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn history_abandoned() {
+    HISTORY_ABANDONED.fetch_add(1, Relaxed);
+}
+
+static HISTORY_CPU_US: AtomicU64 = AtomicU64::new(0);
+static HISTORY_CPU_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn worker_cpu_us() -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // The pseudo-handle belongs to this thread and the output buffers are live.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ok != 0).then(|| (ticks(kernel) + ticks(user)) / 10)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn history_worker_clock_is_monotone_on_one_thread() {
+    let before = worker_cpu_us().unwrap();
+    assert!(worker_cpu_us().unwrap() >= before);
+}
+
 impl HistoryTiming {
+    // Record inside the blocking job, including work whose caller went away.
+    #[cfg(windows)]
+    pub fn record_cpu(&mut self, before: Option<u64>) {
+        self.worker_cpu_us = before.and_then(|start| worker_cpu_us()?.checked_sub(start));
+        if let Some(cpu) = self.worker_cpu_us {
+            HISTORY_CPU_US.fetch_add(cpu, Relaxed);
+            HISTORY_CPU_SAMPLES.fetch_add(1, Relaxed);
+        }
+    }
+
     pub fn finish(self) {
         if self.total_us > 500_000 && DIAG.get().is_some() {
             self.keep_peak(&HISTORY_PEAK);
@@ -237,6 +287,12 @@ pub async fn status() -> Json<Value> {
         .as_ref()
     {
         flight["slow_history"] = json!({"ts":ts, "timing":timing});
+    }
+    flight["history_abandoned"] = HISTORY_ABANDONED.load(Relaxed).into();
+    let samples = HISTORY_CPU_SAMPLES.load(Relaxed);
+    if samples != 0 {
+        flight["history_worker_cpu_us"] = HISTORY_CPU_US.load(Relaxed).into();
+        flight["history_worker_samples"] = samples.into();
     }
     flight["log_dropped_count"] = d.log.dropped_count().into();
     Json(json!({
