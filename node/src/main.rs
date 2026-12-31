@@ -9,6 +9,7 @@ mod mesh;
 mod pace;
 mod probe;
 mod process_telemetry;
+mod radar_cli;
 #[cfg(test)]
 mod regression;
 mod reset_radar;
@@ -91,6 +92,13 @@ fn reject_listener_aliases_and_unresolvable_binds() {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "radar") {
+        if let Err(e) = radar_cli::run(&args[2..]).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut cfg_path = default_config_path();
     let mut stdio_peer_mode = false;
     let mut http_bind_override: Option<String> = None;

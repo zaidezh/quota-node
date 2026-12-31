@@ -338,3 +338,43 @@ async fn ephemeral_session_ids_are_reserved() {
     }
     daemon.kill().await.unwrap();
 }
+#[tokio::test]
+async fn radar_cli_native_ipc() {
+    let fx = Fixture::new();
+    let _fixture_daemon = fx.command().stderr(Stdio::null()).spawn().unwrap();
+    assert_eq!(
+        fx.ipc(json!({"method":"GET","path":"/live"})).await["ok"],
+        true
+    );
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quota-node"));
+        cmd.args(["radar", "--config"])
+            .arg(fx.dir.join("node.toml"))
+            .args(args);
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = command(args);
+        async move {
+            let out = cmd.output().await.unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            assert!(out.stderr.is_empty());
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    let file = fx.dir.join("notice.json");
+    fs::write(
+        &file,
+        json!({"pool":"claude","key":"test","title":"重置预告","confidence":"high"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["set", "--json", file.to_str().unwrap()]).await["notice"]["title"],
+        "重置预告"
+    );
+    assert_eq!(run(&["list"]).await["unread_claude"], 1);
+    assert_eq!(run(&["ack", "--key", "test"]).await["unread_count"], 0);
+    assert_eq!(run(&["clear", "--all"]).await["removed"], 1);
+    let out = command(&["set", "--pool", "bad"]).output().await.unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty() && !out.stderr.is_empty());
+}

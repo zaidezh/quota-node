@@ -116,18 +116,36 @@ impl Rect {
 }
 // Physical screen coordinates, including negative monitor origins. A missing
 // snapshot means the provider could not establish task-button occupancy.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct Occupancy {
     pub start: Option<Rect>,
     pub tray: Option<Rect>,
     pub controls: Vec<Rect>,
 }
 
+impl Occupancy {
+    pub fn valid_start(&self, bar: Rect) -> Option<Rect> {
+        self.start.filter(|r| {
+            r.w > 0
+                && r.h > 0
+                && r.x < bar.x + bar.w
+                && r.y < bar.y + bar.h
+                && r.x + r.w > bar.x
+                && r.y + r.h > bar.y
+        })
+    }
+}
+
+impl TaskbarPlacement {
+    pub fn needs_start(self, bar: Rect) -> bool {
+        self != Self::Right && bar.w >= bar.h
+    }
+}
+
 pub fn solve_slot(
     bar: Rect,
     occupied: Option<&Occupancy>,
-    centered: bool,
-    widgets: bool,
+    (centered, widgets): (bool, bool),
     scale: f32,
     desired: i32,
     placement: TaskbarPlacement,
@@ -159,7 +177,11 @@ pub fn solve_slot(
         (dp * scale).ceil() as i32
     };
     let target = if vertical { px(108.) } else { desired };
-    let start = items.start.map(axis);
+    let anchor = items.valid_start(bar);
+    if placement.needs_start(bar) && anchor.is_none() {
+        return hidden;
+    }
+    let start = anchor.map(axis);
     let allow_left = !vertical && (centered || placement == TaskbarPlacement::LeftEdge);
     let mut cursor = if allow_left && start.is_some() {
         gap + if widgets { px(190.) } else { 0 }
@@ -351,8 +373,7 @@ mod tests {
             solve_slot(
                 b,
                 Some(o),
-                true,
-                true,
+                (true, true),
                 1.,
                 desired,
                 side,
@@ -382,8 +403,7 @@ mod tests {
                 solve_slot(
                     b,
                     o,
-                    false,
-                    false,
+                    (false, false),
                     scale,
                     px(410),
                     TaskbarPlacement::Right,
@@ -424,8 +444,7 @@ mod tests {
             solve_slot(
                 Rect::new(0, 0, 52, 900),
                 Some(&o),
-                false,
-                false,
+                (false, false),
                 1.,
                 390,
                 TaskbarPlacement::Right,
@@ -439,8 +458,7 @@ mod tests {
             solve_slot(
                 Rect::new(0, 0, 1000, 48),
                 Some(&o),
-                false,
-                false,
+                (false, false),
                 1.,
                 390,
                 TaskbarPlacement::Right,
@@ -474,8 +492,7 @@ mod tests {
                     let (x, _, w, _, visible) = solve_slot(
                         bar,
                         Some(&items),
-                        centered,
-                        true,
+                        (centered, true),
                         1.25,
                         512,
                         side,

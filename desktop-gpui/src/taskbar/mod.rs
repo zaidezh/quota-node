@@ -63,18 +63,32 @@ impl crate::ipc::ResetRadarLive {
         match i {
             0 => self.unread_codex,
             1 => self.unread_gemini,
+            2 => self.unread_claude,
             _ => 0,
         }
     }
+    pub fn badge_label(&self, i: usize) -> Option<String> {
+        let badge = self.badge(i)?;
+        if badge != ForecastBadge::VerifiedLanded
+            && let Some(pct) = self
+                .active_notices
+                .iter()
+                .find(|n| !n.acknowledged && n.matches_pool(i))
+                .and_then(|n| n.confidence_pct())
+        {
+            return Some(format!("{} {pct}%", badge.label()));
+        }
+        Some(badge.label().into())
+    }
+
     pub fn badge(&self, i: usize) -> Option<ForecastBadge> {
         if self.unread(i) == 0 {
             return None;
         }
-        let pool = if i == 0 { "codex" } else { "gemini" };
         let mut matched = self
             .active_notices
             .iter()
-            .filter(|n| !n.acknowledged && (n.pool == pool || n.pool == "both"));
+            .filter(|n| !n.acknowledged && n.matches_pool(i));
         let first = matched.next();
         Some(
             if first.is_some_and(|n| n.is_verified_for_pool(i))
@@ -127,6 +141,42 @@ pub struct TaskbarSnapshot {
     pub top_notice_summary: Option<String>,
     pub top_notice_url: Option<String>,
 }
+impl TaskbarSnapshot {
+    pub fn with_radar(mut self, radar: &crate::ipc::ResetRadarLive) -> Self {
+        self.radar_mode = radar.mode.clone();
+        self.radar_healthy = radar.mode == "off" || radar.healthy;
+        self.radar_stale = radar.mode != "off" && radar.stale;
+        self.unread_total = radar.unread_count;
+        for (i, pool) in self.pools.iter_mut().enumerate() {
+            pool.unread_forecast = radar.unread(i);
+            pool.forecast_badge = radar.badge(i);
+        }
+        let top = radar.active_notices.first();
+        self.top_notice_summary = top.map(|n| {
+            let text = if n.summary.is_empty() {
+                &n.title
+            } else {
+                &n.summary
+            };
+            let details = n.window_details();
+            let marker = if n.fully_verified() {
+                "✅已到账"
+            } else {
+                "⚡"
+            };
+            if details.is_empty() {
+                format!("{marker} {text}")
+            } else {
+                format!("{marker} {details} · {text}")
+            }
+        });
+        self.top_notice_url = top
+            .and_then(|n| crate::ipc::validate_external_url(&n.url))
+            .map(str::to_owned);
+        self
+    }
+}
+
 impl Default for TaskbarSnapshot {
     fn default() -> Self {
         Self {
@@ -423,6 +473,31 @@ impl Drop for TaskbarRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_forecast_is_visible_with_external_sources_off() {
+        let mut radar: crate::ipc::ResetRadarLive = serde_json::from_str(r#"{
+            "mode":"off","healthy":false,"stale":true,"manual_count":1,
+            "unread_count":1,"unread_claude":1,"active_notices":[{"pool":"claude",
+            "origin":"manual","title":"测试","window_start":100,"window_end":3700,"confidence":0.95}]
+        }"#).unwrap();
+        let snapshot = TaskbarSnapshot::default().with_radar(&radar);
+        assert!(snapshot.radar_healthy && !snapshot.radar_stale && !layout::health(&snapshot));
+        assert_eq!(layout::marker(&snapshot.pools[0]), "");
+        assert_eq!(layout::marker(&snapshot.pools[2]), "⚡");
+        let text = String::from_utf16(&tray::tooltip(&snapshot)).unwrap();
+        assert!(text.contains(&radar.active_notices[0].format_window_local().unwrap()));
+        assert!(text.contains("95%"));
+        radar.active_notices[0].verified_claude_at = Some(110);
+        assert_eq!(radar.badge_label(2).as_deref(), Some("✅已到账"));
+        let landed = snapshot.with_radar(&radar);
+        assert_eq!(layout::marker(&landed.pools[2]), "✓");
+        assert!(
+            String::from_utf16(&tray::tooltip(&landed))
+                .unwrap()
+                .contains("✅已到账")
+        );
+    }
 
     // Workers here have no HWND or backing thread. They model an Explorer call
     // that never returns, including the case where the controller is starting.

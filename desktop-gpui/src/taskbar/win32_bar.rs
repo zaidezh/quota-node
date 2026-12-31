@@ -111,14 +111,16 @@ impl LayeredSurface {
             if dc.is_null() {
                 return None;
             }
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as _,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as _,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut bits = null_mut();
@@ -427,10 +429,10 @@ fn display_device(hwnd: HWND) -> Option<[u16; 32]> {
 fn host_window(target: &mut Option<[u16; 32]>) -> HWND {
     unsafe {
         let primary = FindWindowW(w!("Shell_TrayWnd"), null());
-        if let Some(device) = display_device(primary) {
-            if *target.get_or_insert(device) == device {
-                return primary;
-            }
+        if let Some(device) = display_device(primary)
+            && *target.get_or_insert(device) == device
+        {
+            return primary;
         }
         let mut after = null_mut();
         loop {
@@ -494,15 +496,51 @@ mod occupancy {
     const QUIET: Duration = Duration::from_millis(65);
     const MAX_WAIT: Duration = Duration::from_millis(225);
     const VERIFY_LIMIT: Duration = Duration::from_secs(2);
+    const SIDE_CONFIRM: Duration = Duration::from_millis(250);
+
+    #[derive(Default)]
+    struct Placement {
+        slot: Slot,
+        on_right: bool,
+        crossing_since: Option<Instant>,
+    }
+    impl Placement {
+        // Count independent measurements, never HWND ticks or cached redraws.
+        fn observe(&mut self, key: &Key, items: &Occupancy, now: Instant) {
+            let next = key.solve(Some(items));
+            if !next.4 {
+                *self = Self::default();
+                return;
+            }
+            if key.placement.needs_start(key.bar) {
+                let Some(start) = items.valid_start(key.bar) else {
+                    return;
+                };
+                let right = key.bar.x + next.0 >= start.x + start.w;
+                if right != self.on_right {
+                    let since = *self.crossing_since.get_or_insert(now);
+                    if now.duration_since(since) < SIDE_CONFIRM {
+                        return;
+                    }
+                    self.on_right = right;
+                }
+            }
+            self.crossing_since = None;
+            self.slot = next;
+        }
+    }
 
     #[derive(Default)]
     struct State {
         control: usize,
+        suspended: bool,
+        retry_at: Option<Instant>,
         pending_generation: u64,
         published_generation: u64,
         pending_since: Option<Instant>,
         items: Option<Occupancy>,
-        cached: Option<(Key, Slot)>,
+        key: Option<Key>,
+        placement: Placement,
     }
     impl State {
         fn request(&mut self, now: Instant) {
@@ -513,7 +551,7 @@ mod occupancy {
         fn revoke(&mut self) {
             self.published_generation = self.published_generation.wrapping_add(1);
             self.items = None;
-            self.cached = None;
+            self.placement = Placement::default();
         }
 
         // Also checked by the HWND health tick while a provider is blocked.
@@ -529,28 +567,53 @@ mod occupancy {
             false
         }
 
+        fn failed(&mut self, now: Instant) -> bool {
+            self.placement.crossing_since = None;
+            self.pending_since.get_or_insert(now);
+            let changed = self.expire(now);
+            self.retry_at = Some(now + self.failure_delay());
+            changed
+        }
+
+        fn failure_delay(&self) -> Duration {
+            if self.items.is_some() {
+                Duration::from_millis(250)
+            } else {
+                VERIFY_LIMIT
+            }
+        }
+
+        fn retry_delay(&self) -> Option<Duration> {
+            if self.retry_at.is_some() {
+                Some(self.failure_delay())
+            } else {
+                self.placement.crossing_since.map(|_| SIDE_CONFIRM)
+            }
+        }
+
         // Return true only when the window thread needs to reconsider its slot.
-        fn publish(&mut self, mut next: Occupancy, request: u64, now: Instant) -> bool {
+        fn publish(&mut self, next: Occupancy, request: u64, now: Instant) -> bool {
+            if self.key.as_ref().is_some_and(|key| !key.accepts(&next)) {
+                return self.failed(now);
+            }
             // A new event during measurement already queued a follow-up. Keep
             // this verified result usable even under a continuous event stream.
             self.pending_since = (self.pending_generation != request).then_some(now);
-            next.controls.sort_unstable_by_key(|r| (r.x, r.y, r.w, r.h));
-            next.controls.dedup();
-            if self.items.as_ref().is_some_and(|old| {
-                old.start == next.start && old.tray == next.tray && old.controls == next.controls
-            }) {
-                return false;
-            }
+            self.retry_at = None;
+            // Identical samples may confirm a crossing, including after resume.
+            // Once configured, compare solved slots rather than raw controls.
+            let changed = if let Some(key) = &self.key {
+                let previous = self.placement.slot;
+                self.placement.observe(key, &next, now);
+                previous != self.placement.slot
+            } else {
+                self.items.as_ref() != Some(&next)
+            };
             self.items = Some(next);
-            if let Some((key, slot)) = &mut self.cached {
-                let replacement = key.solve(self.items.as_ref());
-                if *slot == replacement {
-                    return false;
-                }
-                *slot = replacement;
+            if changed {
+                self.published_generation = self.published_generation.wrapping_add(1);
             }
-            self.published_generation = self.published_generation.wrapping_add(1);
-            true
+            changed
         }
 
         fn notify(&self) {
@@ -582,7 +645,9 @@ mod occupancy {
         }
         fn refresh_at(&self, now: Instant) {
             let mut s = self.state.lock().unwrap();
-            if s.control == 0 {
+            // Coalesce provider noise into the already scheduled retry. HWND
+            // geometry and user configuration changes bypass this throttle.
+            if s.control == 0 || s.suspended || s.retry_at.is_some_and(|t| now < t) {
                 return;
             }
             s.request(now);
@@ -989,10 +1054,16 @@ mod occupancy {
                     }
                 }
                 let (request, published) = {
-                    let s = signal.state.lock().unwrap();
+                    let mut s = signal.state.lock().unwrap();
                     if s.control == 0 {
                         break;
                     }
+                    if s.suspended {
+                        retry = None;
+                        continue;
+                    }
+                    // A timed confirmation can block just like an event-driven probe.
+                    s.pending_since.get_or_insert_with(Instant::now);
                     (s.pending_generation, s.published_generation)
                 };
                 let result = match &subscription {
@@ -1013,7 +1084,7 @@ mod occupancy {
                     if s.control == 0 {
                         break;
                     }
-                    if s.expire(now) {
+                    if published == s.published_generation && s.failed(now) {
                         s.notify();
                     }
                     drop(s);
@@ -1041,20 +1112,14 @@ mod occupancy {
                     retry = Some(Duration::ZERO);
                     continue;
                 }
-                if let Ok(Some(items)) = result {
-                    retry = None;
-                    if s.publish(items, request, now) {
-                        s.notify();
-                    }
+                let changed = if let Ok(Some(items)) = result {
+                    s.publish(items, request, now)
                 } else {
-                    if s.expire(now) {
-                        s.notify();
-                    }
-                    retry = Some(if s.items.is_some() {
-                        Duration::from_millis(250)
-                    } else {
-                        VERIFY_LIMIT
-                    });
+                    s.failed(now)
+                };
+                retry = s.retry_delay();
+                if changed {
+                    s.notify();
                 }
             }
         }
@@ -1077,12 +1142,14 @@ mod occupancy {
         style: TaskbarStyle,
     }
     impl Key {
+        fn accepts(&self, items: &Occupancy) -> bool {
+            !self.placement.needs_start(self.bar) || items.valid_start(self.bar).is_some()
+        }
         fn solve(&self, items: Option<&Occupancy>) -> Slot {
             solve_slot(
                 self.bar,
                 items,
-                self.centered,
-                self.widgets,
+                (self.centered, self.widgets),
                 self.dpi as f32 / 96.,
                 self.desired,
                 self.placement,
@@ -1128,6 +1195,21 @@ mod occupancy {
         pub(super) fn refresh(&self) {
             self.signal.refresh();
         }
+        pub(super) fn suspend(&self, suspended: bool) {
+            let mut s = self.signal.state.lock().unwrap();
+            if s.suspended == suspended {
+                return;
+            }
+            s.suspended = suspended;
+            s.placement.crossing_since = None;
+            s.retry_at = None;
+            s.pending_since = None;
+            s.published_generation = s.published_generation.wrapping_add(1);
+            if !suspended {
+                s.request(Instant::now());
+            }
+            let _ = self.signal.tx.try_send(());
+        }
         pub(super) fn slot(
             &mut self,
             host: HWND,
@@ -1157,17 +1239,20 @@ mod occupancy {
                 return (0, 0, 0, 0, false);
             }
             if self.geometry != geometry {
+                // Native anchors also disappear during Explorer relayout. Only
+                // a new coordinate system invalidates a left slot immediately.
+                if self.geometry.0 != geometry.0
+                    || self.geometry.3 != geometry.3
+                    || !cfg.placement.needs_start(geometry.0)
+                {
+                    s.revoke();
+                    s.pending_since = None;
+                }
                 self.geometry = geometry;
-                s.revoke();
                 s.request(now);
                 let _ = self.signal.tx.try_send(());
             }
             s.expire(now);
-            let Some(items) = s.items.as_ref() else {
-                self.frame_generation = None;
-                return (0, 0, 0, 0, false);
-            };
-            self.frame_generation = Some(s.published_generation);
             let key = Key {
                 bar: geometry.0,
                 dpi: geometry.3,
@@ -1177,14 +1262,40 @@ mod occupancy {
                 placement: cfg.placement,
                 style: cfg.style,
             };
-            if let Some((old, slot)) = &s.cached
-                && *old == key
-            {
-                return *slot;
+            if s.key.as_ref() != Some(&key) {
+                let alignment_changed = s
+                    .key
+                    .as_ref()
+                    .is_some_and(|old| old.centered != key.centered);
+                let reset = s.key.as_ref().is_some_and(|old| {
+                    old.placement != key.placement || old.widgets != key.widgets
+                });
+                if reset {
+                    s.placement = Placement::default();
+                }
+                let incompatible = s.items.as_ref().is_some_and(|items| !key.accepts(items));
+                if incompatible || alignment_changed {
+                    s.revoke();
+                    s.pending_since = None;
+                }
+                let state = &mut *s;
+                if let Some(items) = &state.items {
+                    // Recalculating the width cannot advance a pending crossing.
+                    let sample_time = state.placement.crossing_since.unwrap_or(now);
+                    state.placement.observe(&key, items, sample_time);
+                }
+                if reset
+                    || incompatible
+                    || alignment_changed
+                    || s.placement.crossing_since.is_some()
+                {
+                    s.request(now);
+                    let _ = self.signal.tx.try_send(());
+                }
+                s.key = Some(key);
             }
-            let slot = key.solve(Some(items));
-            s.cached = Some((key, slot));
-            slot
+            self.frame_generation = s.items.as_ref().map(|_| s.published_generation);
+            s.placement.slot
         }
         pub(super) fn current(&self) -> bool {
             let s = self.signal.state.lock().unwrap();
@@ -1192,7 +1303,7 @@ mod occupancy {
         }
         pub(super) fn has_visible_slot(&self) -> bool {
             let s = self.signal.state.lock().unwrap();
-            s.cached.as_ref().is_some_and(|(_, slot)| slot.4)
+            s.placement.slot.4
         }
     }
     #[cfg(test)]
@@ -1343,6 +1454,321 @@ mod occupancy {
                 (&TaskbarTray::default()).into(),
                 now,
             )
+        }
+
+        fn centered(crowded: bool) -> Occupancy {
+            let mut items = Occupancy {
+                start: Some(Rect::new(500, 0, 48, 48)),
+                tray: Some(Rect::new(1100, 0, 100, 48)),
+                controls: vec![Rect::new(548, 0, 100, 48)],
+            };
+            if crowded {
+                items.controls.push(Rect::new(0, 0, 450, 48));
+            }
+            items
+        }
+
+        fn partial() -> Occupancy {
+            Occupancy {
+                start: None,
+                ..centered(false)
+            }
+        }
+
+        fn positioned(watch: &mut Watch, placement: TaskbarPlacement, now: Instant) -> Slot {
+            let cfg = TaskbarConfig {
+                placement,
+                ..(&TaskbarTray::default()).into()
+            };
+            watch.slot_for(
+                watch.geometry,
+                &ExplorerLayout {
+                    centered: true,
+                    ..Default::default()
+                },
+                410,
+                cfg,
+                now,
+            )
+        }
+
+        fn left(watch: &mut Watch, now: Instant) -> Slot {
+            positioned(watch, TaskbarPlacement::LeftStart, now)
+        }
+
+        fn retry(watch: &Watch) -> Option<Duration> {
+            watch.signal.state.lock().unwrap().retry_delay()
+        }
+
+        #[test]
+        fn alternating_incomplete_anchors_never_move_or_notify() {
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            publish(&watch, centered(false), t);
+            let initial = left(&mut watch, t);
+            assert_eq!(initial, (86, 3, 410, 42, true));
+            for (i, start) in [
+                None,
+                Some(Rect::new(500, 0, 0, 48)),
+                Some(Rect::new(500, 0, 48, 0)),
+                Some(Rect::new(-48, 0, 48, 48)),
+                Some(Rect::new(500, 48, 48, 48)),
+            ]
+            .into_iter()
+            .cycle()
+            .take(20)
+            .enumerate()
+            {
+                let now = t + Duration::from_secs(i as u64);
+                watch.signal.refresh_at(now);
+                assert!(!publish(
+                    &watch,
+                    Occupancy {
+                        start,
+                        ..centered(false)
+                    },
+                    now
+                ));
+                assert!(watch.current());
+                assert_eq!(retry(&watch), Some(Duration::from_millis(250)));
+                assert_eq!(left(&mut watch, now), initial);
+                assert!(!publish(&watch, centered(false), now + SIDE_CONFIRM));
+                assert_eq!(retry(&watch), None);
+                assert_eq!(left(&mut watch, now + SIDE_CONFIRM), initial);
+            }
+        }
+
+        #[test]
+        fn missing_anchor_expires_once_then_recovers_on_left() {
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            publish(&watch, centered(false), t);
+            let initial = left(&mut watch, t);
+            for ms in [0, 250, 1000, 1999] {
+                let now = t + Duration::from_millis(ms);
+                watch.signal.refresh_at(now);
+                assert!(!publish(&watch, partial(), now));
+                assert_eq!(left(&mut watch, now), initial);
+            }
+            let end = t + VERIFY_LIMIT;
+            assert!(publish(&watch, partial(), end));
+            assert!(!watch.current());
+            assert!(!left(&mut watch, end).4);
+            assert!(!publish(&watch, partial(), end + VERIFY_LIMIT));
+            assert_eq!(retry(&watch), Some(VERIFY_LIMIT));
+            assert!(publish(&watch, centered(false), end + VERIFY_LIMIT));
+            assert_eq!(left(&mut watch, end + VERIFY_LIMIT), initial);
+            assert_eq!(retry(&watch), None);
+        }
+
+        #[test]
+        fn no_first_flash_even_if_provider_wins_startup_race() {
+            use TaskbarPlacement::*;
+            for placement in [LeftStart, LeftEdge] {
+                for early in [true, false] {
+                    let (mut watch, _rx) = fixture();
+                    let t = Instant::now();
+                    if early {
+                        publish(&watch, partial(), t);
+                    }
+                    assert!(!positioned(&mut watch, placement, t).4);
+                    assert!(!publish(&watch, partial(), t));
+                    assert!(!positioned(&mut watch, placement, t).4);
+                    assert_eq!(retry(&watch), Some(VERIFY_LIMIT));
+                    assert!(publish(&watch, centered(false), t + QUIET));
+                    assert_eq!(
+                        positioned(&mut watch, placement, t + QUIET).0,
+                        if placement == LeftStart { 86 } else { 4 }
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn crossing_requires_independent_stable_samples_in_both_directions() {
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            publish(&watch, centered(false), t);
+            let initial = left(&mut watch, t);
+            assert!(!publish(&watch, centered(true), t));
+            assert_eq!(retry(&watch), Some(SIDE_CONFIRM));
+            assert_eq!(left(&mut watch, t + SIDE_CONFIRM), initial);
+            assert!(!publish(&watch, centered(false), t + SIDE_CONFIRM));
+            assert_eq!(retry(&watch), None);
+            let now = t + SIDE_CONFIRM * 2;
+            assert!(!publish(&watch, centered(true), now));
+            assert!(!publish(&watch, centered(true), now + QUIET));
+            assert_eq!(left(&mut watch, now + QUIET), initial);
+            assert!(publish(&watch, centered(true), now + SIDE_CONFIRM));
+            let right = left(&mut watch, now + SIDE_CONFIRM);
+            assert_eq!(right, (686, 3, 410, 42, true));
+            let now = now + SIDE_CONFIRM * 2;
+            assert!(!publish(&watch, centered(false), now));
+            assert_eq!(left(&mut watch, now), right);
+            assert!(!publish(&watch, centered(true), now + QUIET));
+            assert!(!publish(&watch, centered(false), now + SIDE_CONFIRM));
+            assert_eq!(left(&mut watch, now + SIDE_CONFIRM), right);
+            assert!(publish(&watch, centered(false), now + SIDE_CONFIRM * 2));
+            assert_eq!(left(&mut watch, now + SIDE_CONFIRM * 2), initial);
+            assert_eq!(retry(&watch), None);
+        }
+
+        #[test]
+        fn incomplete_probe_breaks_confirmation_even_for_identical_next_sample() {
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            assert!(!left(&mut watch, t).4);
+            assert!(!publish(&watch, centered(true), t));
+            assert!(!publish(&watch, partial(), t + QUIET));
+            assert!(!publish(&watch, centered(true), t + SIDE_CONFIRM));
+            assert!(!left(&mut watch, t + SIDE_CONFIRM).4);
+            assert!(publish(&watch, centered(true), t + SIDE_CONFIRM * 2));
+            assert_eq!(left(&mut watch, t + SIDE_CONFIRM * 2).0, 686);
+        }
+
+        #[test]
+        fn explicit_placement_changes_bypass_old_confirmation() {
+            use TaskbarPlacement::*;
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            publish(&watch, centered(false), t);
+            assert_eq!(left(&mut watch, t).0, 86);
+            assert!(!publish(&watch, centered(true), t));
+            assert_eq!(positioned(&mut watch, Right, t).0, 686);
+            assert!(!publish(&watch, partial(), t));
+            assert_eq!(positioned(&mut watch, Right, t).0, 686);
+            assert!(!left(&mut watch, t).4);
+            assert!(publish(&watch, centered(false), t));
+            assert_eq!(left(&mut watch, t).0, 86);
+            assert_eq!(positioned(&mut watch, LeftEdge, t).0, 4);
+        }
+
+        #[test]
+        fn minimum_width_fluctuations_do_not_cross_sides() {
+            let (mut watch, _rx) = fixture();
+            let t = Instant::now();
+            let compressed = || {
+                let mut items = centered(false);
+                items.controls.push(Rect::new(0, 0, 448, 48));
+                items
+            };
+            publish(&watch, compressed(), t);
+            let initial = left(&mut watch, t);
+            assert_eq!(initial, (452, 3, 44, 42, true));
+            for i in 1..=10 {
+                let now = t + SIDE_CONFIRM * i;
+                let mut items = compressed();
+                items.controls[1].w += i as i32 % 2;
+                assert!(!publish(&watch, items, now));
+                assert_eq!(left(&mut watch, now), initial);
+            }
+        }
+
+        #[test]
+        fn alignment_changes_require_fresh_measurements() {
+            let (mut watch, rx) = fixture();
+            let t = Instant::now();
+            let cfg = TaskbarConfig {
+                placement: TaskbarPlacement::LeftStart,
+                ..(&TaskbarTray::default()).into()
+            };
+            let geometry = watch.geometry;
+            let aligned = ExplorerLayout::default();
+            publish(&watch, centered(false), t);
+            assert!(left(&mut watch, t).4);
+            assert!(!publish(&watch, centered(true), t));
+            let now = t + SIDE_CONFIRM;
+            assert!(!watch.slot_for(geometry, &aligned, 410, cfg, now).4);
+            rx.try_recv().unwrap();
+            assert!(!publish(&watch, snapshot(), now));
+            assert!(publish(&watch, snapshot(), now + SIDE_CONFIRM));
+            assert_eq!(
+                watch
+                    .slot_for(geometry, &aligned, 410, cfg, now + SIDE_CONFIRM)
+                    .0,
+                686
+            );
+            assert!(!left(&mut watch, now + SIDE_CONFIRM).4);
+            rx.try_recv().unwrap();
+            assert!(publish(&watch, centered(false), now + SIDE_CONFIRM));
+            assert_eq!(left(&mut watch, now + SIDE_CONFIRM).0, 86);
+        }
+
+        #[test]
+        fn retry_throttles_noisy_events_and_pauses_until_resume() {
+            let (mut watch, rx) = fixture();
+            let t = Instant::now();
+            assert!(!left(&mut watch, t).4);
+            assert!(!publish(&watch, partial(), t));
+            for i in 1..20 {
+                watch.signal.refresh_at(t + Duration::from_millis(i * 100));
+                assert!(rx.try_recv().is_err());
+            }
+            watch.suspend(true);
+            rx.try_recv().unwrap();
+            assert_eq!(retry(&watch), None);
+            watch.signal.refresh_at(t + VERIFY_LIMIT * 2);
+            assert!(rx.try_recv().is_err());
+            watch.suspend(false);
+            rx.try_recv().unwrap();
+            assert!(publish(&watch, centered(false), t + VERIFY_LIMIT * 2));
+            assert_eq!(left(&mut watch, t + VERIFY_LIMIT * 2).0, 86);
+        }
+
+        #[test]
+        fn geometry_change_discards_unconfirmed_side_and_old_coordinates() {
+            let (mut watch, rx) = fixture();
+            let t = Instant::now();
+            publish(&watch, centered(false), t);
+            assert!(left(&mut watch, t).4);
+            let mut geometry = watch.geometry;
+            let cfg = TaskbarConfig {
+                placement: TaskbarPlacement::LeftStart,
+                ..(&TaskbarTray::default()).into()
+            };
+            let explorer = ExplorerLayout {
+                centered: true,
+                ..Default::default()
+            };
+            for (i, (width, dpi)) in [(1400, 96), (1400, 144)].into_iter().enumerate() {
+                let now = t + Duration::from_secs(i as u64);
+                assert!(!publish(&watch, centered(true), now));
+                geometry.0.w = width;
+                geometry.3 = dpi;
+                let now = now + SIDE_CONFIRM;
+                assert!(!watch.slot_for(geometry, &explorer, 410, cfg, now).4);
+                rx.try_recv().unwrap();
+                assert!(!publish(&watch, centered(true), now));
+                assert!(!left(&mut watch, now).4);
+                assert!(publish(&watch, centered(false), now + QUIET));
+                assert_eq!(
+                    left(&mut watch, now + QUIET).0,
+                    if dpi == 96 { 86 } else { 84 }
+                );
+            }
+        }
+
+        #[test]
+        fn native_start_disappearance_keeps_position_and_requests_probe() {
+            let (mut watch, rx) = fixture();
+            let t = Instant::now();
+            watch.geometry.1 = centered(false).start;
+            publish(&watch, centered(false), t);
+            let initial = left(&mut watch, t);
+            let mut geometry = watch.geometry;
+            geometry.1 = None;
+            let cfg = TaskbarConfig {
+                placement: TaskbarPlacement::LeftStart,
+                ..(&TaskbarTray::default()).into()
+            };
+            let explorer = ExplorerLayout {
+                centered: true,
+                ..Default::default()
+            };
+            assert_eq!(watch.slot_for(geometry, &explorer, 410, cfg, t), initial);
+            rx.try_recv().unwrap();
+            assert!(!publish(&watch, partial(), t + QUIET));
+            assert_eq!(left(&mut watch, t + QUIET), initial);
         }
 
         #[test]
@@ -1845,8 +2271,7 @@ impl Widget {
                 if above != self.hwnd
                     && !above.is_null()
                     && GetWindow(self.hwnd, GW_HWNDPREV) != above
-                {
-                    if SetWindowPos(
+                    && SetWindowPos(
                         self.hwnd,
                         above,
                         0,
@@ -1855,9 +2280,8 @@ impl Widget {
                         0,
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
                     ) == 0
-                    {
-                        self.position = None;
-                    }
+                {
+                    self.position = None;
                 }
             }
             if float {
@@ -2169,15 +2593,15 @@ pub(super) fn run(kind: Kind, shared: &Arc<Mailbox>, ready: Arc<AtomicBool>) {
                     } else {
                         pause &= !w
                     }
+                    if let Some(watch) = widget.as_ref().and_then(|w| w.occupancy.as_ref()) {
+                        watch.suspend(pause != 0);
+                    }
                     if pause != 0 {
                         hover.dismiss(control);
                         KillTimer(control, 1);
                         KillTimer(control, 2);
                         unlock = false;
                     } else {
-                        if let Some(watch) = widget.as_ref().and_then(|w| w.occupancy.as_ref()) {
-                            watch.refresh();
-                        }
                         SetTimer(control, 1, if tray { 2000 } else { 500 }, None);
                         update = true;
                     }

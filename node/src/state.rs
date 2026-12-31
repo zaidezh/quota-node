@@ -2553,7 +2553,6 @@ impl NodeState {
             // Replayed, deferred and losing peer votes must never verify a forecast.
             let current = &self.pools[pool as usize];
             if persist
-                && pool != PoolCode::Claude
                 && ts > previous.0
                 && ts == current.last_anchor_ts
                 && ts <= now_u + MAX_FUTURE_SKEW_SEC

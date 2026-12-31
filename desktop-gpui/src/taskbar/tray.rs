@@ -45,10 +45,12 @@ pub(super) fn tooltip(s: &TaskbarSnapshot) -> [u16; 128] {
         lines.push("离线".into())
     }
     if s.unread_total > 0 {
-        lines.push(format!(
-            "⚡ {}",
-            s.top_notice_summary.as_deref().unwrap_or("重置预告")
-        ))
+        lines.push(
+            s.top_notice_summary
+                .as_deref()
+                .unwrap_or("⚡ 重置预告")
+                .to_owned(),
+        )
     }
     let mut tip = [0; 128];
     let mut n = 0;

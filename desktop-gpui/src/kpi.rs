@@ -195,7 +195,7 @@ pub fn strip(
     pace_button: impl Fn(usize, bool) -> Div,
     online: bool,
     alerts: &crate::settings_store::QuotaAlerts,
-    forecast: [Option<&str>; 3],
+    forecast: [Option<String>; 3],
 ) -> Div {
     let tier = layout.tier();
     let (lh, hero_h, font) = match tier {
@@ -419,7 +419,7 @@ pub fn strip(
             format!(
                 "{}  {tag}  ×{active}  {}",
                 names[i],
-                forecast[i].unwrap_or_default()
+                forecast[i].as_deref().unwrap_or_default()
             ),
             format!("{hero}{unit}  {error}   {burn}"),
             speed.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
@@ -474,12 +474,13 @@ pub fn strip(
                 d.child(pill(format!("×{active}"), 0x172a26, GREEN))
             })
             .child(div().flex_1())
-            .when_some(forecast[i], |d, v| {
-                d.child(
-                    pill(v.to_owned(), 0x362d20, ACCENT)
-                        .max_w(px(54.))
-                        .truncate(),
-                )
+            .when_some(forecast[i].as_deref(), |d, v| {
+                let (bg, ink) = if v == crate::taskbar::ForecastBadge::VerifiedLanded.label() {
+                    (0x172a26, GREEN)
+                } else {
+                    (0x362d20, ACCENT)
+                };
+                d.child(pill(v.to_owned(), bg, ink))
             })
             .child(reorder(slot));
         let card = div()

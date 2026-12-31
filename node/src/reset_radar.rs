@@ -1,6 +1,7 @@
 //! Opt-in reset forecasts. Parsing and I/O never need the node lock.
 use crate::config::{valid_web_url, NodeConfig, ResetRadarConfig, ResetRadarMode as Mode};
 use chrono::DateTime;
+mod manual;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -24,12 +25,20 @@ fn now() -> i64 {
 pub enum PoolHint {
     Codex,
     Gemini,
+    Claude,
     Both,
+    All,
     Unknown,
 }
 impl PoolHint {
     fn infer(s: &str) -> Self {
-        let s = s.to_lowercase();
+        let s = s.trim().to_lowercase();
+        if s == "all" {
+            return Self::All;
+        }
+        if contains(&s, &["claude", "opus", "sonnet", "haiku"]) {
+            return Self::Claude;
+        }
         match (
             s.contains("codex"),
             s.contains("gemini") || s.contains("antigravity"),
@@ -42,7 +51,11 @@ impl PoolHint {
         }
     }
     fn matches(self, pool: Self) -> bool {
-        matches!(pool, Self::Codex | Self::Gemini) && (self == pool || self == Self::Both)
+        match pool {
+            Self::Codex | Self::Gemini => self == pool || matches!(self, Self::Both | Self::All),
+            Self::Claude => matches!(self, Self::Claude | Self::All),
+            _ => false,
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +93,26 @@ fn classify(s: &str) -> NoticeKind {
 fn reset_text(s: &str) -> bool {
     contains(&s.to_lowercase(), &["reset", "重置", "补偿", "banked"])
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeOrigin {
+    #[default]
+    Feed,
+    Manual,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResetNotice {
+    #[serde(default)]
+    origin: NoticeOrigin,
+    #[serde(default)]
+    window_start: Option<i64>,
+    #[serde(default)]
+    window_end: Option<i64>,
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default)]
+    verified_claude_at: Option<i64>,
     key: String,
     pool: PoolHint,
     kind: NoticeKind,
@@ -157,6 +188,11 @@ fn notice(
         .or_else(|| links(&text).find_map(status))
         .unwrap_or_else(|| format!("{source}:{raw}"));
     ResetNotice {
+        origin: NoticeOrigin::Feed,
+        window_start: None,
+        window_end: None,
+        confidence: None,
+        verified_claude_at: None,
         key,
         pool: if pool == PoolHint::Unknown {
             PoolHint::infer(&text)
@@ -183,7 +219,13 @@ fn notice(
 fn timestamp(s: &str) -> Option<i64> {
     s.parse::<i64>()
         .ok()
-        .map(|n| if n > 10_000_000_000 { n / 1000 } else { n })
+        .map(|n| {
+            if n.unsigned_abs() > 10_000_000_000 {
+                n.div_euclid(1000)
+            } else {
+                n
+            }
+        })
         .or_else(|| {
             DateTime::parse_from_rfc3339(s)
                 .or_else(|_| DateTime::parse_from_rfc2822(s))
@@ -284,6 +326,11 @@ fn json_notice(v: &Value, seen: &Value, source: &str) -> Option<ResetNotice> {
     if let Ok(kind) = serde_json::from_value(v["kind"].clone()) {
         n.kind = kind
     }
+    if let Ok((start, end)) = manual::window(v) {
+        n.window_start = start;
+        n.window_end = end;
+    }
+    n.confidence = manual::confidence(&v["confidence"]).ok().flatten();
     if source == "local_file" {
         if raw.starts_with("overflow:") {
             n.key = raw
@@ -586,6 +633,16 @@ fn remember(queue: &mut VecDeque<String>, key: String) {
     queue.push_back(key);
 }
 impl Saved {
+    fn limit_feeds(&mut self) {
+        let mut feeds = 0;
+        self.notices.retain(|n| {
+            if n.origin == NoticeOrigin::Manual {
+                return true;
+            }
+            feeds += 1;
+            feeds <= 50
+        });
+    }
     fn ingest(&mut self, mut rows: Vec<ResetNotice>, baseline: bool, t: i64) {
         rows.sort_by_key(|n| std::cmp::Reverse(n.published_at));
         rows.truncate(2000);
@@ -615,7 +672,7 @@ impl Saved {
         self.notices = incoming;
         self.notices
             .sort_by_key(|n| std::cmp::Reverse(n.detected_at));
-        self.notices.truncate(50);
+        self.limit_feeds();
         self.initialized = true;
     }
 }
@@ -639,13 +696,74 @@ struct Inner {
     watcher_at: Option<i64>,
     revision: u64,
 }
+fn is_expired(n: &ResetNotice, t: i64, hours: u32) -> bool {
+    match n.window_end {
+        Some(end) => t >= end.saturating_add(6 * 3600),
+        None => t.saturating_sub(n.detected_at) >= i64::from(hours) * 3600,
+    }
+}
+impl ResetNotice {
+    fn visible(&self, mode: Mode) -> bool {
+        self.origin == NoticeOrigin::Manual || mode != Mode::Off
+    }
+    fn landed(&self) -> Option<i64> {
+        match self.pool {
+            PoolHint::Codex => self.verified_codex_at,
+            PoolHint::Gemini => self.verified_gemini_at,
+            PoolHint::Claude => self.verified_claude_at,
+            PoolHint::Both => Some(self.verified_codex_at?.max(self.verified_gemini_at?)),
+            PoolHint::All => Some(
+                self.verified_codex_at?
+                    .max(self.verified_gemini_at?)
+                    .max(self.verified_claude_at?),
+            ),
+            PoolHint::Unknown => None,
+        }
+    }
+    fn can_verify(&self, t: i64) -> bool {
+        match (self.window_start, self.window_end) {
+            (Some(start), Some(end)) => {
+                t >= self.detected_at.saturating_sub(300)
+                    && t >= start.min(self.detected_at).saturating_sub(3600)
+                    && t <= end.saturating_add(3600)
+            }
+            _ => !self.acknowledged && (0..=DAY).contains(&t.saturating_sub(self.detected_at)),
+        }
+    }
+}
 impl Inner {
-    fn active(&self, t: i64) -> impl Iterator<Item = &ResetNotice> {
+    fn current(&self, t: i64) -> impl Iterator<Item = &ResetNotice> {
         self.saved.notices.iter().filter(move |n| {
-            self.config.mode != Mode::Off
-                && !n.acknowledged
-                && t.saturating_sub(n.detected_at) < i64::from(self.config.auto_expire_hours) * 3600
+            n.visible(self.config.mode) && !is_expired(n, t, self.config.auto_expire_hours)
         })
+    }
+    fn active(&self, t: i64) -> impl Iterator<Item = &ResetNotice> {
+        self.current(t).filter(|n| !n.acknowledged)
+    }
+    fn manual_count(&self, t: i64) -> usize {
+        self.current(t)
+            .filter(|n| n.origin == NoticeOrigin::Manual)
+            .count()
+    }
+    fn live(&self, t: i64) -> Value {
+        let mut value = self.summary(t);
+        let mut active: Vec<_> = self.active(t).collect();
+        active.sort_by_key(|n| {
+            (
+                n.origin == NoticeOrigin::Feed,
+                std::cmp::Reverse(n.detected_at),
+            )
+        });
+        active.truncate(10);
+        let mut windows: Vec<_> = self
+            .current(t)
+            .filter(|n| n.window_start.is_some() && n.window_end.is_some())
+            .collect();
+        windows.sort_by_key(|n| (n.window_start, n.detected_at));
+        windows.truncate(16);
+        value["active_notices"] = json!(active);
+        value["active_windows"] = json!(windows);
+        value
     }
     fn summary(&self, t: i64) -> Value {
         let off = self.config.mode == Mode::Off;
@@ -672,6 +790,8 @@ impl Inner {
             "last_checked_at": self.checked,
             "unread_count": self.active(t).count(),
             "unread_codex": self.active(t).filter(|n| n.pool.matches(PoolHint::Codex)).count(),
+            "manual_count":self.manual_count(t),
+            "unread_claude":self.active(t).filter(|n|n.pool.matches(PoolHint::Claude)).count(),
             "unread_gemini": self.active(t).filter(|n| n.pool.matches(PoolHint::Gemini)).count()
         })
     }
@@ -691,6 +811,7 @@ impl ResetRadarService {
             dirty: Notify::new(),
         };
         service.configure(cfg);
+        let _ = service.load();
         service
     }
     pub fn configure(&self, cfg: &NodeConfig) {
@@ -724,22 +845,7 @@ impl ResetRadarService {
     }
     pub fn live(&self) -> Value {
         let g = self.inner.read().unwrap();
-        let t = now();
-        let mut value = g.summary(t);
-        value["active_notices"] = Value::Array(
-            g.active(t)
-                .take(5)
-                .map(|n| {
-                    json!({
-                        "key": n.key, "pool": n.pool, "kind": n.kind,
-                        "title": n.title, "summary": n.summary, "source": n.source, "url": n.url,
-                        "detected_at": n.detected_at, "verified_landed_at": n.verified_landed_at,
-                        "verified_codex_at": n.verified_codex_at, "verified_gemini_at": n.verified_gemini_at
-                    })
-                })
-                .collect(),
-        );
-        value
+        g.live(now())
     }
     pub fn diagnostics(&self) -> Value {
         let g = self.inner.read().unwrap();
@@ -753,46 +859,41 @@ impl ResetRadarService {
     }
     pub fn full(&self) -> Value {
         let g = self.inner.read().unwrap();
-        let mut value = g.summary(now());
+        let mut value = g.live(now());
         value["config"] = json!(g.config);
         value["sources"] = json!(g.sources.values().collect::<Vec<_>>());
-        value["notices"] = if g.config.mode == Mode::Off {
-            json!([])
-        } else {
-            json!(g.saved.notices)
-        };
+        value["notices"] = json!(g
+            .saved
+            .notices
+            .iter()
+            .filter(|n| n.visible(g.config.mode))
+            .collect::<Vec<_>>());
         value
     }
     pub fn on_pool_reset_observed(&self, pool: &str, now_sec: i64) {
         let mut g = self.inner.write().unwrap();
-        if g.config.mode == Mode::Off {
-            return;
-        }
+        let mode = g.config.mode;
         let pool = PoolHint::infer(pool);
         let mut changed = false;
         for n in &mut g.saved.notices {
-            if n.pool.matches(pool)
-                && n.kind == NoticeKind::Forecast
-                && !n.acknowledged
+            if n.visible(mode)
+                && n.pool.matches(pool)
+                && (n.kind == NoticeKind::Forecast
+                    || (n.origin == NoticeOrigin::Manual
+                        && n.window_start.is_some()
+                        && n.window_end.is_some()))
                 && n.verified_landed_at.is_none()
-                && (0..=DAY).contains(&now_sec.saturating_sub(n.detected_at))
+                && n.can_verify(now_sec)
             {
                 let stamp = match pool {
                     PoolHint::Codex => &mut n.verified_codex_at,
                     PoolHint::Gemini => &mut n.verified_gemini_at,
+                    PoolHint::Claude => &mut n.verified_claude_at,
                     _ => continue,
                 };
                 changed |= stamp.is_none();
                 stamp.get_or_insert(now_sec);
-                n.verified_landed_at = match n.pool {
-                    PoolHint::Codex => n.verified_codex_at,
-                    PoolHint::Gemini => n.verified_gemini_at,
-                    PoolHint::Both => n
-                        .verified_codex_at
-                        .zip(n.verified_gemini_at)
-                        .map(|(a, b)| a.max(b)),
-                    PoolHint::Unknown => None,
-                };
+                n.verified_landed_at = n.landed();
             }
         }
         if changed {
@@ -804,7 +905,7 @@ impl ResetRadarService {
         let _guard = self.disk.lock().unwrap();
         {
             let g = self.inner.read().unwrap();
-            if g.loaded || g.config.mode == Mode::Off {
+            if g.loaded {
                 return Ok(());
             }
         }
@@ -813,7 +914,7 @@ impl ResetRadarService {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
             Err(e) => return Err(e),
         };
-        saved.notices.truncate(50);
+        saved.limit_feeds();
         for queue in [&mut saved.seen, &mut saved.acked_keys] {
             queue.drain(..queue.len().saturating_sub(2000));
         }
@@ -828,14 +929,12 @@ impl ResetRadarService {
                 PoolHint::Gemini => {
                     n.verified_gemini_at = n.verified_gemini_at.or(n.verified_landed_at)
                 }
-                PoolHint::Both => {
-                    n.verified_landed_at = n
-                        .verified_codex_at
-                        .zip(n.verified_gemini_at)
-                        .map(|(a, b)| a.max(b))
+                PoolHint::Claude => {
+                    n.verified_claude_at = n.verified_claude_at.or(n.verified_landed_at)
                 }
-                PoolHint::Unknown => {}
+                _ => {}
             }
+            n.verified_landed_at = n.landed();
             if !valid_web_url(&n.url) {
                 n.url.clear()
             }
@@ -861,57 +960,13 @@ impl ResetRadarService {
         Ok(())
     }
     fn write_snapshot(&self, saved: &Saved) -> io::Result<()> {
+        fs::create_dir_all(self.path.parent().unwrap())?;
         let tmp = self.path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp)?;
         file.write_all(&serde_json::to_vec(&saved)?)?;
         file.sync_all()?;
         drop(file);
         fs::rename(tmp, &self.path)
-    }
-    pub async fn ack(self: &Arc<Self>, keys: Vec<String>, all: bool) -> Value {
-        let service = self.clone();
-        tokio::task::spawn_blocking(move || {
-            if service.off() {
-                return json!({"ok":true,"unread_count":0});
-            }
-            if service.load().is_err() {
-                return json!({"ok":false,"error":"cannot read radar state"});
-            }
-            let _disk = service.disk.lock().unwrap();
-            let (mut candidate, rev) = {
-                let g = service.inner.read().unwrap();
-                if !g.loaded || g.config.mode == Mode::Off {
-                    return json!({"ok":true,"unread_count":0});
-                }
-                (g.saved.clone(), g.dirty_rev)
-            };
-            let mut selected = Vec::new();
-            for n in &mut candidate.notices {
-                if all || keys.contains(&n.key) {
-                    n.acknowledged = true;
-                    selected.push(n.key.clone());
-                    if !candidate.acked_keys.contains(&n.key) {
-                        remember(&mut candidate.acked_keys, n.key.clone());
-                    }
-                }
-            }
-            if service.write_snapshot(&candidate).is_err() {
-                return json!({"ok":false,"error":"cannot save radar state"});
-            }
-            // Only merge the selected keys. An ingest or verification during
-            // disk I/O owns a newer revision and must still be flushed.
-            let mut g = service.inner.write().unwrap();
-            g.saved.acked_keys = candidate.acked_keys;
-            for n in &mut g.saved.notices {
-                n.acknowledged |= selected.contains(&n.key);
-            }
-            g.dirty_rev += 1;
-            g.saved_rev = rev + 1;
-            let count = g.active(now()).count();
-            json!({"ok":true,"unread_count":count})
-        })
-        .await
-        .unwrap_or_else(|_| json!({"ok":false,"error":"radar worker stopped"}))
     }
 }
 
@@ -1294,6 +1349,7 @@ pub async fn run_reset_radar_loop(
             service.flush().await;
             tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = service.dirty.notified() => continue,
                 change = config_rx.changed() => if change.is_err() { break }
             }
             force = true;
@@ -1360,8 +1416,144 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn manual_windows_survive_feed_limits_and_sort_independently() {
+        let mut g = Inner::default();
+        g.config.mode = Mode::LocalFile;
+        let t = now();
+        for i in (0..20).rev() {
+            let mut n = notice(
+                "test",
+                &i.to_string(),
+                PoolHint::Claude,
+                "planned",
+                "",
+                "",
+                None,
+            );
+            n.origin = NoticeOrigin::Manual;
+            n.window_start = Some(t + i);
+            n.window_end = Some(t + DAY);
+            n.detected_at = t - 10;
+            n.acknowledged = i == 0;
+            g.saved.notices.push(n);
+        }
+        let rows = (0..60)
+            .map(|i| {
+                notice(
+                    "feed",
+                    &i.to_string(),
+                    PoolHint::Codex,
+                    "reset",
+                    "",
+                    "",
+                    None,
+                )
+            })
+            .collect();
+        g.saved.ingest(rows, false, t);
+        let live = g.live(t);
+        assert_eq!(live["manual_count"], 20);
+        assert_eq!(live["unread_count"], 69);
+        assert_eq!(live["active_notices"][9]["origin"], "manual");
+        assert_eq!(live["active_windows"].as_array().unwrap().len(), 16);
+        assert_eq!(live["active_windows"][0]["acknowledged"], true);
+        assert_eq!(live["active_windows"][15]["window_start"], t + 15);
+    }
     #[tokio::test]
-    async fn legacy_off_does_not_even_load_state() {
+    async fn manual_restart_ack_anchors_and_update() {
+        let dir = TestDir::new();
+        let cfg = config(&dir, Mode::Off);
+        let t = now();
+        let body = json!({"pool":"all","key":"test","start":t,"end":t+3600});
+        let s = Arc::new(ResetRadarService::new(&cfg));
+        assert_eq!(s.upsert(body.clone()).await["manual_count"], 1);
+        let s = Arc::new(ResetRadarService::new(&cfg));
+        assert_eq!(s.live()["unread_claude"], 1);
+        assert_eq!(s.ack(vec![], true).await["unread_count"], 0);
+        let s = Arc::new(ResetRadarService::new(&cfg));
+        assert_eq!(s.live()["active_notices"], json!([]));
+        assert_eq!(s.live()["active_windows"][0]["acknowledged"], true);
+        let (_cfg, rx) = watch::channel(1);
+        let (_refresh, requests) = mpsc::channel(1);
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run_reset_radar_loop(s.clone(), rx, requests, shutdown));
+        let mut node = dir.boot();
+        node.reset_radar = s.clone();
+        for pool in [PoolCode::Codex, PoolCode::Claude] {
+            assert!(node.record_anchor(reading(pool, (t - 4) as f64, 40.), true, true));
+            assert!(node.record_anchor(reading(pool, (t - 3) as f64, 60.), true, true));
+        }
+        let partial = &s.live()["active_windows"][0];
+        assert_eq!(partial["verified_codex_at"], t - 3);
+        assert_eq!(partial["verified_claude_at"], t - 3);
+        assert!(partial["verified_landed_at"].is_null());
+        s.on_pool_reset_observed("gemini", t);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let synced = {
+                    let g = s.inner.read().unwrap();
+                    g.dirty_rev == g.saved_rev
+                };
+                if synced {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send_replace(true);
+        worker.await.unwrap();
+        let s = Arc::new(ResetRadarService::new(&cfg));
+        assert_eq!(s.full()["notices"][0]["verified_landed_at"], t);
+        let updated = s.upsert(body).await;
+        assert_eq!(updated["unread_count"], 1);
+        assert_eq!(updated["notice"]["verified_landed_at"], t);
+        assert_eq!(ResetRadarService::new(&cfg).live()["unread_count"], 1);
+        let changed = s
+            .upsert(json!({"pool":"all","key":"test","start":t,"end":t+60}))
+            .await;
+        for field in [
+            "verified_codex_at",
+            "verified_gemini_at",
+            "verified_claude_at",
+            "verified_landed_at",
+        ] {
+            assert!(changed["notice"][field].is_null());
+        }
+        assert_eq!(s.clear(json!({"keys":["test"]})).await["removed"], 1);
+        assert_eq!(ResetRadarService::new(&cfg).full()["notices"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn manual_and_legacy_feed_are_isolated() {
+        let dir = TestDir::new();
+        let mut cfg = config(&dir, Mode::Off);
+        let t = now();
+        let legacy = json!({"key":"old","pool":"codex","title":"old","kind":"forecast","source":"custom","url":"","summary":"","published_at":null,"detected_at":t,"acknowledged":false,"verified_landed_at":null});
+        fs::write(
+            dir.0.join("reset_radar_state.json"),
+            json!({"notices":[legacy]}).to_string(),
+        )
+        .unwrap();
+        let s = Arc::new(ResetRadarService::new(&cfg));
+        assert_eq!(s.full()["notices"], json!([]));
+        assert_eq!(
+            s.upsert(json!({"key":"old","pool":"all"})).await["ok"],
+            false
+        );
+        s.on_pool_reset_observed("codex", t);
+        s.ack(vec![], true).await;
+        cfg.reset_radar.mode = Mode::LocalFile;
+        s.configure(&cfg);
+        let feed = &s.live()["active_notices"][0];
+        assert_eq!(feed["origin"], "feed");
+        assert!(feed["verified_codex_at"].is_null());
+        assert_eq!(s.clear(json!({"all":true})).await["removed"], 0);
+    }
+    #[tokio::test]
+    async fn legacy_off_loads_only_local_state() {
         let dir = TestDir::new();
         let mut legacy: NodeConfig = toml::from_str("display_name='legacy'").unwrap();
         assert_eq!(legacy.reset_radar, ResetRadarConfig::default());
@@ -1385,7 +1577,7 @@ mod tests {
         );
         stop.send_replace(true);
         worker.await.unwrap();
-        assert!(!s.inner.read().unwrap().loaded);
+        assert!(s.inner.read().unwrap().loaded);
         assert!(!s.path.exists());
         assert_eq!(s.full()["sources"], json!([]));
     }
@@ -1804,7 +1996,7 @@ mod tests {
         assert_eq!(g.active(t + DAY - 1).count(), 50);
         assert_eq!(g.active(t + DAY).count(), 0);
         drop(g);
-        assert_eq!(s.live()["active_notices"].as_array().unwrap().len(), 5);
+        assert_eq!(s.live()["active_notices"].as_array().unwrap().len(), 10);
         assert_eq!(s.live()["unread_gemini"], 50);
         assert_eq!(s.live()["unread_codex"], 50);
     }

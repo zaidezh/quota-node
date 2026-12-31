@@ -156,7 +156,7 @@ pub struct ResetRadarFull {
     pub notices: Vec<ResetNoticeView>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ResetNoticeView {
     pub key: String,
@@ -174,23 +174,86 @@ pub struct ResetNoticeView {
     pub verified_codex_at: Option<i64>,
     #[serde(default)]
     pub verified_gemini_at: Option<i64>,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub window_start: Option<i64>,
+    #[serde(default)]
+    pub window_end: Option<i64>,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub verified_claude_at: Option<i64>,
 }
 
 impl ResetNoticeView {
+    pub fn is_manual(&self) -> bool {
+        self.origin == "manual"
+    }
+
+    pub fn matches_pool(&self, i: usize) -> bool {
+        matches!(
+            (i, self.pool.as_str()),
+            (0, "codex" | "both" | "all") | (1, "gemini" | "both" | "all") | (2, "claude" | "all")
+        )
+    }
+
+    pub fn confidence_pct(&self) -> Option<u8> {
+        self.confidence
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0., 1.) * 100.).round() as u8)
+    }
+
+    pub fn window(&self) -> Option<(i64, i64)> {
+        let start = self.window_start.or(self.window_end)?;
+        let end = self.window_end.unwrap_or(start);
+        (start <= end).then_some((start, end))
+    }
+
+    pub fn format_window_local(&self) -> Option<String> {
+        use chrono::{Local, TimeZone};
+        let (start, end) = self.window()?;
+        let a = Local.timestamp_opt(start, 0).single()?;
+        let b = Local.timestamp_opt(end, 0).single()?;
+        let mut label = a.format("%m/%d %H:%M").to_string();
+        if start != end {
+            let fmt = if a.date_naive() == b.date_naive() {
+                "–%H:%M"
+            } else {
+                "–%m/%d %H:%M"
+            };
+            label.push_str(&b.format(fmt).to_string());
+        }
+        Some(label)
+    }
+
+    pub fn window_details(&self) -> String {
+        [
+            self.format_window_local(),
+            self.confidence_pct().map(|v| format!("{v}%")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+
     pub fn is_verified_for_pool(&self, pool_idx: usize) -> bool {
-        let (pool, timestamp) = match pool_idx {
-            0 => ("codex", self.verified_codex_at),
-            1 => ("gemini", self.verified_gemini_at),
+        let timestamp = match pool_idx {
+            0 => self.verified_codex_at,
+            1 => self.verified_gemini_at,
+            2 => self.verified_claude_at,
             _ => return false,
         };
-        timestamp.is_some()
-            || ((self.pool == pool || self.pool == "both") && self.verified_landed_at.is_some())
+        self.matches_pool(pool_idx) && (timestamp.is_some() || self.verified_landed_at.is_some())
     }
 
     pub fn fully_verified(&self) -> bool {
         match self.pool.as_str() {
             "codex" => self.is_verified_for_pool(0),
             "gemini" => self.is_verified_for_pool(1),
+            "claude" => self.is_verified_for_pool(2),
+            "all" => (0..3).all(|i| self.is_verified_for_pool(i)),
             "both" => self.is_verified_for_pool(0) && self.is_verified_for_pool(1),
             _ => self.verified_landed_at.is_some(),
         }
@@ -207,6 +270,12 @@ pub struct ResetRadarLive {
     pub unread_count: usize,
     pub unread_codex: usize,
     pub unread_gemini: usize,
+    #[serde(default)]
+    pub unread_claude: usize,
+    #[serde(default)]
+    pub manual_count: usize,
+    #[serde(default)]
+    pub active_windows: Vec<ResetNoticeView>,
     pub active_notices: Vec<ResetNoticeView>,
 }
 impl ResetRadarLive {
@@ -219,6 +288,9 @@ impl ResetRadarLive {
             unread_count: std::mem::take(&mut self.unread_count),
             unread_codex: std::mem::take(&mut self.unread_codex),
             unread_gemini: std::mem::take(&mut self.unread_gemini),
+            unread_claude: std::mem::take(&mut self.unread_claude),
+            manual_count: self.manual_count,
+            active_windows: self.active_windows.clone(),
             active_notices: std::mem::take(&mut self.active_notices),
         }
     }
@@ -233,6 +305,9 @@ impl Default for ResetRadarLive {
             unread_count: 0,
             unread_codex: 0,
             unread_gemini: 0,
+            unread_claude: 0,
+            manual_count: 0,
+            active_windows: vec![],
             active_notices: vec![],
         }
     }
@@ -794,6 +869,19 @@ pub fn ack_reset_radar(keys: Vec<String>, all: bool) -> Result<usize, String> {
         .map(|v| v as usize)
         .ok_or_else(|| "未返回未读数".into())
 }
+pub fn clear_reset_radar_notices(keys: Vec<String>, all: bool) -> Result<usize, String> {
+    let reply = mutate(
+        "POST",
+        "/api/node/reset-radar/notices/clear",
+        serde_json::json!({"keys": keys, "all": all}),
+    )?;
+    reply["unread_count"]
+        .as_u64()
+        .or_else(|| reply["removed"].as_u64())
+        .map(|v| v as usize)
+        .ok_or_else(|| "未返回未读数或删除数".into())
+}
+
 pub fn refresh_reset_radar() -> Result<(), String> {
     mutate("POST", "/api/node/reset-radar/refresh", Value::Null).map(drop)
 }
@@ -819,6 +907,7 @@ pub enum Command {
     RadarEnable(&'static str),
     RadarSave(ResetRadarConfig),
     RadarAck,
+    RadarClear(Vec<String>),
     RadarRefresh,
     Eco(bool),
     SetPolicy(Policy),
@@ -873,6 +962,7 @@ impl Command {
             | Self::RadarRead
             | Self::RadarSave(_)
             | Self::RadarAck
+            | Self::RadarClear(_)
             | Self::RadarRefresh
             | Self::Eco(_)
             | Self::SetPolicy(_) => return None,
@@ -892,6 +982,7 @@ pub enum Update {
     Saved(Command, bool),
     Radar(Result<Box<ResetRadarFull>, String>),
     RadarSaved(Result<(), String>),
+    RadarClear(Result<usize, String>),
     RadarAck(Result<usize, String>),
     Ack(bool),
     Events(Option<Value>),
@@ -954,6 +1045,7 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                     cmd @ (Command::RadarEnable(_)
                     | Command::RadarSave(_)
                     | Command::RadarAck
+                    | Command::RadarClear(_)
                     | Command::RadarRefresh
                     | Command::Eco(_)),
                 ) => {
@@ -969,6 +1061,9 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
                             }))
                         }
                         Command::RadarSave(cfg) => Update::RadarSaved(put_reset_radar_config(&cfg)),
+                        Command::RadarClear(keys) => {
+                            Update::RadarClear(clear_reset_radar_notices(keys, false))
+                        }
                         Command::RadarAck => Update::RadarAck(ack_reset_radar(vec![], true)),
                         Command::RadarRefresh => Update::Ack(refresh_reset_radar().is_ok()),
                         Command::Eco(enabled) => {
@@ -1083,6 +1178,84 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_contract_and_ack_preserve_active_windows() {
+        let old: ResetNoticeView = serde_json::from_str(r#"{"pool":"both"}"#).unwrap();
+        assert!(!old.is_manual());
+        assert_eq!(old.format_window_local(), None);
+        assert_eq!(old.confidence_pct(), None);
+        assert!(old.matches_pool(0) && old.matches_pool(1) && !old.matches_pool(2));
+        let mut radar: ResetRadarLive = serde_json::from_str(
+            r#"{
+            "manual_count":1,"unread_claude":1,"unread_count":1,
+            "active_notices":[{"origin":"manual","pool":"claude","confidence":0.948}],
+            "active_windows":[{"origin":"manual","pool":"all","window_start":1,"window_end":2,
+                "confidence":0.95,"verified_claude_at":3}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(radar.badge_label(2).as_deref(), Some("⚡预告 95%"));
+        let before = radar.take_unread();
+        assert!(before.active_notices[0].is_manual());
+        assert_eq!(before.unread(2), 1);
+        assert_eq!(before.active_windows.len(), 1);
+        assert!(radar.active_notices.is_empty());
+        assert_eq!((radar.unread(2), radar.manual_count), (0, 1));
+        let n = &mut radar.active_windows[0];
+        assert_eq!(n.window(), Some((1, 2)));
+        assert!((0..3).all(|i| n.matches_pool(i)));
+        assert!(!n.matches_pool(3));
+        assert!(n.is_verified_for_pool(2) && !n.is_verified_for_pool(0));
+        assert!(!n.fully_verified());
+        n.verified_codex_at = Some(4);
+        n.verified_gemini_at = Some(5);
+        assert!(n.fully_verified());
+        n.pool = "claude".into();
+        assert!(n.fully_verified() && !n.matches_pool(1) && !n.matches_pool(0));
+        n.verified_claude_at = None;
+        assert!(!n.fully_verified());
+        n.verified_landed_at = Some(6);
+        assert!(n.fully_verified());
+    }
+
+    #[test]
+    fn local_window_and_confidence_boundaries() {
+        use chrono::{Local, TimeZone};
+        let mut n = ResetNoticeView::default();
+        for (v, expected) in [
+            (-0.2, Some(0)),
+            (0.635, Some(64)),
+            (1.2, Some(100)),
+            (f32::NAN, None),
+            (f32::INFINITY, None),
+        ] {
+            n.confidence = Some(v);
+            assert_eq!(n.confidence_pct(), expected);
+        }
+        let jan = |hour| {
+            Local
+                .with_ymd_and_hms(2027, 1, 1, hour, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        n.window_start = Some(jan(2));
+        n.window_end = n.window_start;
+        assert_eq!(n.format_window_local().unwrap(), "01/01 02:00");
+        n.window_end = Some(jan(6));
+        assert_eq!(n.format_window_local().unwrap(), "01/01 02:00–06:00");
+        n.window_start = Some(
+            Local
+                .with_ymd_and_hms(2026, 12, 31, 22, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp(),
+        );
+        assert_eq!(n.format_window_local().unwrap(), "12/31 22:00–01/01 06:00");
+        n.window_start = Some(jan(7));
+        assert_eq!(n.format_window_local(), None);
+    }
+
     #[test]
     fn both_pools_verify_independently() {
         use crate::taskbar::ForecastBadge::*;

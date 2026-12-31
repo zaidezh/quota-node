@@ -1,7 +1,52 @@
 use super::*;
 use ipc::ResetNoticeView;
 
+fn active_manual<'a>(
+    r: &'a ipc::ResetRadarLive,
+    history: &'a [ResetNoticeView],
+    now: i64,
+) -> impl Iterator<Item = &'a ResetNoticeView> {
+    let mut seen = std::collections::HashSet::new();
+    r.active_windows
+        .iter()
+        .chain(&r.active_notices)
+        .chain(
+            history
+                .iter()
+                .filter(move |n| n.window_end.or(n.window_start).is_none_or(|t| t >= now)),
+        )
+        .filter(move |n| n.is_manual() && seen.insert(n.key.as_str()))
+}
+
+fn pool_tag(n: &ResetNoticeView) -> &'static str {
+    match n.pool.as_str() {
+        "codex" => "龙娘",
+        "gemini" => "哈基米",
+        "claude" => "大小姐",
+        "both" => "双池",
+        "all" => "全池",
+        _ => "通用",
+    }
+}
+
+fn landed_pools(n: &ResetNoticeView) -> String {
+    ["龙娘", "哈基米", "大小姐"]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, name)| n.is_verified_for_pool(i).then_some(name))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 fn format_synergy_hint(n: &ResetNoticeView, live: &Live) -> String {
+    if n.is_manual() || n.pool == "all" {
+        let landed = landed_pools(n);
+        return if landed.is_empty() || n.fully_verified() {
+            String::new()
+        } else {
+            format!("{landed} ✅已到账")
+        };
+    }
     if n.fully_verified() {
         return "官方锚点已实测到账".into();
     }
@@ -52,6 +97,71 @@ pub(crate) enum Action {
 }
 
 impl QuotaGpuiApp {
+    fn delete_notice(&self, n: &ResetNoticeView, cx: &Context<Self>) -> Stateful<Div> {
+        let key = n.key.clone();
+        div()
+            .id(SharedString::from(format!("delete-notice-{key}")))
+            .flex_none()
+            .cursor_pointer()
+            .rounded(px(4.))
+            .px(px(6.))
+            .py(px(3.))
+            .bg(rgb(CANVAS))
+            .text_color(rgb(MUTED))
+            .text_size(px(11.5))
+            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            .child("删除")
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let _ = app.control.send(Command::RadarClear(vec![key.clone()]));
+                app.feedback = "正在删除手动预告…".into();
+                cx.notify();
+            }))
+    }
+
+    fn manual_notices(&self, cx: &Context<Self>) -> Vec<Div> {
+        let r = &self.live.reset_radar;
+        let now = self
+            .live
+            .t
+            .map_or_else(|| chrono::Local::now().timestamp(), |t| t as i64);
+        let history = self
+            .radar
+            .as_ref()
+            .map_or(&[][..], |full| full.notices.as_slice());
+        active_manual(r, history, now)
+            .map(|n| {
+                let landed = landed_pools(n);
+                let status = if n.fully_verified() {
+                    "✅已到账".into()
+                } else if !landed.is_empty() {
+                    format!("✅{landed}已到账")
+                } else if n.acknowledged {
+                    "已读".into()
+                } else {
+                    "未读".into()
+                };
+                row()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .child(pool_tag(n))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(ACCENT))
+                            .child(n.window_details()),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(n.title.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(if landed.is_empty() { MUTED } else { COLORS[1] }))
+                            .child(status),
+                    )
+                    .child(self.delete_notice(n, cx))
+            })
+            .collect()
+    }
+
     pub(crate) fn radar_banner(&self, n: &ResetNoticeView, cx: &Context<Self>) -> Div {
         let kind = if n.fully_verified() {
             "✅ 已实测到账"
@@ -63,28 +173,51 @@ impl QuotaGpuiApp {
                 _ => "ℹ 重置动态",
             }
         };
-        let tag = match n.pool.as_str() {
-            "codex" => "龙娘",
-            "gemini" => "哈基米",
-            "both" => "双池",
-            _ => "通用",
+        let details = n.window_details();
+        let (bg, ink) = if n.fully_verified() {
+            (0x172a26, COLORS[1])
+        } else {
+            (0x30271b, ACCENT)
         };
         row()
+            .gap(px(6.))
+            .text_size(px(12.))
             .h(px(38.))
             .px(px(10.))
             .rounded(px(7.))
-            .bg(rgb(0x30271b))
-            .child(div().text_color(rgb(ACCENT)).child(kind))
-            .child(div().rounded(px(4.)).px(px(5.)).bg(rgb(LINE)).child(tag))
+            .bg(rgb(bg))
+            .child(div().flex_none().text_color(rgb(ink)).child(kind))
+            .child(
+                div()
+                    .flex_none()
+                    .rounded(px(4.))
+                    .px(px(5.))
+                    .bg(rgb(LINE))
+                    .child(pool_tag(n)),
+            )
+            .when(!details.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .rounded(px(6.))
+                        .px(px(6.))
+                        .bg(rgb(CONTROL))
+                        .text_color(rgb(ink))
+                        .child(details),
+                )
+            })
             .child(div().flex_1().min_w_0().truncate().child(n.title.clone()))
             .child(
                 div()
                     .text_color(rgb(MUTED))
+                    .min_w_0()
+                    .truncate()
                     .child(format_synergy_hint(n, &self.live)),
             )
             .when(ipc::validate_external_url(&n.url).is_some(), |d| {
                 d.child(self.button(930, "打开原文 ↗", false, Choice::Radar(Action::Open), cx))
             })
+            .when(n.is_manual(), |d| d.child(self.delete_notice(n, cx)))
             .child(self.button(931, "标记已读", true, Choice::Radar(Action::Ack), cx))
     }
     pub(crate) fn show_radar_settings(&mut self) {
@@ -186,9 +319,14 @@ impl QuotaGpuiApp {
             self.button(940 + id, label.to_string(), on, Choice::Radar(a), cx)
         };
         let Some(full) = &self.radar else {
-            return row()
-                .child("需要 v0.9 节点连接")
-                .child(b(0, "读取配置", false, Action::Read));
+            return col()
+                .child(row().child("需要 v0.9 节点连接").child(b(
+                    0,
+                    "读取配置",
+                    false,
+                    Action::Read,
+                )))
+                .children(self.manual_notices(cx));
         };
         let c = &full.config;
         let r = &self.live.reset_radar;
@@ -197,7 +335,7 @@ impl QuotaGpuiApp {
         let status = if self.rtt.is_none() {
             "节点离线".into()
         } else if r.mode == "off" {
-            "当前：关闭".into()
+            "外部源关闭".into()
         } else {
             let health = if r.stale {
                 "已过期"
@@ -307,21 +445,55 @@ impl QuotaGpuiApp {
                     .child(b(12, "保存", self.radar_edit.is_some(), Action::Save)),
             );
         }
-        panel.child(
-            row()
-                .child(b(13, "立即刷新预告", false, Action::Refresh))
-                .child(b(14, "全部标记已读", false, Action::Ack))
-                .child(format!(
-                    "未读 {} / 历史 {}",
-                    full.live.unread_count,
-                    full.notices.len()
-                )),
-        )
+        panel
+            .child(
+                row()
+                    .child(b(13, "立即刷新预告", false, Action::Refresh))
+                    .child(b(14, "全部标记已读", false, Action::Ack))
+                    .child(format!(
+                        "未读 {} / 历史 {}",
+                        full.live.unread_count,
+                        full.notices.len()
+                    )),
+            )
+            .children(self.manual_notices(cx))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::{Live, ResetNoticeView, format_synergy_hint};
+    #[test]
+    fn settings_merge_manual_history_with_current_windows() {
+        let mut live = Live::default();
+        let r = &mut live.reset_radar;
+        let notice = |key: &str, end| ResetNoticeView {
+            key: key.into(),
+            origin: "manual".into(),
+            window_end: Some(end),
+            ..Default::default()
+        };
+        let history = [
+            notice("old", 5),
+            notice("new", 20),
+            notice("other", 30),
+            ResetNoticeView::default(),
+        ];
+        r.active_windows.push(ResetNoticeView {
+            acknowledged: true,
+            ..notice("new", 20)
+        });
+        r.active_notices.push(notice("unread", 40));
+        for mode in ["off", "builtin", "local_file"] {
+            r.mode = mode.into();
+            let items: Vec<_> = super::active_manual(r, &history, 10).collect();
+            assert!(items[0].acknowledged);
+            assert_eq!(
+                items.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
+                ["new", "unread", "other"]
+            );
+        }
+    }
+
     #[test]
     fn partial_landing_only_warns_the_other_pool() {
         let mut live = Live::default();

@@ -23,8 +23,109 @@ use crate::lanes::{AXIS, GAP, LaneWindow, row_height};
 fn hover_visible(hovered: bool, inside: bool, alpha: f32) -> bool {
     hovered && inside && alpha > 0.
 }
+#[derive(Clone, Default, PartialEq)]
+struct ResetWindowBand {
+    key: String,
+    start: f64,
+    end: f64,
+    confidence: Option<f32>,
+    verified: bool,
+    title: String,
+    window_label: String,
+}
+
+struct BandStyle {
+    ink: u32,
+    fill: f32,
+    edge: f32,
+    cap: f32,
+}
+
+impl ResetWindowBand {
+    fn style(&self) -> BandStyle {
+        let (fill, edge, cap) = match self.confidence {
+            Some(v) if v >= 0.80 => (0.15, 0.65, 0.85),
+            Some(v) if v < 0.45 => (0.06, 0.26, 0.35),
+            _ => (0.10, 0.42, 0.55),
+        };
+        BandStyle {
+            ink: if self.verified { COLORS[1] } else { ACCENT },
+            fill,
+            edge,
+            cap,
+        }
+    }
+
+    fn span(&self, g: LaneGeometry) -> Option<(f32, f32)> {
+        let r = g.plot_bounds;
+        let (a, b) = g.time_domain;
+        if b <= a || r.w <= 0. || self.end < a || self.start > b || self.start > self.end {
+            return None;
+        }
+        let x = |t: f64| r.x + r.w * ((t - a) / (b - a)).clamp(0., 1.) as f32;
+        let (l, h) = (x(self.start), x(self.end));
+        let w = (h - l).max(2.).min(r.w);
+        Some((((l + h - w) * 0.5).clamp(r.x, r.x + (r.w - w)), w))
+    }
+
+    fn hit(&self, g: LaneGeometry, t: f64) -> bool {
+        let Some((_, width)) = self.span(g) else {
+            return false;
+        };
+        let (a, b) = g.time_domain;
+        let pad = if width <= 2. { 3. } else { 0.0001 } * (b - a) / g.plot_bounds.w as f64;
+        (a..=b).contains(&t) && (self.start - pad..=self.end + pad).contains(&t)
+    }
+
+    fn pct(&self) -> Option<u8> {
+        self.confidence.map(|v| (v * 100.).round() as u8)
+    }
+
+    fn hint(&self) -> String {
+        let state = if self.verified {
+            "✅ 重置窗口已到账 ·"
+        } else {
+            "⚡ 重置区间"
+        };
+        let pct = self
+            .pct()
+            .map_or(String::new(), |v| format!(" · 置信度 {v}%"));
+        format!("{state} {}{pct}", self.window_label)
+    }
+
+    fn paint(&self, p: &mut Painter, g: LaneGeometry) {
+        let Some((x, w)) = self.span(g) else { return };
+        let r = g.plot_bounds;
+        let s = self.style();
+        p.area_alpha(Rect::new(x, r.y, w, r.h), 0., s.ink, s.fill);
+        for edge in [x, x + w - 1.] {
+            let mut y = 0.;
+            while y < r.h {
+                p.rect_alpha(
+                    Rect::new(edge, r.y + y, 1., (r.h - y).min(4.)),
+                    0.,
+                    s.ink,
+                    s.edge,
+                );
+                y += 7.;
+            }
+        }
+        p.rect_alpha(Rect::new(x, r.y, w, r.h.min(2.)), 0., s.ink, s.cap);
+        if w >= 42. && r.h >= 20. {
+            let text = if self.verified {
+                "✅".into()
+            } else {
+                self.pct().map_or("⚡".into(), |v| format!("⚡ {v}%"))
+            };
+            let line = p.shape_size(text, s.ink, 10.);
+            p.paint_line(x + 3., r.y + 2., &line);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Chart {
+    reset_windows: [Vec<ResetWindowBand>; 3],
     forecast: [Option<crate::forecast::Lane>; 3],
     pub options: BucketOptions,
     pub custom_cursor: bool,
@@ -506,6 +607,41 @@ impl Chart {
             rem: [c.rem_pct, live.gemini.rem_pct, live.claude_agy.rem_pct],
         };
 
+        let radar = &live.reset_radar;
+        let notices = if radar.active_windows.is_empty() {
+            &radar.active_notices
+        } else {
+            &radar.active_windows
+        };
+        let mut windows: [Vec<ResetWindowBand>; 3] = Default::default();
+        for n in notices {
+            let Some((start, end)) = n.window() else {
+                continue;
+            };
+            let Some(label) = n.format_window_local() else {
+                continue;
+            };
+            for (i, lane) in windows.iter_mut().enumerate() {
+                if n.matches_pool(i) && (n.key.is_empty() || !lane.iter().any(|b| b.key == n.key)) {
+                    lane.push(ResetWindowBand {
+                        key: n.key.clone(),
+                        start: start as f64,
+                        end: end as f64,
+                        confidence: n
+                            .confidence
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0., 1.)),
+                        verified: n.is_verified_for_pool(i),
+                        title: n.title.clone(),
+                        window_label: label.clone(),
+                    });
+                }
+            }
+        }
+        if windows != self.reset_windows {
+            self.reset_windows = windows;
+            self.bounds = None;
+        }
         self.signals = s;
         self.forecast = std::array::from_fn(|i| {
             let pool = [&live.codex, &live.gemini, &live.claude_agy][i];
@@ -871,6 +1007,37 @@ impl Chart {
         }
         r
     }
+    fn overlay_region(
+        &self,
+        i: usize,
+        band: &ResetWindowBand,
+        mut g: LaneGeometry,
+    ) -> Option<LaneGeometry> {
+        if band.key.is_empty() {
+            return Some(g);
+        }
+        let mut partial = false;
+        for j in self.window.bound() {
+            if j == i || self.domains[j] != g.time_domain {
+                continue;
+            }
+            if let Some(other) = self.reset_windows[j].iter().find(|b| b.key == band.key) {
+                if band.verified != other.verified {
+                    partial = true;
+                } else if j < i {
+                    return None;
+                }
+            }
+        }
+        if partial {
+            g.plot_bounds.h *= 0.5;
+            if band.verified {
+                g.plot_bounds.y += g.plot_bounds.h;
+            }
+        }
+        Some(g)
+    }
+
     fn paint_lanes(&self, p: &mut Painter, r: Rect, now: f64) {
         let right = r.x + r.w;
         for i in self.window.bound() {
@@ -979,6 +1146,11 @@ impl Chart {
                 if let Some(grid) = &self.grids[i] {
                     window.paint_path(grid.clone(), rgba(0xffffff0a))
                 }
+            });
+            for band in &self.reset_windows[i] {
+                band.paint(p, geometry);
+            }
+            p.window.with_content_mask(Some(mask), |window| {
                 for (path, c) in &plot.paths {
                     window.paint_path(path.clone(), rgba(*c))
                 }
@@ -1034,6 +1206,16 @@ impl Chart {
             for i in 0..=ticks(r) {
                 let x = r.x + r.w * i as f32 / ticks(r) as f32;
                 p.rect_alpha(Rect::new(x, r.y, 1., r.h), 0., 0xffffff, 0.035);
+            }
+            // Identical axes share a tint. Split partial landings vertically so
+            // neither state obscures the other or doubles the fill opacity.
+            for i in self.window.bound() {
+                let g = self.lanes[i].geometry;
+                for band in &self.reset_windows[i] {
+                    if let Some(region) = self.overlay_region(i, band, g) {
+                        band.paint(p, region);
+                    }
+                }
             }
             for i in self.window.bound().rev() {
                 let lane = &self.lanes[i];
@@ -1247,6 +1429,33 @@ impl Chart {
         let now = v.now(history);
         let hit = self.hit_lane(y);
         let future = crate::forecast::future(times, now);
+        let mut matches: Vec<(&ResetWindowBand, String)> = Vec::new();
+        for i in self.window.bound().filter(|i| !bucket || *i == hit) {
+            let g = self.lanes[i].geometry;
+            if bucket && !(g.plot_bounds.y..=g.plot_bounds.y + g.plot_bounds.h).contains(&y) {
+                continue;
+            }
+            if let Some(band) = self.reset_windows[i].iter().find(|b| b.hit(g, times[i])) {
+                let name: String = names[i].chars().take(8).collect();
+                if let Some((_, pools)) = matches.iter_mut().find(|(other, _)| *other == band) {
+                    pools.push('、');
+                    pools.push_str(&name);
+                } else {
+                    matches.push((band, name));
+                }
+            }
+        }
+        let mut hints = Vec::new();
+        for (band, name) in matches {
+            let title = band.title.replace(['\n', '\r', '\t'], " ");
+            let heading = format!("{name}  {title}")
+                .chars()
+                .take(28)
+                .collect::<String>();
+            let ink = band.style().ink;
+            hints.push((heading, ink));
+            hints.push((band.hint(), ink));
+        }
         // Reserve the same anchor footprint on either side of now. The buoyant
         // spring keeps tracking the cursor even when the card changes content.
         let card_position = |w: f32, h: f32| {
@@ -1314,7 +1523,15 @@ impl Chart {
                     }
                 }
             }
-            let w = (if bucket { 286_f32 } else { 324_f32 }).min(r.w);
+            let w = (if !hints.is_empty() {
+                350_f32
+            } else if bucket {
+                286.
+            } else {
+                324.
+            })
+            .min(r.w);
+            rows.extend(hints);
             let lh = ((r.h - 12.) / rows.len() as f32).clamp(11., 16.);
             let h = lh * rows.len() as f32 + 12.;
             let (tx, ty) = card_position(w, h);
@@ -1331,7 +1548,7 @@ impl Chart {
             }
             return;
         }
-        if !bucket && history.series.is_empty() {
+        if !bucket && history.series.is_empty() && hints.is_empty() {
             return;
         }
         if bucket {
@@ -1381,6 +1598,11 @@ impl Chart {
                     lines.push(p.shape_size(format!("未关联 {:.2} bp", bar.unlinked_bp), PINK, 10.))
                 }
             }
+            lines.extend(
+                hints
+                    .into_iter()
+                    .map(|(text, ink)| p.shape_size(text, ink, 11.)),
+            );
             let w = lines
                 .iter()
                 .map(|l| f32::from(l.width))
@@ -1398,10 +1620,20 @@ impl Chart {
         let values: [Option<f64>; 3] =
             std::array::from_fn(|i| value_at(&self.samples[i], times[i], i, self.lanes[i].credit));
         let credit = values[0].filter(|_| self.lanes[0].credit).map(|v| (t, v));
-        let (tx, ty) = card_position(190., 106.);
+        let w = if hints.is_empty() {
+            190.
+        } else {
+            r.w.min(350.)
+        };
+        let h = 106. + 16. * hints.len() as f32;
+        let (tx, ty) = card_position(w, h);
         let a = wand.appear_alpha;
-        p.rect_alpha(Rect::new(tx, ty, 190., 106.), 8., LINE_STRONG, a);
-        p.rect_alpha(Rect::new(tx + 1., ty + 1., 188., 104.), 7., PANEL, a);
+        p.rect_alpha(Rect::new(tx, ty, w, h), 8., LINE_STRONG, a);
+        p.rect_alpha(Rect::new(tx + 1., ty + 1., w - 2., h - 2.), 7., PANEL, a);
+        for (idx, (text, ink)) in hints.into_iter().enumerate() {
+            let line = p.shape_size(text, ink, 11.);
+            p.paint_line(tx + 10., ty + 100. + idx as f32 * 16., &line);
+        }
         if self
             .pool_name_lines
             .as_ref()
@@ -1492,6 +1724,99 @@ impl Chart {
 mod tests {
 
     use super::{LaneGeometry, Rect, bucket_spans, domain, nearest, plot, value_at};
+
+    #[test]
+    fn window_span_clips_and_hits_on_each_lane_axis() {
+        let mut g = LaneGeometry {
+            plot_bounds: Rect::new(10., 0., 100., 80.),
+            time_domain: (100., 200.),
+            ..Default::default()
+        };
+        let band = |start, end| super::ResetWindowBand {
+            start,
+            end,
+            ..Default::default()
+        };
+        assert_eq!(band(90., 99.).span(g), None);
+        assert_eq!(band(201., 202.).span(g), None);
+        assert_eq!(band(90., 125.).span(g), Some((10., 25.)));
+        assert_eq!(band(175., 205.).span(g), Some((85., 25.)));
+        assert_eq!(band(200., 200.).span(g), Some((108., 2.)));
+        assert_eq!(band(100., 100.).span(g), Some((10., 2.)));
+        assert_eq!(band(150., 151.).span(g), Some((59.5, 2.)));
+        assert!(band(150., 150.).hit(g, 152.));
+        assert!(!band(150., 150.).hit(g, 154.));
+        let b = band(150., 175.);
+        assert!(b.hit(g, 150.) && b.hit(g, 175.) && !b.hit(g, 176.));
+        assert_eq!(b.span(g), Some((60., 25.)));
+        g.time_domain = (125., 225.);
+        assert_eq!(b.span(g), Some((35., 25.)));
+    }
+
+    #[test]
+    fn band_tiers_and_landing_are_independent() {
+        let mut b = super::ResetWindowBand::default();
+        let medium = b.style();
+        b.confidence = Some(0.45);
+        assert_eq!(b.style().fill, medium.fill);
+        b.confidence = Some(0.449);
+        let low = b.style();
+        b.confidence = Some(0.80);
+        let high = b.style();
+        assert!(low.fill < medium.fill && medium.fill < high.fill);
+        assert!(low.edge < medium.edge && medium.edge < high.edge);
+        assert!(low.cap < medium.cap && medium.cap < high.cap);
+        assert!(b.hint().contains("置信度 80%"));
+        b.verified = true;
+        assert_ne!(high.ink, b.style().ink);
+        assert!(b.hint().contains("已到账"));
+    }
+
+    #[test]
+    fn manual_windows_invalidate_cache_without_moving_either_projection() {
+        let mut live: crate::ipc::Live = serde_json::from_str(
+            r#"{
+            "t":900,"gemini":{"rem_pct":80,"rate_window":15,"rate_trend":8}
+        }"#,
+        )
+        .unwrap();
+        let mut c = super::Chart {
+            domains: [(0., 1800.); 3],
+            ..Default::default()
+        };
+        let r = Rect::new(10., 10., 900., 400.);
+        c.signal(&live);
+        c.prepare_lanes(r, 900., false);
+        let paths = |c: &super::Chart| format!("{:?}", c.lanes[1].paths);
+        assert_eq!(c.lanes[1].paths.len(), 2);
+        let before = paths(&c);
+        c.bounds = Some(Default::default());
+        live.reset_radar.active_notices.push(
+            serde_json::from_str(
+                r#"{
+            "key":"test","pool":"all","origin":"manual","window_start":1000,"window_end":1400,
+            "verified_claude_at":1100,"title":"测试"
+        }"#,
+            )
+            .unwrap(),
+        );
+        c.signal(&live);
+        assert!(c.bounds.is_none());
+        assert!(!c.reset_windows[1][0].verified && c.reset_windows[2][0].verified);
+        live.reset_radar.active_windows = live.reset_radar.active_notices.clone();
+        live.reset_radar.take_unread();
+        c.signal(&live);
+        assert_eq!(c.reset_windows[1].len(), 1);
+        c.prepare_lanes(r, 900., false);
+        let g = c.lanes[0].geometry;
+        let pending = c.overlay_region(0, &c.reset_windows[0][0], g).unwrap();
+        assert!(c.overlay_region(1, &c.reset_windows[1][0], g).is_none());
+        let landed = c.overlay_region(2, &c.reset_windows[2][0], g).unwrap();
+        assert_eq!(pending.plot_bounds.h, r.h * 0.5);
+        assert_eq!(landed.plot_bounds.y, r.y + r.h * 0.5);
+        // GPUI's Path debug representation includes all logical curve coordinates.
+        assert_eq!(before, paths(&c));
+    }
 
     #[test]
     fn bucket_pixel_snapping_never_fuses_adjacent_bars() {

@@ -723,24 +723,9 @@ impl QuotaGpuiApp {
         let live = &self.live;
         let pools = [&live.codex, &live.gemini, &live.claude_agy];
         let radar = &live.reset_radar;
-        let top = radar.active_notices.first();
         TaskbarSnapshot {
             online_peers: live.online_peers(),
             total_flights: live.active_flights.len(),
-            radar_mode: radar.mode.clone(),
-            radar_healthy: radar.healthy,
-            radar_stale: radar.stale,
-            unread_total: radar.unread_count,
-            top_notice_summary: top.map(|n| {
-                if n.summary.is_empty() {
-                    n.title.clone()
-                } else {
-                    n.summary.clone()
-                }
-            }),
-            top_notice_url: top
-                .and_then(|n| ipc::validate_external_url(&n.url))
-                .map(str::to_owned),
             online: self.rtt.is_some(),
             pools: std::array::from_fn(|i| {
                 let p = pools[i];
@@ -788,11 +773,12 @@ impl QuotaGpuiApp {
                     rate_remote: p.rate_remote,
                     alert_tag: p.alert_tag.clone(),
                     active_model_summary,
-                    unread_forecast: radar.unread(i),
-                    forecast_badge: radar.badge(i),
+                    ..Default::default()
                 }
             }),
+            ..Default::default()
         }
+        .with_radar(radar)
     }
 
     fn sync_settings(&mut self, window: &mut Window, startup: bool) {
@@ -913,6 +899,15 @@ impl QuotaGpuiApp {
                     result.map_or_else(|e| format!("预告设置失败 · {e}"), |_| self.notice.into());
                 let _ = self.control.send(Command::RadarRead);
             }
+            Update::RadarClear(result) => {
+                self.notice = if result.is_ok() {
+                    let _ = self.control.send(Command::RadarRead);
+                    "手动预告已删除"
+                } else {
+                    "删除手动预告失败"
+                };
+                self.feedback = self.notice.into();
+            }
             Update::RadarAck(result) => {
                 if let Some(before) = self.radar_ack_pending.take()
                     && result.is_err()
@@ -949,6 +944,7 @@ impl QuotaGpuiApp {
                     && self.radar_edit.is_none()
                     && (self.live.reset_radar.last_checked_at != live.reset_radar.last_checked_at
                         || self.live.reset_radar.mode != live.reset_radar.mode
+                        || self.live.reset_radar.manual_count != live.reset_radar.manual_count
                         || self.rtt.is_none())
                 {
                     let _ = self.control.send(Command::RadarRead);
@@ -1582,7 +1578,7 @@ impl Render for Section {
                         |i, mini| app.pace_button(i, mini, cx),
                         app.rtt.is_some(),
                         &app.prefs.quota_alerts,
-                        std::array::from_fn(|i| app.live.reset_radar.badge(i).map(|b| b.label())),
+                        std::array::from_fn(|i| app.live.reset_radar.badge_label(i)),
                     ),
                     SectionKind::Header => app.header(window, cx),
                     SectionKind::Sidebar => app.sidebar(window, cx),

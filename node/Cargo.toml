@@ -21,6 +21,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "0.8"
 notify = { version = "7", default-features = false, features = ["macos_fsevent"] }
 chacha20poly1305 = "0.10"
+percent-encoding = "2"
 blake3 = "1"
 rand = "0.8"
 zstd = "0.13"

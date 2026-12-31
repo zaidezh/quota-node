@@ -571,7 +571,9 @@ impl RenderCache {
                 (left, 0, g.width * (i as i32 + 1) / n - left, g.height)
             };
             let color = semantic(c.pct, g.light);
-            let accent = if matches!(c.marker, "↻" | "✓") {
+            let accent = if c.marker == "✓" {
+                if g.light { 0x007553 } else { 0x6ee7b7 }
+            } else if c.marker == "↻" {
                 if g.light { 0x006a88 } else { 0x46ebff }
             } else if g.light {
                 0xa35400

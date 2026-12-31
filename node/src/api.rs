@@ -66,6 +66,12 @@ pub fn build_router(ctx: ApiCtx) -> Router {
         .route("/live", get(get_live))
         .route("/api/node/reset-radar", get(get_radar))
         .route("/api/node/reset-radar/ack", post(ack_radar))
+        .route("/api/node/reset-radar/notices", post(set_notice))
+        .route(
+            "/api/node/reset-radar/notices/clear",
+            post(clear_notices).delete(delete_clear_key),
+        )
+        .route("/api/node/reset-radar/notices/{key}", delete(delete_notice))
         .route("/api/node/reset-radar/refresh", post(refresh_radar))
         .route("/history", get(get_history))
         .route("/peers", get(get_peers))
@@ -134,6 +140,38 @@ struct RadarAck {
 
 async fn ack_radar(State(ctx): State<ApiCtx>, Json(req): Json<RadarAck>) -> Json<Value> {
     Json(ctx.reset_radar.ack(req.keys, req.all).await)
+}
+
+type RadarBody = Result<Json<Value>, axum::extract::rejection::JsonRejection>;
+
+fn radar_response(value: Value) -> (StatusCode, Json<Value>) {
+    let status = if value["ok"] == true {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(value))
+}
+async fn set_notice(State(ctx): State<ApiCtx>, body: RadarBody) -> impl IntoResponse {
+    radar_response(
+        ctx.reset_radar
+            .upsert(body.map_or(Value::Null, |b| b.0))
+            .await,
+    )
+}
+async fn clear_notices(State(ctx): State<ApiCtx>, body: RadarBody) -> impl IntoResponse {
+    radar_response(
+        ctx.reset_radar
+            .clear(body.map_or(Value::Null, |b| b.0))
+            .await,
+    )
+}
+async fn delete_notice(State(ctx): State<ApiCtx>, Path(key): Path<String>) -> impl IntoResponse {
+    radar_response(ctx.reset_radar.clear(json!({"keys":[key]})).await)
+}
+// Axum resolves static paths before parameterized paths, including for DELETE.
+async fn delete_clear_key(ctx: State<ApiCtx>) -> impl IntoResponse {
+    delete_notice(ctx, Path("clear".into())).await
 }
 
 async fn refresh_radar(State(ctx): State<ApiCtx>) -> Json<Value> {
@@ -690,6 +728,21 @@ async fn dispatch_ipc(ctx: &ApiCtx, req: IpcRequest) -> Value {
     match (m.as_str(), p) {
         ("GET", "/api/node/reset-radar") => get_radar(State(ctx.clone())).await.0,
         ("POST", "/api/node/reset-radar/refresh") => refresh_radar(State(ctx.clone())).await.0,
+        ("POST", "/api/node/reset-radar/notices") => {
+            ctx.reset_radar.upsert(req.body.unwrap_or_default()).await
+        }
+        ("POST", "/api/node/reset-radar/notices/clear") => {
+            ctx.reset_radar.clear(req.body.unwrap_or_default()).await
+        }
+        ("DELETE", p) if p.starts_with("/api/node/reset-radar/notices/") => {
+            let key = p.trim_start_matches("/api/node/reset-radar/notices/");
+            match percent_encoding::percent_decode_str(key).decode_utf8() {
+                Ok(decoded) if !key.is_empty() && !key.contains('/') => {
+                    ctx.reset_radar.clear(json!({"keys":[decoded]})).await
+                }
+                _ => json!({"ok":false,"error":"invalid notice key"}),
+            }
+        }
         ("POST", "/api/node/reset-radar/ack") => {
             match serde_json::from_value(req.body.unwrap_or(Value::Null)) {
                 Ok(ack) => ack_radar(State(ctx.clone()), Json(ack)).await.0,
@@ -1444,6 +1497,61 @@ async fn reset_radar_http_and_ipc_contract() {
         assert_eq!(
             request("POST", refresh, json!({})).await,
             json!({"ok":false,"error":"reset_radar is off"})
+        );
+        let notices = "/api/node/reset-radar/notices";
+        let clear = "/api/node/reset-radar/notices/clear";
+        let bad = json!({"pool":"bad"});
+        if ipc {
+            assert_eq!(request("POST", notices, bad).await["ok"], false);
+        } else {
+            let resp = client
+                .post(format!("{root}{notices}"))
+                .json(&bad)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(resp.json::<Value>().await.unwrap()["ok"], false);
+        }
+        let t = chrono::Utc::now().timestamp();
+        let body =
+            json!({"pool":"CLAUDE","key":"manual:test","from":t,"to":t+600,"confidence":"95%"});
+        let result = request("POST", notices, body.clone()).await;
+        assert_eq!(result["manual_count"], 1);
+        let n = &result["notice"];
+        assert_eq!(n["origin"], "manual");
+        assert_eq!(n.as_object().unwrap().len(), 18);
+        assert!((n["confidence"].as_f64().unwrap() - 0.95).abs() < 1e-6);
+        let live = &request("GET", "/live", Value::Null).await["reset_radar"];
+        assert_eq!(live["healthy"], true);
+        assert_eq!(live["stale"], false);
+        assert_eq!(live["active_notices"][0], *n);
+        assert_eq!(live["active_windows"][0], *n);
+        assert_eq!(
+            request("POST", "/api/node/reset-radar/ack", json!({"all":true})).await["unread_count"],
+            0
+        );
+        let full = request("GET", radar, Value::Null).await;
+        assert_eq!(full["active_notices"], json!([]));
+        assert_eq!(full["active_windows"][0]["acknowledged"], true);
+        assert_eq!(full["manual_count"], 1);
+        assert_eq!(
+            request(
+                "DELETE",
+                "/api/node/reset-radar/notices/manual%3Atest",
+                Value::Null
+            )
+            .await["removed"],
+            1
+        );
+        assert_eq!(request("POST", notices, body).await["unread_count"], 1);
+        assert_eq!(
+            request("POST", clear, json!({"pool":"codex","all":true})).await["removed"],
+            0
+        );
+        assert_eq!(
+            request("POST", clear, json!({"pool":"claude","all":true})).await,
+            json!({"ok":true,"removed":1,"manual_count":0,"unread_count":0})
         );
         for bad in ["file://private", "javascript:alert(1)", "https://"] {
             assert_eq!(
