@@ -129,7 +129,9 @@ fn safe_value(k: &str, s: &str) -> bool {
         || (matches!(k, "id" | "session" | "incident" | "incident_id")
             && s.len() == 20
             && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        || (k == "ts" && chrono::DateTime::parse_from_rfc3339(s).is_ok() && s.len() <= 35)
+        || (matches!(k, "ts" | "peak_ts")
+            && chrono::DateTime::parse_from_rfc3339(s).is_ok()
+            && s.len() <= 35)
         || (k == "version"
             && s.len() < 24
             && s.split('.').count() == 3
@@ -277,6 +279,7 @@ pub(crate) fn allowed_key(s: &str) -> bool {
                 | "count"
                 | "peak"
                 | "peak_us"
+                | "peak_ts"
                 | "value_us"
                 | "reason"
                 | "summary"

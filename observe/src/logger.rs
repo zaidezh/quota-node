@@ -46,6 +46,7 @@ struct Window {
     delay: u64,
     count: u64,
     peak: u64,
+    peak_ts: Option<String>,
 }
 impl Limiter {
     // When the source goes silent, still publish the pending window.
@@ -74,16 +75,19 @@ impl Limiter {
         })
     }
     // Event codes include the component prefix.
-    fn check(&mut self, e: &Event) -> Option<(u64, u64)> {
+    fn check(&mut self, e: &Event) -> Option<(u64, u64, Option<String>)> {
         let key = (e.event, e.os_err);
         let peak = e.fields["value_us"].as_u64().unwrap_or_default();
         if let Some(w) = self.0.get_mut(&key) {
             if e.at < w.until {
                 w.count += 1;
-                w.peak = w.peak.max(peak);
+                if peak > w.peak {
+                    w.peak = peak;
+                    w.peak_ts = Some(e.ts.clone());
+                }
                 return None;
             }
-            let result = (w.count, w.peak);
+            let result = (w.count, w.peak, w.peak_ts.take());
             w.delay = if w.count == 0 && w.peak == 0 {
                 60
             } else {
@@ -107,9 +111,10 @@ impl Limiter {
                 delay: 60,
                 count: 0,
                 peak: 0,
+                peak_ts: None,
             },
         );
-        Some((0, 0))
+        Some((0, 0, None))
     }
 }
 fn append(root: &Path, process: &str, line: &[u8]) -> io::Result<()> {
@@ -178,8 +183,8 @@ fn write_events(
                             s.queued.fetch_sub(1, Relaxed);
                         }
                     }
-                    let (count, peak) = if e.level == Level::Debug {
-                        (0, 0)
+                    let (count, peak, peak_ts) = if e.level == Level::Debug {
+                        (0, 0, None)
                     } else if let Some(v) = limiter.check(&e) {
                         v
                     } else {
@@ -200,7 +205,10 @@ fn write_events(
                     if count > 0 || synthetic {
                         line["suppressed"] = count.into();
                         line["fields"]["suppressed_count"] = (count + u64::from(synthetic)).into();
-                        line["fields"]["peak_us"] = peak.into()
+                        line["fields"]["peak_us"] = peak.into();
+                        if let Some(ts) = peak_ts {
+                            line["fields"]["peak_ts"] = ts.into();
+                        }
                     }
                     if e.level == Level::Error
                         && Instant::now() >= retry
@@ -374,6 +382,34 @@ mod tests {
         fs::remove_dir_all(root).unwrap()
     }
     #[test]
+    fn silent_window_reports_time_of_peak_before_restart() {
+        let mut limiter = Limiter::default();
+        let mut event = Event {
+            at: Instant::now(),
+            ts: crate::timestamp(),
+            level: Level::Warn,
+            event: "api.history",
+            os_err: None,
+            incident: None,
+            fields: json!({"value_us":500001}),
+        };
+        limiter.check(&event).unwrap();
+        let peak = "2026-12-31T12:33:24.525Z";
+        event.ts = peak.into();
+        event.fields = json!({"value_us":2681650});
+        assert!(limiter.check(&event).is_none());
+        event.ts = "2026-12-31T12:41:16.637Z".into();
+        event.fields = json!({"value_us":1785617});
+        assert!(limiter.check(&event).is_none());
+        let due = limiter.due(event.at + Duration::from_secs(60)).unwrap();
+        assert_eq!(limiter.check(&due), Some((1, 2681650, Some(peak.into()))));
+        let mut fields = json!({"peak_ts":peak});
+        crate::redact::Redactor::default().sanitize(&mut fields);
+        assert_eq!(fields["peak_ts"], peak);
+        assert!(limiter.pending().is_none());
+    }
+
+    #[test]
     fn backoff() {
         let mut l = Limiter::default();
         let mut e = Event {
@@ -390,7 +426,7 @@ mod tests {
             e.at += Duration::from_secs(n - 1);
             assert!(l.check(&e).is_none());
             e.at += Duration::from_secs(1);
-            assert_eq!(l.check(&e), Some((1, 9)))
+            assert_eq!(l.check(&e), Some((1, 9, Some(e.ts.clone()))))
         }
     }
 }

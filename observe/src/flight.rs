@@ -243,6 +243,38 @@ impl FlightRecorder {
             Metric::Frame => (16667, 250000),
             _ => (50000, 200000),
         };
+        self.sample(metric, us, aux, flags, budget);
+        if us > budget {
+            let event = NAMES[metric as usize];
+            let id = if us > critical {
+                self.trigger_incident(event, event, json!({"value_us":us}))
+            } else {
+                None
+            };
+            if let Some(l) = &self.logger {
+                l.emit(
+                    log::Level::Warn,
+                    event,
+                    None,
+                    id,
+                    json!({"value_us":us,"budget_us":budget}),
+                )
+            }
+        }
+    }
+    /// Store a chart interval without also emitting a generic latency warning.
+    /// The animation worker owns the streak policy and emits at most one event.
+    pub fn sample_animation_frame(&self, us: u32, budget: u32) {
+        self.sample(
+            Metric::Frame,
+            us,
+            u32::from(budget == 5000),
+            u16::from(us > budget),
+            budget,
+        );
+    }
+
+    fn sample(&self, metric: Metric, us: u32, aux: u32, flags: u16, budget: u32) {
         let index = metric as usize;
         SAMPLES.fetch_add(1, Relaxed);
         PEAK.fetch_max(us.into(), Relaxed);
@@ -262,23 +294,6 @@ impl FlightRecorder {
             r.second(chrono::Utc::now().timestamp()).metrics[index].record(us, budget);
         } else {
             self.missed.fetch_add(1, Relaxed);
-        }
-        if us > budget {
-            let event = NAMES[index];
-            let id = if us > critical {
-                self.trigger_incident(event, event, json!({"value_us":us}))
-            } else {
-                None
-            };
-            if let Some(l) = &self.logger {
-                l.emit(
-                    log::Level::Warn,
-                    event,
-                    None,
-                    id,
-                    json!({"value_us":us,"budget_us":budget}),
-                )
-            }
         }
     }
     pub fn record_error(&self, backoff: bool) {
@@ -391,6 +406,39 @@ impl FlightRecorder {
             .div_ceil(1000)
     }
 }
+#[test]
+fn animation_budget_matches_trace_and_does_not_generate_generic_incidents() {
+    let f = FlightRecorder::new(std::env::temp_dir().join(crate::id()), None);
+    for (us, budget) in [(5001, 5000), (5001, 16667), (33305, 5000), (300000, 5000)] {
+        f.sample_animation_frame(us, budget);
+    }
+    let r = f.rings.lock().unwrap();
+    assert_eq!(
+        r.trace.iter().map(|s| (s.aux, s.flags)).collect::<Vec<_>>(),
+        [(1, 1), (0, 0), (1, 1), (1, 1)]
+    );
+    assert_eq!(
+        r.seconds
+            .iter()
+            .map(|s| s.metrics[Metric::Frame as usize].over_budget)
+            .sum::<u32>(),
+        3
+    );
+    assert!(f.cooldown.lock().unwrap().is_empty());
+}
+
+#[test]
+fn contention_counts_missed_trace_samples_only() {
+    let f = FlightRecorder::new(std::env::temp_dir().join(crate::id()), None);
+    let guard = f.rings.lock().unwrap();
+    f.record_latency(Metric::Live, 500);
+    f.record_latency(Metric::Telemetry, 500);
+    drop(guard);
+    f.record_latency(Metric::History, 1000);
+    assert_eq!(f.summary()["dropped_count"], 2);
+    assert_eq!(f.rings.lock().unwrap().trace.len(), 1);
+}
+
 #[test]
 fn rings_and_cooldown() {
     let root = std::env::temp_dir().join(crate::id());
