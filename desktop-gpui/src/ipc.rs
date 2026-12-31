@@ -761,19 +761,32 @@ fn exchange<T: DeserializeOwned>(endpoint: &str, path: &str) -> io::Result<T> {
 fn send<T: DeserializeOwned>(endpoint: &str, message: &str) -> io::Result<T> {
     send_timeout(endpoint, message, Duration::from_secs(5))
 }
+// Retry only a busy open. Once connected, never replay a request (it may
+// mutate state). Charge this wait against the original exchange deadline.
+fn busy_delay(elapsed: Duration, timeout: Duration, attempt: u32) -> Option<Duration> {
+    let left = timeout.min(Duration::from_millis(500)).checked_sub(elapsed)?;
+    let delay = Duration::from_millis(15 << attempt.min(2));
+    (left > delay).then_some(delay)
+}
+
 fn send_timeout<T: DeserializeOwned>(
     endpoint: &str,
     message: &str,
     timeout: Duration,
 ) -> io::Result<T> {
     let start = Instant::now();
+    let mut attempt = 0;
     let mut pipe = loop {
         match OpenOptions::new().read(true).write(true).open(endpoint) {
-            Err(e)
-                if e.raw_os_error() == Some(231)
-                    && start.elapsed() < Duration::from_millis(120) =>
-            {
-                thread::sleep(Duration::from_millis(15))
+            Err(e) if e.raw_os_error() == Some(231) => {
+                let Some(delay) = busy_delay(start.elapsed(), timeout, attempt) else {
+                    return Err(e);
+                };
+                thread::sleep(delay);
+                if start.elapsed() >= timeout {
+                    return Err(e);
+                }
+                attempt += 1;
             }
             result => break result?,
         }
@@ -1052,6 +1065,22 @@ fn history_worker(
     tx
 }
 
+fn defer_polls_on_failure(
+    histories: &async_channel::Sender<Option<u16>>,
+    history: &mut Instant,
+    telemetry: &mut Instant,
+    retry: Instant,
+    error: &io::Error,
+) {
+    // A busy listener does not invalidate another pipe's in-flight reply.
+    // Never pull a 15 s history deadline forward to the 1 s live retry.
+    if error.raw_os_error() != Some(231) {
+        let _ = histories.force_send(None);
+    }
+    *history = (*history).max(retry);
+    *telemetry = (*telemetry).max(retry);
+}
+
 pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Receiver<Update>) {
     let (control, commands) = mpsc::channel::<Command>();
     let (tx, rx) = async_channel::bounded(6);
@@ -1220,16 +1249,12 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
             let now = Instant::now();
             let update = if now >= live {
                 live = now + Duration::from_secs(policy.refresh_sec.clamp(1, 3600));
-                let result = get("/live")
-                    .ok()
-                    .map(|data| (Box::new(data), now.elapsed()));
-                if result.is_none() {
-                    let _ = histories.force_send(None);
-                    history = live;
-                    telemetry = live;
+                let result = get("/live");
+                if let Err(error) = &result {
                     live = live.max(Instant::now() + Duration::from_millis(100));
+                    defer_polls_on_failure(&histories, &mut history, &mut telemetry, live, error);
                 }
-                Update::Live(result)
+                Update::Live(result.ok().map(|data| (Box::new(data), now.elapsed())))
             } else if policy.visible && now >= telemetry {
                 telemetry = now + Duration::from_secs(5);
                 Update::Telemetry(get("/api/node/telemetry").ok())
@@ -1252,6 +1277,55 @@ pub fn start(mut policy: Policy) -> (mpsc::Sender<Command>, async_channel::Recei
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_open_outlasts_old_window_without_replaying_a_request() {
+        let timeout = Duration::from_secs(5);
+        let mut elapsed = Duration::ZERO;
+        let mut attempts = 0;
+        while let Some(delay) = busy_delay(elapsed, timeout, attempts) {
+            elapsed += delay;
+            attempts += 1;
+        }
+        assert!(elapsed > Duration::from_millis(140));
+        assert!(elapsed <= Duration::from_millis(500));
+        assert!(attempts <= 10);
+        assert!(busy_delay(Duration::ZERO, Duration::from_millis(10), 0).is_none());
+        assert!(busy_delay(timeout, timeout, 0).is_none());
+    }
+
+    #[test]
+    fn live_retries_do_not_accelerate_history_or_cancel_it_on_busy() {
+        let (jobs, pending) = async_channel::bounded(1);
+        jobs.force_send(Some(168)).unwrap();
+        let start = Instant::now();
+        let due = start + Duration::from_secs(15);
+        let mut history = due;
+        let mut telemetry = start;
+        for second in 1..15 {
+            let retry = start + Duration::from_secs(second);
+            defer_polls_on_failure(
+                &jobs,
+                &mut history,
+                &mut telemetry,
+                retry,
+                &io::Error::from_raw_os_error(231),
+            );
+            assert_eq!(history, due);
+            assert_eq!(telemetry, retry);
+        }
+        assert_eq!(pending.try_recv(), Ok(Some(168)));
+        let retry = due + Duration::from_secs(1);
+        defer_polls_on_failure(
+            &jobs,
+            &mut history,
+            &mut telemetry,
+            retry,
+            &io::Error::from_raw_os_error(2),
+        );
+        assert_eq!(history, retry);
+        assert_eq!(pending.try_recv(), Ok(None));
+    }
+
     #[test]
     fn blocked_history_allows_live_and_only_publishes_latest_range() {
         let (tx, rx) = async_channel::bounded(6);
