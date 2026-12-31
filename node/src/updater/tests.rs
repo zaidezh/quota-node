@@ -33,6 +33,56 @@ fn bundle(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (raw, fs::read(path).unwrap())
 }
 #[test]
+fn official_pins_are_configured() {
+    assert!(pubkey_configured());
+    let pins = decode_keys(OFFICIAL_RELEASE_PUBKEYS_B64).unwrap();
+    assert!(!pins.is_empty());
+    assert_eq!(pins.len(), OFFICIAL_RELEASE_PUBKEYS_B64.len());
+    for (pin, encoded) in pins.iter().zip(OFFICIAL_RELEASE_PUBKEYS_B64) {
+        assert_eq!(STANDARD.encode(pin), *encoded);
+    }
+}
+
+#[test]
+fn rotation_accepts_either_signer_and_rejects_unknown_signatures() {
+    let (raw, _) = bundle(&TestDir::new().0);
+    let first = pair();
+    let second = pair();
+    let pins = [&first, &second].map(|k| STANDARD.encode(k.public_key().as_ref()));
+    let keys = decode_keys(&[&pins[0], &pins[1]]).unwrap();
+    let sign = |k: &Ed25519KeyPair| STANDARD.encode(k.sign(&message(&raw)).as_ref());
+    for k in [&first, &second] {
+        verify_with_keys(&raw, sign(k).as_bytes(), &keys).unwrap();
+    }
+    for sig in [sign(&pair()), String::new(), "invalid!".into()] {
+        assert_eq!(
+            verify_with_keys(&raw, sig.as_bytes(), &keys)
+                .unwrap_err()
+                .to_string(),
+            "invalid_release_signature"
+        );
+    }
+    assert_eq!(
+        verify_with_keys(&raw, sign(&first).as_bytes(), &[])
+            .unwrap_err()
+            .to_string(),
+        KEY_ERROR
+    );
+}
+
+#[test]
+fn empty_or_corrupt_pin_set_fails_closed() {
+    assert_eq!(decode_keys(&[]).unwrap_err().to_string(), KEY_ERROR);
+    let valid = OFFICIAL_RELEASE_PUBKEYS_B64[0];
+    for bad in ["", "not-base64!", &STANDARD.encode([0u8; 31])] {
+        assert_eq!(
+            decode_keys(&[valid, bad]).unwrap_err().to_string(),
+            KEY_ERROR
+        );
+    }
+}
+
+#[test]
 fn signed_pack_and_tamper() {
     let dir = TestDir::new();
     let (mut raw, _) = bundle(&dir.0);
@@ -207,7 +257,7 @@ async fn signed_check_etag_stage_cancel_and_mismatch() {
     };
     let s = Service::new(&config);
     let cfg = &config.updater;
-    let public = key.public_key().as_ref();
+    let public = &[key.public_key().as_ref().try_into().unwrap()];
     net::check(&s, cfg, public).await.unwrap();
     let mut c = net::check(&s, cfg, public).await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 2);

@@ -20,7 +20,7 @@
 ```json
 {
   "current_version":"0.9.0","target":"windows-x86_64","install_kind":"portable",
-  "pubkey_configured":false,
+  "pubkey_configured":true,
   "config":{"auto_check":false,"channel":"stable","check_interval_hours":12,
     "repo":"zaidezh/quota-node","mirror_base_url":null,"skipped_version":null},
   "state":"idle","available":null,"progress":null,"staged_version":null,
@@ -49,7 +49,11 @@ quota-node update sign --manifest <json> (--key-env <name> | --key-file <path>) 
 quota-node update verify --manifest <json> --sig <sig> [--pubkey <base64>]
 ```
 
-前五项走 IPC，可追加 --config 或 --endpoint。check 等待检查结束。后四项离线执行。keygen 私钥为 Base64 PKCS#8，标准输出为 Base64 原始 32 字节公钥。私钥在仓库外保管。发布前固定 OFFICIAL_RELEASE_PUBKEY_B64，并在 GitHub 配置 RELEASE_ED25519_PRIVATE_KEY。发布工作流使用已有版本标签且要求标签与 node/Cargo.toml 一致。
+前五项走 IPC，可追加 --config 或 --endpoint。check 等待检查结束。后四项离线执行。keygen 私钥为 Base64 PKCS#8，标准输出为 Base64 原始 32 字节公钥。私钥在仓库外保管。
+
+正式构建在 `OFFICIAL_RELEASE_PUBKEYS_B64` 中固定可信公钥。轮换时先用旧密钥发布同时包含新旧公钥的版本，再切换签名密钥，过渡期结束后移除旧公钥。列表为空或任一项解码失败时拒绝更新，全部有效时任一公钥验签通过即可。
+
+GitHub 的 `release` 环境仅向 `v*` 标签运行提供 `RELEASE_ED25519_PRIVATE_KEY`。手动触发时也要选择对应的标签作为运行引用，仅填写 tag 输入不足以获得密钥。发布工作流使用已有版本标签且要求标签与 node/Cargo.toml 一致。
 
 ## 清单 v1
 

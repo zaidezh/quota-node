@@ -103,7 +103,7 @@ pub(super) struct Cache {
 pub(super) async fn check(
     service: &Service,
     cfg: &UpdaterConfig,
-    public: &[u8],
+    public: &[[u8; 32]],
 ) -> Result<Candidate> {
     let net = Network::new(cfg)?;
     let root = cfg
@@ -169,7 +169,7 @@ pub(super) async fn check(
         let candidate: Result<Candidate> = async {
             let raw = net.metadata(r.url(MANIFEST)?, 256 * 1024).await?;
             let sig = net.metadata(r.url(SIG)?, 4096).await?;
-            let manifest = verify_manifest_bytes(&raw, &sig, public)?;
+            let manifest = verify_with_keys(&raw, &sig, public)?;
             if version(&manifest.version)? != tag {
                 return Err("tag_mismatch".into());
             }

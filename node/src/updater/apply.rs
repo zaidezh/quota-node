@@ -84,10 +84,10 @@ impl Plan {
         if fs::read(dir.join(SIG))? != self.signature {
             return Err("staged_signature_changed".into());
         }
-        let m = verify_manifest_bytes(
+        let m = verify_with_keys(
             &fs::read(dir.join(MANIFEST))?,
             &self.signature,
-            &key(OFFICIAL_RELEASE_PUBKEY_B64)?,
+            &decode_keys(OFFICIAL_RELEASE_PUBKEYS_B64)?,
         )?;
         if m.version != self.version
             || eligibility(

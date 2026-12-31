@@ -2074,10 +2074,11 @@ async fn updater_local_contract() {
             assert_eq!(request(op, json!({})).await["ok"], false);
         }
         assert_eq!(request("cancel", json!({})).await["state"], "idle");
-        if initial["pubkey_configured"] == false {
-            let check = request("check", json!({})).await;
-            assert_eq!(check["last_error"], "release_public_key_not_configured");
-        }
+        assert_eq!(initial["pubkey_configured"], true);
+        assert_eq!(
+            request("check", json!({"channel":"unknown"})).await["ok"],
+            false
+        );
         stop.send(()).unwrap();
         worker.await.unwrap();
     }

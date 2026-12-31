@@ -110,7 +110,7 @@ impl Service {
             current_version: CURRENT,
             target: target(),
             install_kind: if installed { "installed" } else { "portable" },
-            pubkey_configured: key(OFFICIAL_RELEASE_PUBKEY_B64).is_ok(),
+            pubkey_configured: pubkey_configured(),
             config: cfg.updater.clone(),
             state: "idle",
             available: None,
@@ -176,7 +176,7 @@ impl Service {
                 }
                 g.reset();
                 g.status.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
-                let public = match key(OFFICIAL_RELEASE_PUBKEY_B64) {
+                let public = match decode_keys(OFFICIAL_RELEASE_PUBKEYS_B64) {
                     Ok(k) => k,
                     Err(e) => {
                         g.fail(e);

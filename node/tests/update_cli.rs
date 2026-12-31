@@ -1,3 +1,8 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
 use serde_json::{json, Value};
 use std::{fs, process::Command};
 
@@ -5,13 +10,22 @@ use std::{fs, process::Command};
 fn offline_release_roundtrip() {
     let dir = std::env::temp_dir().join(format!("quota-cli-{}", rand::random::<u64>()));
     fs::create_dir(&dir).unwrap();
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_quota-node"))
-            .current_dir(&dir)
+    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let signer = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+    let public = STANDARD.encode(signer.public_key().as_ref());
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_quota-node"));
+        if args[0] == "sign" {
+            cmd.env("TEST_SIGNING_KEY", STANDARD.encode(doc.as_ref()));
+        }
+        cmd.current_dir(&dir)
             .arg("update")
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        let output = command(args);
         assert!(
             output.status.success(),
             "{}",
@@ -19,7 +33,8 @@ fn offline_release_roundtrip() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    let public = run(&["keygen", "--out", "test.key"]);
+    let generated = run(&["keygen", "--out", "test.key"]);
+    assert_eq!(STANDARD.decode(generated.trim()).unwrap().len(), 32);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -41,12 +56,15 @@ fn offline_release_roundtrip() {
         "sign",
         "--manifest",
         "manifest",
-        "--key-file",
-        "test.key",
+        "--key-env",
+        "TEST_SIGNING_KEY",
         "--out",
         "sig",
     ]);
     fs::remove_file(dir.join("test.key")).unwrap();
+    let rejected = command(&["verify", "--manifest", "manifest", "--sig", "sig"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid_release_signature"));
     let result = run(&[
         "verify",
         "--manifest",

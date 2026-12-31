@@ -81,9 +81,12 @@ pub async fn run(args: &[String]) -> local_cli::Result<()> {
             fs::write(required("--out")?, sig)?;
         }
         "verify" => {
-            let public = key(opt("--pubkey").unwrap_or(OFFICIAL_RELEASE_PUBKEY_B64))
-                .map_err(|e| e.to_string())?;
-            let manifest = verify_manifest_bytes(
+            let public = match opt("--pubkey") {
+                Some(value) => decode_keys(&[value]),
+                None => decode_keys(OFFICIAL_RELEASE_PUBKEYS_B64),
+            }
+            .map_err(|e| e.to_string())?;
+            let manifest = verify_with_keys(
                 &fs::read(required("--manifest")?)?,
                 &fs::read(required("--sig")?)?,
                 &public,

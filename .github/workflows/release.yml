@@ -114,6 +114,8 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # The release environment limits signing secret access to v* tag refs, including manual runs.
+    environment: release
     needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:

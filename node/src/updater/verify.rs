@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use std::collections::BTreeMap;
 
-pub const OFFICIAL_RELEASE_PUBKEY_B64: &str = "";
+pub const OFFICIAL_RELEASE_PUBKEYS_B64: &[&str] = &["Teq8NYIfy9w9Q7RxEQT6cFpjLhxq8pXQXWrbTxpSQVk="];
 pub const MAX: u64 = 128 * 1024 * 1024;
 pub const MANIFEST: &str = "quota-node-release.json";
 pub const SIG: &str = "quota-node-release.json.sig";
@@ -15,6 +15,18 @@ pub fn key(s: &str) -> Result<[u8; 32]> {
         .and_then(|v| v.try_into().ok())
         .ok_or(KEY_ERROR.into())
 }
+// Validate every pin before trying any signature, including pins after a match.
+pub fn decode_keys(entries: &[&str]) -> Result<Vec<[u8; 32]>> {
+    if entries.is_empty() {
+        return Err(KEY_ERROR.into());
+    }
+    entries.iter().map(|entry| key(entry)).collect()
+}
+
+pub fn pubkey_configured() -> bool {
+    decode_keys(OFFICIAL_RELEASE_PUBKEYS_B64).is_ok()
+}
+
 pub fn message(raw: &[u8]) -> Vec<u8> {
     [b"quota-node-release-v1\n".as_slice(), raw].concat()
 }
@@ -106,16 +118,28 @@ pub fn verify_manifest_bytes(
     sig: &[u8],
     pubkey_bytes: &[u8],
 ) -> Result<ReleaseManifest> {
-    if pubkey_bytes.len() != 32 {
+    let public = pubkey_bytes.try_into().map_err(|_| KEY_ERROR)?;
+    verify_with_keys(raw, sig, &[public])
+}
+
+pub fn verify_with_keys(raw: &[u8], sig: &[u8], keys: &[[u8; 32]]) -> Result<ReleaseManifest> {
+    if keys.is_empty() {
         return Err(KEY_ERROR.into());
     }
     if raw.len() > 256 * 1024 || sig.len() > 4096 {
         return Err("metadata_too_large".into());
     }
-    let signature = STANDARD.decode(std::str::from_utf8(sig)?.trim())?;
-    UnparsedPublicKey::new(&ED25519, pubkey_bytes)
-        .verify(&message(raw), &signature)
+    let signature = STANDARD
+        .decode(sig.trim_ascii())
         .map_err(|_| "invalid_release_signature")?;
+    let payload = message(raw);
+    if !keys.iter().any(|public| {
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(&payload, &signature)
+            .is_ok()
+    }) {
+        return Err("invalid_release_signature".into());
+    }
     let m: ReleaseManifest = serde_json::from_slice(raw)?;
     let v = version(&m.version)?;
     chrono::DateTime::parse_from_rfc3339(&m.published_at)?;
