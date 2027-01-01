@@ -1,4 +1,4 @@
-# Quota Node GPUI 0.9.0
+# Quota Node GPUI 0.10.0
 
 `quota-gpui.exe` is the native Windows 11 x64 client. Start `quota-node.exe` first. The client uses the local named pipe `\\.\pipe\quota-node-v1` to fetch live readings, history and telemetry and to submit management commands. It reconnects when the daemon returns.
 

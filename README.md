@@ -43,22 +43,32 @@ flowchart LR
 
 ---
 
-## What's new in v0.9.0
+## What's new in v0.10.0
 
-- **Native Windows console.** GPUI follows the display refresh rate in Fluid mode, targeting 200 Hz on suitable hardware. A custom 36 px titlebar and collapsible sidebar leave space for reorderable quota lanes, aligned vertical KPIs and a 64 px dual knurled fader for selecting exact start and end times. Dimensions are logical pixels.
-- **Pointer and taskbar.** The GPU cursor follows chart and fader interactions with native cursor fallback. The pure-Rust Win32 layered taskbar checks occupied space through UI Automation before placing a liquid card or the T3 text-only eco display. The tray and optional floating bar provide additional controls.
-- **Reset Forecast Radar is off by default.** Enable public feeds explicitly or select a local JSON file. Forecasts are estimates. The daemon makes no radar requests in Off mode.
-- **Analysis and controls.** Inspect Codex cr ↔ % calibration, manage columnar Zstd archive compaction, search ten Settings groups and inspect runtime telemetry in Developer Diagnostics.
+- **Signed updates.** Check GitHub Releases in Settings, choose Stable or Beta and resume interrupted downloads. Automatic checks are off by default. On Windows, a failed IPC health check restores the previous daemon and GPUI client.
+- **Flight Recorder.** Inspect recent incidents or export a redacted Support Bundle from Settings. `quota-node diagnostics export` also works when the daemon is offline.
+- **Reset forecasts.** Use `quota-node radar` to mark a reset window and its confidence. Compare the shaded range with separate window and trend projections.
+- **Smoother charts.** The crosshair stays with the pointer across lane gaps. History preparation runs off the UI thread, and the daemon spends less time holding the state lock during WAL writes.
 
-See the [changelog](CHANGELOG.md) for compatibility and rollback instructions.
+See the [changelog](CHANGELOG.md#v0100) for details and the [updater guide](node/UPDATER.md) for CLI commands and key rotation.
 
-## Install v0.9.0
+## Install v0.10.0
 
-Download the appropriate asset from [GitHub Releases](https://github.com/zaidezh/quota-node/releases). Before upgrading, stop the clients and daemon and back up the data and configuration directories.
+Download the assets from [GitHub Releases](https://github.com/zaidezh/quota-node/releases/tag/v0.10.0). For a manual upgrade, stop the clients and daemon and back up the configuration and data directories before replacing binaries.
+
+### Verify the download
+
+`SHA256SUMS.txt` lists both update archives, the Windows ZIP, the manifest and its signature. Compare the SHA-256 of your download with the matching entry. On Windows, use `Get-FileHash .\quota-node-v0.10.0-windows-x86_64.zip -Algorithm SHA256`.
+
+The Ed25519 signature covers `quota-node-release.json`, which authenticates the `.tar.zst` archives and their executables. The Windows ZIP is checksummed separately. The in-app updater verifies the signature and hashes automatically. For manual verification, use a trusted copy of `quota-node` with the pinned release key, then compare the archive's size and SHA-256 with its entry in `assets`.
+
+```sh
+quota-node update verify --manifest quota-node-release.json --sig quota-node-release.json.sig
+```
 
 ### Windows 11 x64
 
-Extract `quota-node-v0.9.0-windows-x86_64.zip`. Keep the installer and executables together. The bundle uses `quota-node.exe` for telemetry, `quota-gpui.exe` for the native console and `quota-bar.exe` with its adjacent `deskband11lib.dll` for the legacy client.
+Extract `quota-node-v0.10.0-windows-x86_64.zip`. Keep `install-windows.ps1`, `quota-node.exe` and `quota-gpui.exe` together.
 
 From PowerShell in the extracted folder, preview and install the default GPUI client with the [Windows installer](scripts/install-windows.ps1).
 
@@ -67,19 +77,19 @@ From PowerShell in the extracted folder, preview and install the default GPUI cl
 .\install-windows.ps1 -NonInteractive
 ```
 
-Use `-Client legacy` or `-Client both` to select the compatibility client. The installer copies local files and leaves programs stopped. Add `-AutoStart` to register logon startup. A fresh installation leaves Radar off. Upgrades preserve the existing radar configuration unless you select `-EnableResetRadar` or `-ResetRadarLocalFile` with an absolute path.
+The installer copies local files and leaves programs stopped. Add `-AutoStart` to register logon startup. A fresh installation leaves Radar off. Upgrades preserve the existing radar configuration unless you select `-EnableResetRadar` or `-ResetRadarLocalFile` with an absolute path.
 
 GPUI-only installation disables the current user's legacy `LOS-QuotaBar` logon task and stops Quota Bar in the current session, even without `-AutoStart`. Use `-DryRun` to preview this migration.
 
-Start `quota-node.exe` from `%LOCALAPPDATA%\QuotaNode\bin`, then start your chosen client from the same directory. For portable use, run the daemon and client directly from the extracted directory. The daemon uses the local named pipe `\\.\pipe\quota-node-v1` by default.
+Start `quota-node.exe` from `%LOCALAPPDATA%\QuotaNode\bin`, then start `quota-gpui.exe` from the same directory. For portable use, run the daemon and client directly from the extracted directory. The daemon uses the local named pipe `\\.\pipe\quota-node-v1` by default.
 
-### Linux x86_64 musl
+### Linux x86_64
 
-Download the standalone headless daemon, make it executable and run it.
+Download and verify `quota-node-v0.10.0-linux-x86_64.tar.zst`. Use GNU tar with Zstandard support to extract the headless daemon on a glibc-based system.
 
 ```sh
-chmod +x quota-node-v0.9.0-linux-x86_64-musl
-./quota-node-v0.9.0-linux-x86_64-musl
+tar --zstd -xf quota-node-v0.10.0-linux-x86_64.tar.zst
+./quota-node
 ```
 
 ---

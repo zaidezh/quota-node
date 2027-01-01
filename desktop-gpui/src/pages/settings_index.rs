@@ -534,7 +534,11 @@ pub static ITEMS: &[Item] = &[
         "version",
         "版本与协议",
         "MIT Apache-2.0",
-        "Quota Node · 0.9.0 · MIT OR Apache-2.0",
+        concat!(
+            "Quota Node · ",
+            env!("CARGO_PKG_VERSION"),
+            " · MIT OR Apache-2.0"
+        ),
         Control::Custom
     ),
 ];

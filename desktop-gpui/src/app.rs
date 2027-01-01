@@ -364,7 +364,7 @@ impl QuotaGpuiApp {
             graphics.report_adapter(specs.is_software_emulated);
         }
         after_visible_frame(window, graphics.clone());
-        window.set_window_title("Quota Node · 0.9.0");
+        window.set_window_title(concat!("Quota Node · ", env!("CARGO_PKG_VERSION")));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let visible = window.is_visible();

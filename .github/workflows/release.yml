@@ -47,6 +47,7 @@ jobs:
             target: linux-x86_64
     runs-on: ${{ matrix.os }}
     env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
@@ -63,13 +64,21 @@ jobs:
         shell: bash
       - name: Test desktop
         if: runner.os == 'Windows'
+        # Keep scheduling contention out of the taskbar shutdown deadline test.
+        env:
+          RUST_TEST_THREADS: "1"
         run: cargo test --locked --manifest-path desktop-gpui/Cargo.toml
       - name: Configure reproducible paths
         shell: pwsh
         run: |
           $flags = @("-Cstrip=symbols","-Cdebuginfo=0")
+          if ($IsWindows) { $flags += "-Clink-arg=/PDBALTPATH:%_PDB%" }
           foreach ($path in @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:USERPROFILE, $HOME, $env:RUNNER_TEMP, (rustc --print sysroot))) {
-            if ($path) { $flags += "--remap-path-prefix=$path=/src" }
+            if (!$path) { continue }
+            $flags += "--remap-path-prefix=$path=/src"
+            if ($IsWindows) {
+              $flags += "--remap-path-prefix=$($path.ToLowerInvariant())=/src"
+            }
           }
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" >> $env:GITHUB_ENV
       - name: Build and pack Linux
@@ -78,7 +87,7 @@ jobs:
           cargo build --locked --release --manifest-path node/Cargo.toml
           mkdir out
           cp node/target/release/quota-node out/
-          out/quota-node update pack --out "out/quota-node-$TAG-$TARGET.tar.zst" out/quota-node > "out/$TARGET.json"
+          ./out/quota-node update pack --out "out/quota-node-$TAG-$TARGET.tar.zst" out/quota-node > "out/$TARGET.json"
       - name: Build and pack Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -87,18 +96,34 @@ jobs:
           cargo build --locked --release --manifest-path node/Cargo.toml
           cargo build --locked --release --manifest-path desktop-gpui/Cargo.toml
           New-Item -ItemType Directory out
-          $node = 'node/target/release/quota-node.exe'
-          $gui = 'desktop-gpui/target/release/quota-gpui.exe'
+          $node = './node/target/release/quota-node.exe'
+          $gui = './desktop-gpui/target/release/quota-gpui.exe'
           $base = "out/quota-node-$env:TAG-$env:TARGET"
-          & $node update pack --out "$base.tar.zst" $node $gui > "out/$env:TARGET.json"
+          & $node update pack --out "$base.tar.zst" $node $gui > "out/${env:TARGET}.json"
           Compress-Archive -Path $node,$gui,scripts/install-windows.ps1 -DestinationPath "$base.zip"
       - name: Reject embedded build paths
         shell: python
         run: |
-          import os, pathlib
+          import hashlib, json, os, pathlib
+          target = os.environ["TARGET"]
+          out = pathlib.Path("out")
+          asset = json.loads((out / f"{target}.json").read_text(encoding="utf-8"))
+          archive = out / f"quota-node-{os.environ['TAG']}-{target}.tar.zst"
+          def check_digest(path, metadata):
+              data = path.read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              if metadata["size"] != path.stat().st_size or metadata["sha256"] != digest:
+                  raise SystemExit(f"Incorrect size or SHA-256 for {path.name}")
+              return data
+          if asset["filename"] != archive.name:
+              raise SystemExit("Unexpected archive name")
+          check_digest(archive, asset)
           binaries = ["node/target/release/quota-node.exe", "desktop-gpui/target/release/quota-gpui.exe"] if os.name == "nt" else ["out/quota-node"]
+          if set(asset["files"]) != {pathlib.Path(b).name for b in binaries}:
+              raise SystemExit("Unexpected executable list")
           for binary in binaries:
-              data = pathlib.Path(binary).read_bytes().lower()
+              path = pathlib.Path(binary)
+              data = check_digest(path, asset["files"][path.name]).lower()
               for var in ("GITHUB_WORKSPACE", "USERPROFILE", "HOME", "RUNNER_TEMP"):
                   path = os.environ.get(var)
                   if not path:
@@ -135,9 +160,10 @@ jobs:
           jq -n --arg version "${TAG#v}" --arg channel "$channel" --arg date "$(date -u +%FT%TZ)" \
             --slurpfile linux linux-x86_64.json --slurpfile win windows-x86_64.json \
             '{schema_version:1,version:$version,channel:$channel,published_at:$date,notes:("Quota Node v"+$version),min_updater_version:null,assets:{"linux-x86_64":$linux[0],"windows-x86_64":$win[0]}}' > quota-node-release.json
-          for asset in *.tar.zst; do
-            expected=$(jq -r --arg name "$asset" '.assets[] | select(.filename==$name) | .sha256' quota-node-release.json)
-            echo "$expected  $asset" | sha256sum --check
+          for target in linux-x86_64 windows-x86_64; do
+            asset="quota-node-$TAG-$target.tar.zst"
+            expected=$(jq -er --arg name "$asset" '.assets[] | select(.filename==$name) | .sha256' quota-node-release.json)
+            printf '%s  %s\n' "$expected" "$asset" | sha256sum --check
           done
       - name: Sign with release secret
         working-directory: out
@@ -150,7 +176,8 @@ jobs:
         working-directory: out
         run: |
           ./quota-node update verify --manifest quota-node-release.json --sig quota-node-release.json.sig
-          sha256sum *.tar.zst *.zip quota-node-release.json{,.sig} > SHA256SUMS.txt
+          sha256sum quota-node-"$TAG"-{linux,windows}-x86_64.tar.zst \
+            "quota-node-$TAG-windows-x86_64.zip" quota-node-release.json{,.sig} > SHA256SUMS.txt
       - name: Create release
         working-directory: out
         env:
@@ -161,4 +188,5 @@ jobs:
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" \
-            *.tar.zst *.zip SHA256SUMS.txt quota-node-release.json{,.sig}
+            quota-node-"$TAG"-{linux,windows}-x86_64.tar.zst "quota-node-$TAG-windows-x86_64.zip" \
+            SHA256SUMS.txt quota-node-release.json{,.sig}
